@@ -108,6 +108,13 @@ fn normalize_chat_base(base: &str) -> String {
     base.trim().trim_end_matches('/').to_string()
 }
 
+fn llm_http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|e| anyhow!("failed to build LLM HTTP client: {e}"))
+}
+
 /// Include TLS/connect causes (e.g. UnknownIssuer) so settings errors are actionable.
 fn http_send_err(prefix: &str, err: reqwest::Error) -> anyhow::Error {
     let mut detail = err.to_string();
@@ -438,7 +445,7 @@ impl AppState {
                 "Microsoft Copilot needs an Azure OpenAI endpoint. Open Settings → Assistant and paste Keys and Endpoint from Azure."
             ));
         }
-        let client = reqwest::Client::new();
+        let client = llm_http_client()?;
         let url = format!("{}/chat/completions", normalize_chat_base(&cfg.base_url));
         let body = json!({
             "model": cfg.model,
@@ -527,7 +534,7 @@ impl AppState {
             ));
         }
 
-        let client = reqwest::Client::new();
+        let client = llm_http_client()?;
         let url = format!("{base_url}/models");
         let mut req = client.get(&url);
         req = if provider.uses_azure_api_key_header() {
@@ -771,7 +778,7 @@ impl AppState {
         actor_id: &str,
         actor: &str,
     ) -> Result<()> {
-        let client = reqwest::Client::new();
+        let client = llm_http_client()?;
         let mut system = system_prompt(workflow_id);
         system.push_str(&self.preference_instruction_block().await.unwrap_or_default());
         let mut messages = vec![json!({

@@ -60,11 +60,35 @@ pub fn set_runtime_handle(handle: tokio::runtime::Handle) {
 }
 
 fn client_timeout(path: &str) -> std::time::Duration {
-    // Credential probes (esp. MSSQL) can take longer than a normal API call.
-    if path.contains("/credentials/test") {
+    // Agent chat waits on multi-round LLM + tool calls; 15s is far too short.
+    if path.contains("/messages") && path.contains("/threads/") {
+        std::time::Duration::from_secs(180)
+    } else if path.contains("/credentials/test")
+        || path.contains("/settings/agent/test")
+        || path.contains("/settings/agent/models")
+    {
+        // Credential / assistant probes can take longer than a normal API call.
         std::time::Duration::from_secs(60)
     } else {
         std::time::Duration::from_secs(15)
+    }
+}
+
+fn format_reqwest_err(err: reqwest::Error) -> String {
+    let mut detail = err.to_string();
+    let mut src = std::error::Error::source(&err);
+    while let Some(s) = src {
+        let msg = s.to_string();
+        if !detail.contains(&msg) {
+            detail.push_str(": ");
+            detail.push_str(&msg);
+        }
+        src = s.source();
+    }
+    if err.is_timeout() {
+        format!("{detail} (timed out — Agent replies can take a couple of minutes)")
+    } else {
+        detail
     }
 }
 
@@ -95,12 +119,12 @@ async fn send(method: reqwest::Method, path: &str, body: Option<Value>) -> Resul
     if let Some(b) = body {
         req = req.json(&b);
     }
-    let res = req.send().await.map_err(|e| e.to_string())?;
+    let res = req.send().await.map_err(format_reqwest_err)?;
     let status = res.status();
     if status.as_u16() == 204 {
         return Ok(Value::Null);
     }
-    let text = res.text().await.map_err(|e| e.to_string())?;
+    let text = res.text().await.map_err(format_reqwest_err)?;
     if !status.is_success() {
         let err = serde_json::from_str::<Value>(&text).ok();
         let msg = err

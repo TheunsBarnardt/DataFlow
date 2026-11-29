@@ -55,6 +55,9 @@ pub fn InputPromptTextarea(
             placeholder: "{placeholder}",
             value: "{value()}",
             disabled: disabled,
+            // Browser/WebView spellcheck + right-click suggestions (see main.rs context menu).
+            spellcheck: true,
+            lang: "en",
             rows: 2,
             oninput: move |ev| value.set(ev.value()),
             onkeydown: move |ev| {

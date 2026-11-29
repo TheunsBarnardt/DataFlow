@@ -691,24 +691,6 @@ pub fn ChatPanel(
                                     at_bottom.set(bottom);
                                 },
                                 div { class: "flex flex-col gap-4 p-3",
-                                    if turns.is_empty() && !busy() {
-                                        Message {
-                                            MessageAvatar {
-                                                Avatar { size: AvatarSize::Default,
-                                                    AvatarFallback { Bot { class: Some("h-4 w-4".into()) } }
-                                                }
-                                            }
-                                            MessageContent {
-                                                MessageHeader { "Agent" }
-                                                Bubble { variant: BubbleVariant::Muted,
-                                                    BubbleContent {
-                                                        "Try: \"create webhook http flow\" or paste workflow JSON."
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-
                                     for turn in turns {
                                         match turn {
                                             Turn::User { message } => {

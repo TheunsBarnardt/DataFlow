@@ -143,6 +143,33 @@ fn main() -> Result<()> {
     // Keep the Tokio runtime alive for the engine while Dioxus runs the UI.
     std::mem::forget(rt);
 
+    // Allow the native context menu on spellcheck-enabled text fields so WebView
+    // spelling suggestions work; block it elsewhere (canvas, CodeMirror, etc.).
+    const CONTEXT_MENU_SCRIPT: &str = r#"
+<script>
+(function () {
+  function allowsSpellSuggestions(el) {
+    if (!el || el.nodeType !== 1 || !el.closest) return false;
+    var host = el.closest("textarea, input, [contenteditable=true]");
+    if (!host) return false;
+    // Honor explicit opt-out (code editors set spellcheck=false).
+    if (host.spellcheck === false) return false;
+    var tag = (host.tagName || "").toLowerCase();
+    if (tag === "textarea") return true;
+    if (tag === "input") {
+      var type = (host.getAttribute("type") || "text").toLowerCase();
+      return type === "text" || type === "search" || type === "email" ||
+             type === "url" || type === "tel" || type === "password" || type === "";
+    }
+    return !!host.isContentEditable;
+  }
+  document.addEventListener("contextmenu", function (e) {
+    if (!allowsSpellSuggestions(e.target)) e.preventDefault();
+  }, false);
+})();
+</script>
+"#;
+
     let desktop_cfg = dioxus::desktop::Config::new()
         .with_window(
             dioxus::desktop::WindowBuilder::new()
@@ -150,7 +177,9 @@ fn main() -> Result<()> {
                 .with_inner_size(dioxus::desktop::LogicalSize::new(1440.0, 900.0))
                 .with_min_inner_size(dioxus::desktop::LogicalSize::new(1100.0, 700.0)),
         )
-        .with_disable_context_menu(true)
+        // false: Dioxus must not blanket-preventDefault (that blocks spell suggestions).
+        .with_disable_context_menu(false)
+        .with_custom_head(CONTEXT_MENU_SCRIPT.to_string())
         // Windows WebView blocks HTML5 drag/drop when the file-drop handler is on.
         .with_disable_drag_drop_handler(true);
     let desktop_cfg = codemirror_assets::with_config(desktop_cfg);
