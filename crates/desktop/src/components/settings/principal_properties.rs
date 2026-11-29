@@ -802,7 +802,8 @@ pub fn UserGeneralPage(
     username: Signal<String>,
     email: Signal<String>,
     password: Signal<String>,
-    company: Signal<String>,
+    company_id: Signal<String>,
+    companies: Vec<(String, String)>,
     creating: bool,
 ) -> Element {
     rsx! {
@@ -842,9 +843,17 @@ pub fn UserGeneralPage(
             }
             div { class: "flex flex-col gap-1.5",
                 Label { class: Some("text-xs text-muted-foreground".into()), "Company" }
-                Input {
-                    value: company(),
-                    oninput: move |e: FormEvent| company.set(e.value()),
+                Select {
+                    value: company_id(),
+                    onchange: move |e: FormEvent| company_id.set(e.value()),
+                    SelectOption { value: "".to_string(), selected: company_id().is_empty(), "— none —" }
+                    for (id, label) in companies {
+                        SelectOption {
+                            value: id.clone(),
+                            selected: company_id() == id,
+                            "{label}"
+                        }
+                    }
                 }
             }
             p { class: "text-xs text-muted-foreground",

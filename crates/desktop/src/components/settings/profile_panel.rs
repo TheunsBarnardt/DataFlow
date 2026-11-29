@@ -16,8 +16,13 @@ fn json_str(v: &serde_json::Value, key: &str) -> String {
 pub fn ProfilePanel() -> Element {
     let mut user = use_signal(|| None::<serde_json::Value>);
     let mut name = use_signal(String::new);
+    let mut email = use_signal(String::new);
     let mut company_name = use_signal(String::new);
+    let mut current_password = use_signal(String::new);
+    let mut new_password = use_signal(String::new);
+    let mut confirm_password = use_signal(String::new);
     let mut err = use_signal(|| None::<String>);
+    let mut ok = use_signal(|| None::<String>);
     let mut busy = use_signal(|| false);
     let mut loading = use_signal(|| true);
 
@@ -28,6 +33,7 @@ pub fn ProfilePanel() -> Element {
                 Ok(v) => {
                     if let Some(u) = v.get("user").cloned() {
                         name.set(json_str(&u, "name"));
+                        email.set(json_str(&u, "email"));
                         company_name.set(json_str(&u, "companyName"));
                         user.set(Some(u));
                     }
@@ -45,27 +51,72 @@ pub fn ProfilePanel() -> Element {
 
     let save = move |_| {
         let next_name = name();
+        let next_email = email().trim().to_string();
         let next_company = company_name();
+        let cur_pw = current_password();
+        let new_pw = new_password();
+        let confirm_pw = confirm_password();
+
+        if next_email.is_empty() {
+            err.set(Some("Email is required".into()));
+            ok.set(None);
+            return;
+        }
+        if !new_pw.is_empty() || !confirm_pw.is_empty() || !cur_pw.is_empty() {
+            if cur_pw.is_empty() {
+                err.set(Some("Enter your current password to change it".into()));
+                ok.set(None);
+                return;
+            }
+            if new_pw.len() < 8 {
+                err.set(Some("New password must be at least 8 characters".into()));
+                ok.set(None);
+                return;
+            }
+            if new_pw != confirm_pw {
+                err.set(Some("New password and confirmation do not match".into()));
+                ok.set(None);
+                return;
+            }
+        }
+
         busy.set(true);
+        ok.set(None);
         spawn(async move {
-            match crate::api::patch_json(
-                "/api/me",
-                serde_json::json!({
-                    "name": next_name,
-                    "companyName": next_company,
-                }),
-            )
-            .await
-            {
+            let mut body = serde_json::json!({
+                "name": next_name,
+                "email": next_email,
+                "companyName": next_company,
+            });
+            if !new_pw.is_empty() {
+                body["currentPassword"] = serde_json::json!(cur_pw);
+                body["newPassword"] = serde_json::json!(new_pw);
+            }
+            match crate::api::patch_json("/api/me", body).await {
                 Ok(v) => {
                     if let Some(u) = v.get("user").cloned() {
                         name.set(json_str(&u, "name"));
+                        email.set(json_str(&u, "email"));
                         company_name.set(json_str(&u, "companyName"));
                         user.set(Some(u));
                     }
+                    current_password.set(String::new());
+                    new_password.set(String::new());
+                    confirm_password.set(String::new());
                     err.set(None);
+                    ok.set(Some(
+                        if new_pw.is_empty() {
+                            "Profile saved"
+                        } else {
+                            "Profile and password saved"
+                        }
+                        .into(),
+                    ));
                 }
-                Err(e) => err.set(Some(e)),
+                Err(e) => {
+                    err.set(Some(e));
+                    ok.set(None);
+                }
             }
             busy.set(false);
         });
@@ -87,7 +138,6 @@ pub fn ProfilePanel() -> Element {
         .map(|x| json_str(x, "username"))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "—".into());
-    let email = u.as_ref().map(|x| json_str(x, "email")).unwrap_or_default();
     let role = u
         .as_ref()
         .map(|x| json_str(x, "role"))
@@ -113,6 +163,13 @@ pub fn ProfilePanel() -> Element {
                     }
                 }
             }
+            if let Some(message) = ok() {
+                Alert {
+                    variant: AlertVariant::Success,
+                    class: Some("mx-6 mt-2".into()),
+                    AlertDescription { "{message}" }
+                }
+            }
 
             div { class: "flex min-h-0 flex-1 p-6",
                 Card { class: Some("w-full max-w-xl self-start".into()),
@@ -122,12 +179,17 @@ pub fn ProfilePanel() -> Element {
                             span { class: "font-medium", "{username}" }
                         }
                         div { class: "grid gap-1 text-sm",
-                            Label { class: Some("text-muted-foreground".into()), "Email" }
-                            span { class: "font-medium", "{email}" }
-                        }
-                        div { class: "grid gap-1 text-sm",
                             Label { class: Some("text-muted-foreground".into()), "Role" }
                             span { class: "font-medium", "{role}" }
+                        }
+                        div { class: "flex flex-col gap-1.5",
+                            Label { class: Some("text-xs text-muted-foreground".into()), "Email" }
+                            Input {
+                                r#type: Some("email".into()),
+                                autocomplete: Some("email".into()),
+                                value: email(),
+                                oninput: move |e: FormEvent| email.set(e.value()),
+                            }
                         }
                         div { class: "flex flex-col gap-1.5",
                             Label { class: Some("text-xs text-muted-foreground".into()), "Display name" }
@@ -144,6 +206,41 @@ pub fn ProfilePanel() -> Element {
                                 oninput: move |e: FormEvent| company_name.set(e.value()),
                             }
                         }
+
+                        div { class: "border-t pt-3 space-y-3",
+                            p { class: "text-sm font-medium", "Change password" }
+                            p { class: "text-xs text-muted-foreground",
+                                "Leave blank to keep your current password."
+                            }
+                            div { class: "flex flex-col gap-1.5",
+                                Label { class: Some("text-xs text-muted-foreground".into()), "Current password" }
+                                Input {
+                                    r#type: Some("password".into()),
+                                    autocomplete: Some("current-password".into()),
+                                    value: current_password(),
+                                    oninput: move |e: FormEvent| current_password.set(e.value()),
+                                }
+                            }
+                            div { class: "flex flex-col gap-1.5",
+                                Label { class: Some("text-xs text-muted-foreground".into()), "New password" }
+                                Input {
+                                    r#type: Some("password".into()),
+                                    autocomplete: Some("new-password".into()),
+                                    value: new_password(),
+                                    oninput: move |e: FormEvent| new_password.set(e.value()),
+                                }
+                            }
+                            div { class: "flex flex-col gap-1.5",
+                                Label { class: Some("text-xs text-muted-foreground".into()), "Confirm new password" }
+                                Input {
+                                    r#type: Some("password".into()),
+                                    autocomplete: Some("new-password".into()),
+                                    value: confirm_password(),
+                                    oninput: move |e: FormEvent| confirm_password.set(e.value()),
+                                }
+                            }
+                        }
+
                         Button {
                             disabled: busy(),
                             onclick: save,

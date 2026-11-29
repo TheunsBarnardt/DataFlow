@@ -141,6 +141,7 @@ pub fn router(app: AppState, cfg: crate::HttpConfig) -> Router {
 struct LocalProfileOverlay {
     name: Option<String>,
     company_name: Option<String>,
+    email: Option<String>,
 }
 
 static LOCAL_PROFILE: LazyLock<Mutex<LocalProfileOverlay>> =
@@ -166,6 +167,9 @@ fn apply_local_overlay(mut user: Value) -> Value {
         }
         if let Some(company) = overlay.company_name.as_ref() {
             user["companyName"] = json!(company);
+        }
+        if let Some(email) = overlay.email.as_deref().filter(|s| !s.is_empty()) {
+            user["email"] = json!(email);
         }
     }
     user
@@ -214,8 +218,19 @@ async fn me(State(state): State<HttpState>, user: AuthUser) -> Response {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PatchMeBody {
-  name: Option<String>,
-  company_name: Option<String>,
+    name: Option<String>,
+    company_name: Option<String>,
+    email: Option<String>,
+    current_password: Option<String>,
+    new_password: Option<String>,
+}
+
+fn env_admin_password_matches(identity: &str, password: &str) -> bool {
+    let expected_user = std::env::var("BOTFLOW_ADMIN_USER").unwrap_or_else(|_| "admin".into());
+    let expected_pass =
+        std::env::var("BOTFLOW_ADMIN_PASSWORD").unwrap_or_else(|_| "P@ssw0rd".into());
+    (identity == expected_user || identity == "admin" || identity == LOCAL_USER_ID)
+        && password == expected_pass
 }
 
 async fn patch_me(
@@ -225,9 +240,113 @@ async fn patch_me(
 ) -> Response {
     let name = body.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let company = body.company_name.as_deref().map(str::trim);
-    if name.is_none() && company.is_none() {
+    let email = body.email.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let new_password = body
+        .new_password
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let current_password = body.current_password.as_deref().unwrap_or("");
+
+    if name.is_none() && company.is_none() && email.is_none() && new_password.is_none() {
         let u = resolve_me_user(&state, &user).await;
         return Json(json!({ "user": u })).into_response();
+    }
+
+    if new_password.is_some() && current_password.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Current password is required to set a new password" })),
+        )
+            .into_response();
+    }
+    if let Some(pw) = new_password {
+        if pw.len() < 8 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "New password must be at least 8 characters" })),
+            )
+                .into_response();
+        }
+    }
+
+    let identity = if state.auth_disabled {
+        LOCAL_USER_ID.to_string()
+    } else {
+        user.sub.clone()
+    };
+
+    let existing = match botflow_storage::find_user_by_identity(&state.app.db, &identity).await {
+        Ok(v) => v,
+        Err(e) => return error_response(e),
+    };
+    let uid = existing
+        .as_ref()
+        .and_then(|u| u.get("id").and_then(|v| v.as_str()))
+        .unwrap_or(&identity)
+        .to_string();
+
+    if let Some(e) = email {
+        if !e.contains('@') {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Enter a valid email address" })),
+            )
+                .into_response();
+        }
+        match botflow_storage::email_taken_by_other(&state.app.db, e, &uid).await {
+            Ok(true) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "error": "Email is already in use" })),
+                )
+                    .into_response();
+            }
+            Ok(false) => {}
+            Err(err) => return error_response(err),
+        }
+    }
+
+    let mut password_hash: Option<String> = None;
+    if let Some(pw) = new_password {
+        let verified = match botflow_storage::verify_user_password(
+            &state.app.db,
+            &uid,
+            current_password,
+        )
+        .await
+        {
+            Ok(true) => true,
+            Ok(false) => {
+                // Also try username/email identity, then env-admin bootstrap password.
+                match botflow_storage::verify_user_password(
+                    &state.app.db,
+                    &identity,
+                    current_password,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(e) => return error_response(e),
+                }
+            }
+            Err(e) => return error_response(e),
+        };
+        let username = existing
+            .as_ref()
+            .and_then(|u| u.get("username").and_then(|v| v.as_str()))
+            .unwrap_or(identity.as_str());
+        if !verified
+            && !env_admin_password_matches(&identity, current_password)
+            && !env_admin_password_matches(username, current_password)
+        {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Current password is incorrect" })),
+            )
+                .into_response();
+        }
+        password_hash = Some(botflow_storage::hash_local_password(pw));
     }
 
     if state.auth_disabled {
@@ -238,19 +357,23 @@ async fn patch_me(
             if let Some(c) = company {
                 overlay.company_name = Some(c.to_string());
             }
+            if let Some(e) = email {
+                overlay.email = Some(e.to_string());
+            }
         }
-        let _ = botflow_storage::upsert_local_user_profile(
+        let _ = botflow_storage::upsert_local_user_profile_ext(
             &state.app.db,
             LOCAL_USER_ID,
             name,
             company,
+            email,
+            password_hash.as_deref(),
         )
         .await;
         let u = resolve_me_user(&state, &user).await;
         return Json(json!({ "user": u })).into_response();
     }
 
-    let identity = user.sub.clone();
     let mut set = mongodb::bson::Document::new();
     if let Some(n) = name {
         set.insert("name", n);
@@ -258,25 +381,24 @@ async fn patch_me(
     if let Some(c) = company {
         set.insert("companyName", c);
     }
+    if let Some(e) = email {
+        set.insert("email", e);
+    }
+    if let Some(hash) = password_hash {
+        set.insert("password", hash);
+    }
     set.insert("updatedAt", chrono::Utc::now().to_rfc3339());
-    match botflow_storage::find_user_by_identity(&state.app.db, &identity).await {
-        Ok(Some(existing)) => {
-            let uid = existing
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&identity)
-                .to_string();
-            match botflow_storage::update_user_by_id(&state.app.db, &uid, set).await {
-                Ok(Some(u)) => Json(json!({ "user": u })).into_response(),
-                Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
-                Err(e) => error_response(e),
-            }
-        }
-        Ok(None) => {
+
+    match existing {
+        Some(_) => match botflow_storage::update_user_by_id(&state.app.db, &uid, set).await {
+            Ok(Some(u)) => Json(json!({ "user": u })).into_response(),
+            Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
+            Err(e) => error_response(e),
+        },
+        None => {
             let u = resolve_me_user(&state, &user).await;
             Json(json!({ "user": u })).into_response()
         }
-        Err(e) => error_response(e),
     }
 }
 
@@ -410,17 +532,27 @@ async fn create_user_handler(
         doc.insert("projectMappings", Vec::<mongodb::bson::Bson>::new());
     }
     match botflow_storage::insert_user(&state.app.db, doc).await {
-        Ok(user) => {
-            let _ = botflow_storage::insert_audit_for(
+        Ok(created) => {
+            let (aid, alabel) = audit_actor(&user);
+            let after = created.clone();
+            let rname = created
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(name)
+                .to_string();
+            let _ = botflow_storage::record_change(
                 &state.app.db,
-                &user.get("id").and_then(|v| v.as_str()).unwrap_or(""),
-                name,
-                "user.create",
+                aid,
+                alabel,
+                "user",
+                "create",
                 &id,
-                "",
+                &rname,
+                None,
+                Some(after),
             )
             .await;
-            (StatusCode::CREATED, Json(json!({ "user": user }))).into_response()
+            (StatusCode::CREATED, Json(json!({ "user": created }))).into_response()
         }
         Err(e) => error_response(e),
     }
@@ -456,6 +588,10 @@ async fn patch_user_handler(
     if let Err(r) = require_studio(&state, &user).await {
         return r;
     }
+    let before = botflow_storage::find_user_by_id(&state.app.db, &id)
+        .await
+        .ok()
+        .flatten();
     let mut set = mongodb::bson::Document::new();
     if let Some(role) = body.role.as_deref().filter(|s| !s.is_empty()) {
         set.insert("role", role);
@@ -563,7 +699,28 @@ async fn patch_user_handler(
         mongodb::bson::Document::new()
     };
     match botflow_storage::update_user_by_id_with_unset(&state.app.db, &id, set, unset).await {
-        Ok(Some(user)) => Json(json!({ "user": user })).into_response(),
+        Ok(Some(updated)) => {
+            let (aid, alabel) = audit_actor(&user);
+            let rname = updated
+                .get("name")
+                .and_then(|v| v.as_str())
+                .or_else(|| before.as_ref().and_then(|b| b.get("name").and_then(|v| v.as_str())))
+                .unwrap_or(&id)
+                .to_string();
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "user",
+                "update",
+                &id,
+                &rname,
+                before,
+                Some(updated.clone()),
+            )
+            .await;
+            Json(json!({ "user": updated })).into_response()
+        }
         Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
         Err(e) => error_response(e),
     }
@@ -606,11 +763,12 @@ async fn create_api_key_handler(
     Json(body): Json<CreateApiKeyBody>,
 ) -> Response {
     let name = body.name.unwrap_or_default();
+    let (aid, alabel) = audit_actor(&user);
     match botflow_storage::create_instance_api_key(
         &state.app.db,
         botflow_storage::CreateInstanceApiKeyInput {
-            name,
-            user_id: Some(user.sub),
+            name: name.clone(),
+            user_id: Some(user.sub.clone()),
             expires_in_secs: body.expires_in,
             metadata: body.metadata,
         },
@@ -618,10 +776,29 @@ async fn create_api_key_handler(
     .await
     {
         Ok(created) => {
-            let mut key = created.public;
+            let mut key = created.public.clone();
             if let Some(obj) = key.as_object_mut() {
                 obj.insert("key".into(), Value::String(created.secret));
             }
+            let kid = created
+                .public
+                .get("id")
+                .or_else(|| created.public.get("_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "apiKey",
+                "create",
+                &kid,
+                &name,
+                None,
+                Some(created.public),
+            )
+            .await;
             Json(json!({ "key": key })).into_response()
         }
         Err(e) => {
@@ -660,6 +837,18 @@ async fn patch_api_key_handler(
     if let Err(r) = require_studio(&state, &user).await {
         return r;
     }
+    let before = botflow_storage::list_instance_api_keys(&state.app.db)
+        .await
+        .ok()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|k| {
+            k.get("id")
+                .or_else(|| k.get("_id"))
+                .and_then(|v| v.as_str())
+                == Some(key_id.as_str())
+        });
+    let (aid, alabel) = audit_actor(&user);
     match botflow_storage::update_instance_api_key_ex(
         &state.app.db,
         &key_id,
@@ -675,7 +864,26 @@ async fn patch_api_key_handler(
     )
     .await
     {
-        Ok(Some(key)) => Json(json!({ "key": key })).into_response(),
+        Ok(Some(key)) => {
+            let rname = key
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&key_id)
+                .to_string();
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "apiKey",
+                "update",
+                &key_id,
+                &rname,
+                before,
+                Some(key.clone()),
+            )
+            .await;
+            Json(json!({ "key": key })).into_response()
+        }
         Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
         Err(e) => {
             let msg = e.to_string();
@@ -690,11 +898,42 @@ async fn patch_api_key_handler(
 
 async fn delete_api_key_handler(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(key_id): Path<String>,
 ) -> Response {
+    let before = botflow_storage::list_instance_api_keys(&state.app.db)
+        .await
+        .ok()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|k| {
+            k.get("id")
+                .or_else(|| k.get("_id"))
+                .and_then(|v| v.as_str())
+                == Some(key_id.as_str())
+        });
+    let rname = before
+        .as_ref()
+        .and_then(|k| k.get("name").and_then(|v| v.as_str()))
+        .unwrap_or(&key_id)
+        .to_string();
     match botflow_storage::delete_instance_api_key(&state.app.db, &key_id).await {
-        Ok(true) => Json(json!({ "success": true })).into_response(),
+        Ok(true) => {
+            let (aid, alabel) = audit_actor(&user);
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "apiKey",
+                "delete",
+                &key_id,
+                &rname,
+                before,
+                None,
+            )
+            .await;
+            Json(json!({ "success": true })).into_response()
+        }
         Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
         Err(e) => error_response(e),
     }
@@ -702,12 +941,13 @@ async fn delete_api_key_handler(
 
 async fn patch_authentication_settings_handler(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     body: Option<Json<Value>>,
 ) -> Response {
     let incoming = body.map(|b| b.0).unwrap_or_else(|| json!({}));
     match botflow_storage::get_authentication_settings(&state.app.db).await {
         Ok(current) => {
+            let before_public = botflow_storage::public_authentication_settings(&current);
             let mut next = current;
             if let Some(mfa) = incoming.get("mfaEnforced").and_then(|v| v.as_bool()) {
                 next["mfaEnforced"] = json!(mfa);
@@ -721,6 +961,19 @@ async fn patch_authentication_settings_handler(
             match botflow_storage::save_authentication_settings(&state.app.db, next.clone()).await {
                 Ok(saved) => {
                     let public = botflow_storage::public_authentication_settings(&saved);
+                    let (aid, alabel) = audit_actor(&user);
+                    let _ = botflow_storage::record_change(
+                        &state.app.db,
+                        aid,
+                        alabel,
+                        "authSettings",
+                        "update",
+                        "authentication",
+                        "authentication",
+                        Some(before_public),
+                        Some(public.clone()),
+                    )
+                    .await;
                     Json(json!({ "settings": public })).into_response()
                 }
                 Err(e) => error_response(e),
@@ -750,11 +1003,38 @@ fn deep_merge_json(base: &mut Value, patch: &Value) {
 
 async fn delete_variable_by_id(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
+    let before = botflow_storage::list_variables(&state.app.db)
+        .await
+        .ok()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|v| v.id.as_deref() == Some(id.as_str()) || v.key == id)
+        .and_then(|v| serde_json::to_value(v).ok());
+    let rname = before
+        .as_ref()
+        .and_then(|v| v.get("key").and_then(|k| k.as_str()))
+        .unwrap_or(&id)
+        .to_string();
     match botflow_storage::delete_variable(&state.app.db, &id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            let (aid, alabel) = audit_actor(&user);
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "variable",
+                "delete",
+                &id,
+                &rname,
+                before,
+                None,
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
         Err(e) => error_response(e),
     }
@@ -1049,10 +1329,11 @@ async fn get_workflow(
 
 async fn create_workflow(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Json(wf): Json<WorkflowDoc>,
 ) -> Response {
-    match state.app.create_workflow(wf).await {
+    let (aid, alabel) = audit_actor(&user);
+    match state.app.create_workflow_as(wf, aid, alabel).await {
         Ok(wf) => (StatusCode::CREATED, Json(json!({ "workflow": wf }))).into_response(),
         Err(e) => error_response(e),
     }
@@ -1060,11 +1341,12 @@ async fn create_workflow(
 
 async fn update_workflow(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
     Json(wf): Json<WorkflowDoc>,
 ) -> Response {
-    match state.app.update_workflow(&id, wf).await {
+    let (aid, alabel) = audit_actor(&user);
+    match state.app.update_workflow_as(&id, wf, aid, alabel).await {
         Ok(Some(wf)) => Json(json!({ "workflow": wf })).into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
         Err(e) => error_response(e),
@@ -1073,10 +1355,11 @@ async fn update_workflow(
 
 async fn delete_workflow(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
-    match state.app.delete_workflow(&id).await {
+    let (aid, alabel) = audit_actor(&user);
+    match state.app.delete_workflow_as(&id, aid, alabel).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
         Err(e) => error_response(e),
@@ -1282,6 +1565,11 @@ pub(crate) fn error_response(e: impl std::fmt::Display) -> Response {
         .into_response()
 }
 
+/// Actor id + display label for audit events (principal subject).
+pub(crate) fn audit_actor(user: &AuthUser) -> (&str, &str) {
+    (user.sub.as_str(), user.sub.as_str())
+}
+
 async fn clear_runs(
     State(state): State<HttpState>,
     _user: AuthUser,
@@ -1352,7 +1640,7 @@ struct CredBody {
 
 async fn create_credential(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Json(body): Json<CredBody>,
 ) -> Response {
     let enc = match state.app.secrets.encrypt_json(&body.data) {
@@ -1368,7 +1656,24 @@ async fn create_credential(
         updated_at: None,
     };
     match botflow_storage::upsert_credential(&state.app.db, doc).await {
-        Ok(c) => Json(json!({ "credential": credential_public_json(&c) })).into_response(),
+        Ok(c) => {
+            let (aid, alabel) = audit_actor(&user);
+            let pubj = credential_public_json(&c);
+            let rid = c.id.clone().unwrap_or_default();
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "credential",
+                "create",
+                &rid,
+                &c.name,
+                None,
+                Some(pubj.clone()),
+            )
+            .await;
+            Json(json!({ "credential": pubj })).into_response()
+        }
         Err(e) => error_response(e),
     }
 }
@@ -1412,7 +1717,7 @@ struct CredUpdateBody {
 
 async fn update_credential(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
     Json(body): Json<CredUpdateBody>,
 ) -> Response {
@@ -1431,6 +1736,7 @@ async fn update_credential(
         }
         Err(e) => return error_response(e),
     };
+    let before = credential_public_json(&existing);
     let data = if let Some(payload) = body.data {
         match state.app.secrets.encrypt_json(&payload) {
             Ok(s) => s,
@@ -1440,7 +1746,7 @@ async fn update_credential(
         existing.data
     };
     let doc = botflow_storage::CredentialDoc {
-        id: Some(id),
+        id: Some(id.clone()),
         name,
         cred_type: existing.cred_type,
         data,
@@ -1448,18 +1754,59 @@ async fn update_credential(
         updated_at: None,
     };
     match botflow_storage::upsert_credential(&state.app.db, doc).await {
-        Ok(c) => Json(json!({ "credential": credential_public_json(&c) })).into_response(),
+        Ok(c) => {
+            let (aid, alabel) = audit_actor(&user);
+            let pubj = credential_public_json(&c);
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "credential",
+                "update",
+                &id,
+                &c.name,
+                Some(before),
+                Some(pubj.clone()),
+            )
+            .await;
+            Json(json!({ "credential": pubj })).into_response()
+        }
         Err(e) => error_response(e),
     }
 }
 
 async fn delete_credential(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
+    let before = botflow_storage::get_credential(&state.app.db, &id)
+        .await
+        .ok()
+        .flatten()
+        .map(|c| credential_public_json(&c));
+    let rname = before
+        .as_ref()
+        .and_then(|v| v.get("name").and_then(|n| n.as_str()))
+        .unwrap_or(&id)
+        .to_string();
     match botflow_storage::delete_credential(&state.app.db, &id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            let (aid, alabel) = audit_actor(&user);
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "credential",
+                "delete",
+                &id,
+                &rname,
+                before,
+                None,
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
         Err(e) => error_response(e),
     }
@@ -1480,16 +1827,41 @@ struct VarBody {
 
 async fn upsert_variable(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Json(body): Json<VarBody>,
 ) -> Response {
+    let before = botflow_storage::list_variables(&state.app.db)
+        .await
+        .ok()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|v| v.key == body.key)
+        .and_then(|v| serde_json::to_value(v).ok());
+    let verb = if before.is_some() { "update" } else { "create" };
     let doc = botflow_storage::VariableDoc {
         id: None,
-        key: body.key,
+        key: body.key.clone(),
         value: body.value,
     };
     match botflow_storage::upsert_variable(&state.app.db, doc).await {
-        Ok(v) => Json(json!({ "variable": v })).into_response(),
+        Ok(v) => {
+            let (aid, alabel) = audit_actor(&user);
+            let after = serde_json::to_value(&v).unwrap_or_else(|_| json!({ "key": body.key }));
+            let rid = v.id.clone().unwrap_or_else(|| v.key.clone());
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "variable",
+                verb,
+                &rid,
+                &v.key,
+                before,
+                Some(after),
+            )
+            .await;
+            Json(json!({ "variable": v })).into_response()
+        }
         Err(e) => error_response(e),
     }
 }
@@ -1512,17 +1884,42 @@ struct WhBody {
 
 async fn upsert_webhook(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Json(body): Json<WhBody>,
 ) -> Response {
+    let before = botflow_storage::list_webhooks(&state.app.db)
+        .await
+        .ok()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|w| w.path == body.path)
+        .and_then(|w| serde_json::to_value(w).ok());
+    let verb = if before.is_some() { "update" } else { "create" };
     let doc = botflow_storage::WebhookDoc {
         id: None,
-        path: body.path,
+        path: body.path.clone(),
         workflow_id: body.workflow_id,
         method: body.method.unwrap_or_else(|| "POST".into()),
     };
     match botflow_storage::upsert_webhook(&state.app.db, doc).await {
-        Ok(w) => Json(json!({ "webhook": w })).into_response(),
+        Ok(w) => {
+            let (aid, alabel) = audit_actor(&user);
+            let after = serde_json::to_value(&w).unwrap_or_else(|_| json!({ "path": body.path }));
+            let rid = w.id.clone().unwrap_or_else(|| w.path.clone());
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "webhook",
+                verb,
+                &rid,
+                &w.path,
+                before,
+                Some(after),
+            )
+            .await;
+            Json(json!({ "webhook": w })).into_response()
+        }
         Err(e) => error_response(e),
     }
 }
@@ -1549,28 +1946,61 @@ fn default_true() -> bool {
 
 async fn upsert_schedule(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Json(body): Json<SchedBody>,
 ) -> Response {
+    let before = botflow_storage::list_schedules(&state.app.db)
+        .await
+        .ok()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|s| s.workflow_id == body.workflow_id)
+        .and_then(|s| serde_json::to_value(s).ok());
+    let verb = if before.is_some() { "update" } else { "create" };
     let doc = botflow_storage::ScheduleDoc {
         id: None,
-        workflow_id: body.workflow_id,
+        workflow_id: body.workflow_id.clone(),
         cron: body.cron,
         enabled: body.enabled,
         next_run_at: None,
     };
     match botflow_storage::upsert_schedule(&state.app.db, doc).await {
-        Ok(s) => Json(json!({ "schedule": s })).into_response(),
+        Ok(s) => {
+            let (aid, alabel) = audit_actor(&user);
+            let after =
+                serde_json::to_value(&s).unwrap_or_else(|_| json!({ "workflowId": body.workflow_id }));
+            let rid = s.id.clone().unwrap_or_else(|| s.workflow_id.clone());
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "schedule",
+                verb,
+                &rid,
+                &s.workflow_id,
+                before,
+                Some(after),
+            )
+            .await;
+            Json(json!({ "schedule": s })).into_response()
+        }
         Err(e) => error_response(e),
     }
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AuditQuery {
     #[serde(default = "default_audit_limit")]
     limit: i64,
-    #[serde(default)]
+    #[serde(default, alias = "resource_id")]
     resource_id: Option<String>,
+    #[serde(default, alias = "resource_type")]
+    resource_type: Option<String>,
+    #[serde(default, alias = "actor_id")]
+    actor_id: Option<String>,
+    #[serde(default)]
+    action: Option<String>,
 }
 
 fn default_audit_limit() -> i64 {
@@ -1590,27 +2020,30 @@ async fn list_audit(
         .get("auditViewAll")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    // Non–view-all users are forced to their own actor; view-all may optionally filter.
     let actor_filter = if view_all {
-        None
+        q.actor_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
     } else {
         Some(user.sub.as_str())
     };
     let limit = q.limit.clamp(1, 5000);
-    match botflow_storage::list_audit_scoped(&state.app.db, limit, actor_filter).await {
-        Ok(mut list) => {
-            if let Some(rid) = q.resource_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                list.retain(|doc| {
-                    doc.get_str("resource")
-                        .map(|r| r.contains(rid))
-                        .unwrap_or(false)
-                });
-            }
-            Json(json!({
-                "events": list,
-                "scope": if view_all { "all" } else { "own" },
-            }))
-            .into_response()
-        }
+    match botflow_storage::list_audit_filtered(
+        &state.app.db,
+        botflow_storage::AuditListFilter {
+            actor_id: actor_filter,
+            resource_type: q.resource_type.as_deref(),
+            resource_id: q.resource_id.as_deref(),
+            action: q.action.as_deref(),
+            limit,
+        },
+    )
+    .await
+    {
+        Ok(list) => Json(json!({
+            "events": list,
+            "scope": if view_all { "all" } else { "own" },
+        }))
+        .into_response(),
         Err(e) => error_response(e),
     }
 }
@@ -1786,7 +2219,33 @@ async fn create_api_project(
         "updatedAt": chrono::Utc::now().to_rfc3339(),
     });
     match botflow_storage::insert_api_project(&state.app.db, doc).await {
-        Ok(project) => Json(json!({ "project": project })).into_response(),
+        Ok(project) => {
+            let (aid, alabel) = audit_actor(&user);
+            let rid = project
+                .get("_id")
+                .or_else(|| project.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let rname = project
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&name)
+                .to_string();
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "apiProject",
+                "create",
+                &rid,
+                &rname,
+                None,
+                Some(project.clone()),
+            )
+            .await;
+            Json(json!({ "project": project })).into_response()
+        }
         Err(e) => error_response(e),
     }
 }
@@ -1876,7 +2335,27 @@ async fn update_api_project(
         set["schemas"] = schemas;
     }
     match botflow_storage::update_api_project(&state.app.db, &id, set).await {
-        Ok(Some(project)) => Json(json!({ "project": project })).into_response(),
+        Ok(Some(project)) => {
+            let (aid, alabel) = audit_actor(&user);
+            let rname = project
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&name)
+                .to_string();
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "apiProject",
+                "update",
+                &id,
+                &rname,
+                Some(existing),
+                Some(project.clone()),
+            )
+            .await;
+            Json(json!({ "project": project })).into_response()
+        }
         Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response(),
         Err(e) => error_response(e),
     }
@@ -1884,7 +2363,7 @@ async fn update_api_project(
 
 async fn delete_api_project(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
     let existing = match botflow_storage::get_api_project(&state.app.db, &id).await {
@@ -1894,18 +2373,37 @@ async fn delete_api_project(
         }
         Err(e) => return error_response(e),
     };
-    let _ = existing;
+    let rname = existing
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&id)
+        .to_string();
+    let (aid, alabel) = audit_actor(&user);
     // Delete endpoint workflows for this project
     if let Ok(wfs) = botflow_storage::list_api_endpoint_workflows(&state.app.db, &id).await {
         for wf in wfs {
             if let Some(wid) = wf.id.as_deref() {
-                let _ = state.app.delete_workflow(wid).await;
+                let _ = state.app.delete_workflow_as(wid, aid, alabel).await;
             }
         }
     }
     let _ = botflow_storage::delete_api_endpoints_for_project(&state.app.db, &id).await;
     match botflow_storage::delete_api_project(&state.app.db, &id).await {
-        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(true) => {
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "apiProject",
+                "delete",
+                &id,
+                &rname,
+                Some(existing),
+                None,
+            )
+            .await;
+            Json(json!({ "ok": true })).into_response()
+        }
         Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response(),
         Err(e) => error_response(e),
     }
@@ -2034,7 +2532,8 @@ async fn create_api_endpoint(
         created_at: None,
         updated_at: None,
     };
-    match state.app.create_workflow(wf).await {
+    let (aid, alabel) = audit_actor(&user);
+    match state.app.create_workflow_as(wf, aid, alabel).await {
         Ok(created) => {
             let wid = created.id.clone().unwrap_or_default();
             let _ = botflow_storage::sync_api_endpoints_from_workflow(
@@ -2043,6 +2542,18 @@ async fn create_api_endpoint(
                 Some(&id),
                 Some("apiEndpoint"),
                 &created.nodes,
+            )
+            .await;
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "apiEndpoint",
+                "create",
+                &wid,
+                &created.name,
+                None,
+                serde_json::to_value(&created).ok(),
             )
             .await;
             Json(json!({ "workflow": created })).into_response()

@@ -28,7 +28,7 @@ mod chat;
 pub use binary_viewer::{has_binary_data, BinaryViewer};
 pub use ndv_data_pane::{normalize_drag_expr, DF_DRAG_MIME};
 pub use api_projects::ApiProjectsPanel;
-pub use audit::AuditPanel;
+pub use audit::{AuditEventCard, AuditPanel};
 pub use chat::ChatPanel;
 pub use credentials::CredentialsPanel;
 pub use dashboard::DashboardPanel;

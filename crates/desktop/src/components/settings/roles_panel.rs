@@ -1,8 +1,9 @@
 use dioxus::prelude::*;
 
+use super::principal_properties::PropertiesActions;
 use crate::components::ui::{
-    Alert, AlertDescription, AlertVariant, Button, ButtonVariant, Card, CardContent, CardHeader,
-    CardTitle, Checkbox, Empty, EmptyDescription, Input, Label,
+    Alert, AlertDescription, AlertVariant, Button, ButtonVariant, Card, CardContent, Checkbox,
+    Empty, EmptyDescription, Input, Label,
 };
 
 fn json_str(v: &serde_json::Value, key: &str) -> String {
@@ -29,12 +30,14 @@ pub fn RolesPanel() -> Element {
     let mut catalog = use_signal(Vec::<serde_json::Value>::new);
     let mut loading = use_signal(|| true);
     let mut err = use_signal(|| None::<String>);
-    let mut new_id = use_signal(String::new);
-    let mut new_name = use_signal(String::new);
-    let mut new_desc = use_signal(String::new);
-    let mut selected_perms = use_signal(Vec::<String>::new);
-    let mut creating = use_signal(|| false);
+    let mut busy = use_signal(|| false);
+
+    let mut editor_open = use_signal(|| false);
     let mut editing_id = use_signal(|| None::<String>);
+    let mut role_id = use_signal(String::new);
+    let mut role_name = use_signal(String::new);
+    let mut role_desc = use_signal(String::new);
+    let mut selected_perms = use_signal(Vec::<String>::new);
 
     let reload = move || {
         spawn(async move {
@@ -69,15 +72,24 @@ pub fn RolesPanel() -> Element {
         reload();
     });
 
+    let open_create = move |_| {
+        editing_id.set(None);
+        role_id.set(String::new());
+        role_name.set(String::new());
+        role_desc.set(String::new());
+        selected_perms.set(Vec::new());
+        editor_open.set(true);
+    };
+
     let save = move |_| {
-        let id = new_id().trim().to_string();
-        let name = new_name().trim().to_string();
+        let id = role_id().trim().to_string();
+        let name = role_name().trim().to_string();
         if id.is_empty() || name.is_empty() {
             err.set(Some("Role id and name required".into()));
             return;
         }
-        creating.set(true);
-        let desc = new_desc();
+        busy.set(true);
+        let desc = role_desc();
         let perms = selected_perms();
         let edit = editing_id();
         spawn(async move {
@@ -105,11 +117,12 @@ pub fn RolesPanel() -> Element {
             };
             match result {
                 Ok(_) => {
-                    new_id.set(String::new());
-                    new_name.set(String::new());
-                    new_desc.set(String::new());
-                    selected_perms.set(Vec::new());
+                    editor_open.set(false);
                     editing_id.set(None);
+                    role_id.set(String::new());
+                    role_name.set(String::new());
+                    role_desc.set(String::new());
+                    selected_perms.set(Vec::new());
                     if let Ok(v) = crate::api::get_json("/api/roles").await {
                         roles.set(
                             v.get("roles")
@@ -122,19 +135,24 @@ pub fn RolesPanel() -> Element {
                 }
                 Err(e) => err.set(Some(e)),
             }
-            creating.set(false);
+            busy.set(false);
         });
     };
 
-    let is_editing = editing_id().is_some();
+    let creating = editing_id().is_none();
 
     rsx! {
         div { class: "flex h-full min-h-0 flex-1 flex-col overflow-auto",
-            div { class: "border-b px-8 py-5",
-                h1 { class: "text-[1.75rem] font-normal leading-[1.25] tracking-normal", "Instance Roles" }
-                p { class: "mt-1 text-sm text-muted-foreground",
-                    "Studio-wide permissions (like SQL Server roles). API project access is configured per user or API client under Mapping."
+            div { class: "flex items-start justify-between gap-4 border-b px-8 py-5",
+                div {
+                    h1 { class: "text-[1.75rem] font-normal leading-[1.25] tracking-normal",
+                        "Instance Roles"
+                    }
+                    p { class: "mt-1 text-sm text-muted-foreground",
+                        "Studio-wide permissions (like SQL Server roles). API project access is configured per user or API client under Mapping."
+                    }
                 }
+                Button { onclick: open_create, "New role" }
             }
 
             if let Some(message) = err() {
@@ -145,163 +163,149 @@ pub fn RolesPanel() -> Element {
                 }
             }
 
-            div { class: "grid min-h-0 flex-1 gap-6 p-6 lg:grid-cols-[minmax(320px,420px)_1fr]",
-                Card { class: Some("self-start".into()),
-                    CardHeader { class: Some("px-4 pt-4 pb-0".into()),
-                        CardTitle { class: Some("text-sm".into()),
-                            if is_editing { "Edit role" } else { "Create role" }
-                        }
-                    }
-                    CardContent { class: Some("space-y-3 px-4 pb-4".into()),
-                        div { class: "flex flex-col gap-1.5",
-                            Label { class: Some("text-xs text-muted-foreground".into()), "Id" }
-                            Input {
-                                class: Some("h-9".into()),
-                                value: new_id(),
-                                placeholder: Some("portfolio_viewer".into()),
-                                disabled: is_editing,
-                                oninput: move |e: FormEvent| new_id.set(e.value()),
+            if editor_open() {
+                {
+                    let dialog_title = if creating {
+                        "Role properties — New".to_string()
+                    } else {
+                        format!("Role properties — {}", role_id())
+                    };
+                    rsx! {
+                        div { class: "fixed inset-0 z-[200]", "data-role-properties": "1",
+                            button {
+                                r#type: "button",
+                                class: "absolute inset-0 bg-black/45",
+                                "aria-label": "Close role properties",
+                                onclick: move |_| editor_open.set(false),
                             }
-                        }
-                        div { class: "flex flex-col gap-1.5",
-                            Label { class: Some("text-xs text-muted-foreground".into()), "Name" }
-                            Input {
-                                class: Some("h-9".into()),
-                                value: new_name(),
-                                placeholder: Some("Portfolio viewer".into()),
-                                oninput: move |e: FormEvent| new_name.set(e.value()),
-                            }
-                        }
-                        div { class: "flex flex-col gap-1.5",
-                            Label { class: Some("text-xs text-muted-foreground".into()), "Description" }
-                            Input {
-                                class: Some("h-9".into()),
-                                value: new_desc(),
-                                oninput: move |e: FormEvent| new_desc.set(e.value()),
-                            }
-                        }
-                        div { class: "flex flex-col gap-1.5",
-                            Label { class: Some("text-xs text-muted-foreground".into()), "Permissions" }
-                            div { class: "max-h-48 space-y-0.5 overflow-y-auto rounded-md border p-1.5",
-                                for p in catalog() {
-                                    {
-                                        let pid = json_str(&p, "id");
-                                        let label = json_str(&p, "label");
-                                        let checked = selected_perms().iter().any(|x| x == &pid);
-                                        let pid_t = pid.clone();
-                                        rsx! {
-                                            label { class: "flex cursor-pointer items-start gap-2 rounded-sm px-1.5 py-1.5 text-sm hover:bg-muted/50",
-                                                Checkbox {
-                                                    class: Some("mt-0.5".into()),
-                                                    checked,
-                                                    aria_label: label.clone(),
-                                                    on_checked_change: move |next| {
-                                                        selected_perms.with_mut(|ids| {
-                                                            if next {
-                                                                if !ids.iter().any(|x| x == &pid_t) {
-                                                                    ids.push(pid_t.clone());
-                                                                }
-                                                            } else {
-                                                                ids.retain(|x| x != &pid_t);
+                            aside {
+                                role: "dialog",
+                                "aria-modal": "true",
+                                "aria-label": "{dialog_title}",
+                                class: "absolute inset-4 flex flex-col overflow-hidden rounded-xl border bg-background shadow-2xl sm:inset-5 md:inset-6 md:inset-x-[18%] md:inset-y-10 lg:inset-x-[22%]",
+                                onclick: move |e| e.stop_propagation(),
+                                div { class: "shrink-0 border-b px-4 py-3 text-sm font-medium",
+                                    "{dialog_title}"
+                                }
+                                div { class: "min-h-0 flex-1 space-y-3 overflow-auto p-4",
+                                    div { class: "flex flex-col gap-1.5",
+                                        Label { class: Some("text-xs text-muted-foreground".into()), "Id" }
+                                        Input {
+                                            value: role_id(),
+                                            placeholder: Some("portfolio_viewer".into()),
+                                            disabled: !creating,
+                                            oninput: move |e: FormEvent| role_id.set(e.value()),
+                                        }
+                                    }
+                                    div { class: "flex flex-col gap-1.5",
+                                        Label { class: Some("text-xs text-muted-foreground".into()), "Name" }
+                                        Input {
+                                            value: role_name(),
+                                            placeholder: Some("Portfolio viewer".into()),
+                                            oninput: move |e: FormEvent| role_name.set(e.value()),
+                                        }
+                                    }
+                                    div { class: "flex flex-col gap-1.5",
+                                        Label { class: Some("text-xs text-muted-foreground".into()), "Description" }
+                                        Input {
+                                            value: role_desc(),
+                                            oninput: move |e: FormEvent| role_desc.set(e.value()),
+                                        }
+                                    }
+                                    div { class: "flex flex-col gap-1.5",
+                                        Label { class: Some("text-xs text-muted-foreground".into()), "Permissions" }
+                                        div { class: "max-h-64 space-y-0.5 overflow-y-auto rounded-md border p-1.5",
+                                            for p in catalog() {
+                                                {
+                                                    let pid = json_str(&p, "id");
+                                                    let label = json_str(&p, "label");
+                                                    let checked = selected_perms().iter().any(|x| x == &pid);
+                                                    let pid_t = pid.clone();
+                                                    rsx! {
+                                                        label { class: "flex cursor-pointer items-start gap-2 rounded-sm px-1.5 py-1.5 text-sm hover:bg-muted/50",
+                                                            Checkbox {
+                                                                class: Some("mt-0.5".into()),
+                                                                checked,
+                                                                aria_label: label.clone(),
+                                                                on_checked_change: move |next| {
+                                                                    selected_perms.with_mut(|ids| {
+                                                                        if next {
+                                                                            if !ids.iter().any(|x| x == &pid_t) {
+                                                                                ids.push(pid_t.clone());
+                                                                            }
+                                                                        } else {
+                                                                            ids.retain(|x| x != &pid_t);
+                                                                        }
+                                                                    });
+                                                                },
                                                             }
-                                                        });
-                                                    },
-                                                }
-                                                span { class: "min-w-0 leading-snug",
-                                                    span { class: "block", "{label}" }
-                                                    code { class: "text-[11px] text-muted-foreground", "{pid}" }
+                                                            span { class: "min-w-0 leading-snug",
+                                                                span { class: "block", "{label}" }
+                                                                code { class: "text-[11px] text-muted-foreground", "{pid}" }
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
                                     }
                                 }
-                            }
-                        }
-                        div { class: "flex items-center gap-2",
-                            Button { disabled: creating(), onclick: save,
-                                if is_editing { "Save changes" } else { "Create role" }
-                            }
-                            if is_editing {
-                                Button {
-                                    variant: ButtonVariant::Ghost,
-                                    onclick: move |_| {
-                                        editing_id.set(None);
-                                        new_id.set(String::new());
-                                        new_name.set(String::new());
-                                        new_desc.set(String::new());
-                                        selected_perms.set(Vec::new());
-                                    },
-                                    "Cancel"
+                                PropertiesActions {
+                                    busy: busy(),
+                                    on_save: save,
+                                    on_cancel: move |_| editor_open.set(false),
                                 }
                             }
                         }
                     }
                 }
+            }
 
-                Card { class: Some("flex min-h-0 min-w-0 flex-col overflow-hidden p-0 gap-0".into()),
-                    div { class: "shrink-0 border-b bg-muted/40 px-4 py-3",
-                        h2 { class: "text-sm font-semibold",
-                            if loading() {
-                                "Loading…"
-                            } else {
-                                "{roles().len()} roles"
-                            }
-                        }
+            div { class: "min-h-0 flex-1 space-y-2 overflow-auto p-6",
+                if loading() {
+                    p { class: "text-sm text-muted-foreground", "Loading…" }
+                } else if roles().is_empty() {
+                    Empty { class: Some("border py-10".into()),
+                        EmptyDescription { "No roles yet." }
                     }
-                    if loading() {
-                        CardContent { class: Some("p-4 text-sm text-muted-foreground".into()), "Loading…" }
-                    } else if roles().is_empty() {
-                        Empty { class: Some("border-0 py-10".into()),
-                            EmptyDescription { "No roles" }
-                        }
-                    } else {
-                        div { class: "min-h-0 flex-1 divide-y overflow-y-auto",
-                            for role in roles() {
-                                {
-                                    let name = json_str(&role, "name");
-                                    let id = json_str(&role, "id");
-                                    let desc = json_str(&role, "description");
-                                    let builtin = role.get("builtin").and_then(|x| x.as_bool()).unwrap_or(false);
-                                    let perms = perm_ids(&role);
-                                    let id_edit = id.clone();
-                                    let name_edit = name.clone();
-                                    let desc_edit = desc.clone();
-                                    let perms_edit = perms.clone();
-                                    rsx! {
-                                        div { class: "space-y-2 px-4 py-3",
-                                            div { class: "flex flex-wrap items-start justify-between gap-2",
-                                                div { class: "min-w-0",
-                                                    div { class: "flex flex-wrap items-center gap-2",
-                                                        span { class: "text-sm font-medium", "{name}" }
-                                                        if builtin {
-                                                            span { class: "rounded border px-1.5 py-0.5 text-[11px] text-muted-foreground",
-                                                                "Built-in"
-                                                            }
-                                                        }
-                                                    }
-                                                    code { class: "text-[11px] text-muted-foreground", "{id}" }
-                                                }
-                                                Button {
-                                                    variant: ButtonVariant::Outline,
-                                                    onclick: move |_| {
-                                                        editing_id.set(Some(id_edit.clone()));
-                                                        new_id.set(id_edit.clone());
-                                                        new_name.set(name_edit.clone());
-                                                        new_desc.set(desc_edit.clone());
-                                                        selected_perms.set(perms_edit.clone());
-                                                    },
-                                                    "Edit"
-                                                }
+                } else {
+                    for role in roles() {
+                        {
+                            let name = json_str(&role, "name");
+                            let id = json_str(&role, "id");
+                            let desc = json_str(&role, "description");
+                            let builtin = role.get("builtin").and_then(|x| x.as_bool()).unwrap_or(false);
+                            let perms = perm_ids(&role);
+                            let perm_count = perms.len();
+                            let id_edit = id.clone();
+                            let name_edit = name.clone();
+                            let desc_edit = desc.clone();
+                            let perms_edit = perms.clone();
+                            rsx! {
+                                Card { class: Some("p-0".into()),
+                                    CardContent { class: Some("flex flex-wrap items-center justify-between gap-3 px-4 py-3".into()),
+                                        div { class: "min-w-0",
+                                            div { class: "font-medium", "{name}" }
+                                            div { class: "text-xs text-muted-foreground",
+                                                "{id}"
+                                                if builtin { " · built-in" }
+                                                " · {perm_count} permissions"
+                                                if !desc.is_empty() { " · {desc}" }
                                             }
-                                            if !desc.is_empty() {
-                                                p { class: "text-sm text-muted-foreground", "{desc}" }
-                                            }
-                                            if !perms.is_empty() {
-                                                div { class: "flex flex-wrap gap-1",
-                                                    for p in perms {
-                                                        span { class: "rounded border px-1.5 py-0.5 text-[11px]", "{p}" }
-                                                    }
-                                                }
+                                        }
+                                        div { class: "flex gap-2",
+                                            Button {
+                                                variant: ButtonVariant::Outline,
+                                                class: Some("h-8 text-xs".into()),
+                                                onclick: move |_| {
+                                                    editing_id.set(Some(id_edit.clone()));
+                                                    role_id.set(id_edit.clone());
+                                                    role_name.set(name_edit.clone());
+                                                    role_desc.set(desc_edit.clone());
+                                                    selected_perms.set(perms_edit.clone());
+                                                    editor_open.set(true);
+                                                },
+                                                "Properties"
                                             }
                                         }
                                     }

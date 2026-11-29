@@ -46,7 +46,16 @@ impl AppState {
         storage::get_workflow(&self.db, id).await
     }
 
-    pub async fn create_workflow(&self, mut wf: WorkflowDoc) -> Result<WorkflowDoc> {
+    pub async fn create_workflow(&self, wf: WorkflowDoc) -> Result<WorkflowDoc> {
+        self.create_workflow_as(wf, "system", "system").await
+    }
+
+    pub async fn create_workflow_as(
+        &self,
+        mut wf: WorkflowDoc,
+        actor_id: &str,
+        actor: &str,
+    ) -> Result<WorkflowDoc> {
         // Studio "New workflow" starts empty; seed a manual trigger so validation + canvas work.
         if wf.nodes.is_empty() {
             wf.nodes.push(botflow_workflow_model::WorkflowNode {
@@ -66,12 +75,35 @@ impl AppState {
             ));
         }
         let saved = storage::insert_workflow(&self.db, wf).await?;
-        let _ = storage::insert_audit(&self.db, "system", "workflow.create", &saved.name, "").await;
+        let rid = saved.id.clone().unwrap_or_default();
+        let after = serde_json::to_value(&saved).unwrap_or_else(|_| json!({ "name": saved.name }));
+        let _ = storage::record_change(
+            &self.db,
+            actor_id,
+            actor,
+            "workflow",
+            "create",
+            &rid,
+            &saved.name,
+            None,
+            Some(after),
+        )
+        .await;
         self.sync_api_endpoint_registry(&saved).await;
         Ok(saved)
     }
 
     pub async fn update_workflow(&self, id: &str, wf: WorkflowDoc) -> Result<Option<WorkflowDoc>> {
+        self.update_workflow_as(id, wf, "system", "system").await
+    }
+
+    pub async fn update_workflow_as(
+        &self,
+        id: &str,
+        wf: WorkflowDoc,
+        actor_id: &str,
+        actor: &str,
+    ) -> Result<Option<WorkflowDoc>> {
         let issues = validate_workflow(&wf, Some(&self.registry));
         if !issues.ok() {
             return Err(anyhow!(
@@ -79,19 +111,63 @@ impl AppState {
                 serde_json::to_string(&issues.issues).unwrap_or_default()
             ));
         }
+        let before = storage::get_workflow(&self.db, id)
+            .await?
+            .and_then(|w| serde_json::to_value(&w).ok());
         let saved = storage::update_workflow(&self.db, id, wf).await?;
         if let Some(ref wf) = saved {
-            let _ = storage::insert_audit(&self.db, "system", "workflow.update", id, "").await;
+            let after = serde_json::to_value(wf).unwrap_or_else(|_| json!({ "id": id }));
+            let _ = storage::record_change(
+                &self.db,
+                actor_id,
+                actor,
+                "workflow",
+                "update",
+                id,
+                &wf.name,
+                before,
+                Some(after),
+            )
+            .await;
             self.sync_api_endpoint_registry(wf).await;
         }
         Ok(saved)
     }
 
     pub async fn delete_workflow(&self, id: &str) -> Result<bool> {
+        self.delete_workflow_as(id, "system", "system").await
+    }
+
+    pub async fn delete_workflow_as(
+        &self,
+        id: &str,
+        actor_id: &str,
+        actor: &str,
+    ) -> Result<bool> {
+        let before = storage::get_workflow(&self.db, id)
+            .await?
+            .and_then(|w| serde_json::to_value(&w).ok());
+        let name = before
+            .as_ref()
+            .and_then(|v| v.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(id)
+            .to_string();
         let _ = storage::delete_api_endpoints_for_workflow(&self.db, id).await;
         let ok = storage::delete_workflow(&self.db, id).await?;
         if ok {
-            let _ = storage::insert_audit(&self.db, "system", "workflow.delete", id, "").await;
+            let _ = storage::record_change(
+                &self.db,
+                actor_id,
+                actor,
+                "workflow",
+                "delete",
+                id,
+                &name,
+                before,
+                None,
+            )
+            .await;
         }
         Ok(ok)
     }

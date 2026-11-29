@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::auth::AuthUser;
-use crate::routes::{error_response, HttpState};
+use crate::routes::{audit_actor, error_response, HttpState};
 
 pub fn platform_auth_router() -> Router<HttpState> {
     Router::new()
@@ -74,7 +74,7 @@ struct CreateCompanyBody {
 
 async fn create_company(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Json(body): Json<CreateCompanyBody>,
 ) -> Response {
     match botflow_storage::create_company(
@@ -84,7 +84,33 @@ async fn create_company(
     )
     .await
     {
-        Ok(c) => (StatusCode::CREATED, Json(json!({ "company": c }))).into_response(),
+        Ok(c) => {
+            let (aid, alabel) = audit_actor(&user);
+            let rid = c
+                .get("id")
+                .or_else(|| c.get("_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let rname = c
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&body.name)
+                .to_string();
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "company",
+                "create",
+                &rid,
+                &rname,
+                None,
+                Some(c.clone()),
+            )
+            .await;
+            (StatusCode::CREATED, Json(json!({ "company": c }))).into_response()
+        }
         Err(e) => error_response(e),
     }
 }
@@ -99,10 +125,14 @@ struct PatchCompanyBody {
 
 async fn patch_company(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
     Json(body): Json<PatchCompanyBody>,
 ) -> Response {
+    let before = botflow_storage::get_company(&state.app.db, &id)
+        .await
+        .ok()
+        .flatten();
     match botflow_storage::update_company(
         &state.app.db,
         &id,
@@ -112,7 +142,27 @@ async fn patch_company(
     )
     .await
     {
-        Ok(Some(c)) => Json(json!({ "company": c })).into_response(),
+        Ok(Some(c)) => {
+            let (aid, alabel) = audit_actor(&user);
+            let rname = c
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&id)
+                .to_string();
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "company",
+                "update",
+                &id,
+                &rname,
+                before,
+                Some(c.clone()),
+            )
+            .await;
+            Json(json!({ "company": c })).into_response()
+        }
         Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
         Err(e) => error_response(e),
     }
@@ -120,11 +170,35 @@ async fn patch_company(
 
 async fn delete_company(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
+    let before = botflow_storage::get_company(&state.app.db, &id)
+        .await
+        .ok()
+        .flatten();
+    let rname = before
+        .as_ref()
+        .and_then(|c| c.get("name").and_then(|v| v.as_str()))
+        .unwrap_or(&id)
+        .to_string();
     match botflow_storage::delete_company(&state.app.db, &id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            let (aid, alabel) = audit_actor(&user);
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "company",
+                "delete",
+                &id,
+                &rname,
+                before,
+                None,
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
         Err(e) => error_response(e),
     }
@@ -164,7 +238,7 @@ struct CreateRoleBody {
 
 async fn create_role(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Json(body): Json<CreateRoleBody>,
 ) -> Response {
     match botflow_storage::create_role(
@@ -177,7 +251,22 @@ async fn create_role(
     )
     .await
     {
-        Ok(r) => (StatusCode::CREATED, Json(json!({ "role": r }))).into_response(),
+        Ok(r) => {
+            let (aid, alabel) = audit_actor(&user);
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "role",
+                "create",
+                &body.id,
+                &body.name,
+                None,
+                Some(r.clone()),
+            )
+            .await;
+            (StatusCode::CREATED, Json(json!({ "role": r }))).into_response()
+        }
         Err(e) => error_response(e),
     }
 }
@@ -194,10 +283,14 @@ struct PatchRoleBody {
 
 async fn patch_role(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
     Json(body): Json<PatchRoleBody>,
 ) -> Response {
+    let before = botflow_storage::get_role(&state.app.db, &id)
+        .await
+        .ok()
+        .flatten();
     match botflow_storage::update_role(
         &state.app.db,
         &id,
@@ -208,7 +301,27 @@ async fn patch_role(
     )
     .await
     {
-        Ok(Some(r)) => Json(json!({ "role": r })).into_response(),
+        Ok(Some(r)) => {
+            let (aid, alabel) = audit_actor(&user);
+            let rname = r
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&id)
+                .to_string();
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "role",
+                "update",
+                &id,
+                &rname,
+                before,
+                Some(r.clone()),
+            )
+            .await;
+            Json(json!({ "role": r })).into_response()
+        }
         Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
         Err(e) => error_response(e),
     }
@@ -216,11 +329,35 @@ async fn patch_role(
 
 async fn delete_role(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
+    let before = botflow_storage::get_role(&state.app.db, &id)
+        .await
+        .ok()
+        .flatten();
+    let rname = before
+        .as_ref()
+        .and_then(|r| r.get("name").and_then(|v| v.as_str()))
+        .unwrap_or(&id)
+        .to_string();
     match botflow_storage::delete_role(&state.app.db, &id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            let (aid, alabel) = audit_actor(&user);
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "role",
+                "delete",
+                &id,
+                &rname,
+                before,
+                None,
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
         Err(e) => error_response(e),
     }

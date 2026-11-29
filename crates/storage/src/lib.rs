@@ -10,8 +10,10 @@ use mongodb::{
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tracing::info;
 
+mod audit;
 mod platform_auth;
 mod principals;
+pub use audit::*;
 pub use platform_auth::*;
 pub use principals::*;
 
@@ -159,6 +161,18 @@ impl Db {
         let _ = self
             .audit_events
             .create_index(IndexModel::builder().keys(doc! { "actorId": 1, "at": -1 }).build())
+            .await;
+        let _ = self
+            .audit_events
+            .create_index(IndexModel::builder().keys(doc! { "at": -1 }).build())
+            .await;
+        let _ = self
+            .audit_events
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! { "resourceType": 1, "resourceId": 1, "at": -1 })
+                    .build(),
+            )
             .await;
         let _ = botflow_db(self)
             .collection::<Document>("refresh_tokens")
@@ -399,10 +413,12 @@ pub async fn list_runs(db: &Db, workflow_id: Option<&str>, limit: i64) -> Result
     Ok(out)
 }
 
+/// Legacy thin audit insert — prefer [`record_audit`] / [`record_change`].
 pub async fn insert_audit(db: &Db, actor: &str, action: &str, resource: &str, detail: &str) -> Result<()> {
     insert_audit_for(db, actor, actor, action, resource, detail).await
 }
 
+/// Legacy thin audit insert — prefer [`record_audit`] / [`record_change`].
 pub async fn insert_audit_for(
     db: &Db,
     actor_id: &str,
@@ -411,17 +427,25 @@ pub async fn insert_audit_for(
     resource: &str,
     detail: &str,
 ) -> Result<()> {
-    db.audit_events
-        .insert_one(doc! {
-            "at": mongodb::bson::DateTime::now(),
-            "actorId": actor_id,
-            "actor": actor_label,
-            "action": action,
-            "resource": resource,
-            "detail": detail,
-        })
-        .await?;
-    Ok(())
+    let (resource_type, _) = action
+        .split_once('.')
+        .map(|(t, _)| (t, ()))
+        .unwrap_or(("unknown", ()));
+    record_audit(
+        db,
+        AuditRecord {
+            actor_id,
+            actor: actor_label,
+            action,
+            resource_type,
+            resource_id: resource,
+            resource_name: resource,
+            before: None,
+            after: None,
+            detail,
+        },
+    )
+    .await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -749,24 +773,20 @@ pub async fn list_audit_scoped(
     limit: i64,
     actor_id: Option<&str>,
 ) -> Result<Vec<Document>> {
-    let filter = match actor_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(aid) => doc! {
-            "$or": [
-                { "actorId": aid },
-                { "actor": aid },
-            ]
+    let values = list_audit_filtered(
+        db,
+        AuditListFilter {
+            actor_id,
+            limit,
+            ..Default::default()
         },
-        None => doc! {},
-    };
-    let mut cursor = db
-        .audit_events
-        .find(filter)
-        .sort(doc! { "at": -1 })
-        .limit(limit)
-        .await?;
+    )
+    .await?;
     let mut out = Vec::new();
-    while let Some(doc) = cursor.try_next().await? {
-        out.push(doc);
+    for v in values {
+        if let Ok(d) = mongodb::bson::to_document(&v) {
+            out.push(d);
+        }
     }
     Ok(out)
 }
@@ -1198,6 +1218,34 @@ pub async fn find_user_by_identity(db: &Db, identity: &str) -> Result<Option<ser
     Ok(Some(user_document_to_json(doc)?))
 }
 
+/// Verifies a plaintext password against the stored local-sha256 hash.
+pub async fn verify_user_password(db: &Db, identity: &str, password: &str) -> Result<bool> {
+    let filter = doc! {
+        "$or": [
+            { "id": identity },
+            { "username": identity },
+            { "email": identity },
+        ]
+    };
+    let Some(doc) = users_coll(db).find_one(filter).await? else {
+        return Ok(false);
+    };
+    let stored = doc.get_str("password").unwrap_or("");
+    if stored.is_empty() {
+        return Ok(false);
+    }
+    Ok(stored == hash_local_password(password))
+}
+
+/// Returns true when another user already owns this email.
+pub async fn email_taken_by_other(db: &Db, email: &str, exclude_user_id: &str) -> Result<bool> {
+    let filter = doc! {
+        "email": email,
+        "id": { "$ne": exclude_user_id },
+    };
+    Ok(users_coll(db).find_one(filter).await?.is_some())
+}
+
 pub async fn update_user_by_id(
     db: &Db,
     id: &str,
@@ -1253,6 +1301,17 @@ pub async fn upsert_local_user_profile(
     name: Option<&str>,
     company_name: Option<&str>,
 ) -> Result<serde_json::Value> {
+    upsert_local_user_profile_ext(db, id, name, company_name, None, None).await
+}
+
+pub async fn upsert_local_user_profile_ext(
+    db: &Db,
+    id: &str,
+    name: Option<&str>,
+    company_name: Option<&str>,
+    email: Option<&str>,
+    password_hash: Option<&str>,
+) -> Result<serde_json::Value> {
     let mut set = Document::new();
     if let Some(n) = name.filter(|s| !s.is_empty()) {
         set.insert("name", n);
@@ -1260,15 +1319,21 @@ pub async fn upsert_local_user_profile(
     if let Some(c) = company_name {
         set.insert("companyName", c);
     }
+    if let Some(e) = email.filter(|s| !s.is_empty()) {
+        set.insert("email", e);
+    }
+    if let Some(p) = password_hash.filter(|s| !s.is_empty()) {
+        set.insert("password", p);
+    }
     set.insert("updatedAt", Utc::now().to_rfc3339());
     let res = users_coll(db)
         .update_one(user_id_filter(id), doc! { "$set": &set })
         .await?;
     if res.matched_count == 0 {
-        let doc = doc! {
+        let mut doc = doc! {
             "id": id,
             "name": name.filter(|s| !s.is_empty()).unwrap_or("Local"),
-            "email": "local@botflow",
+            "email": email.filter(|s| !s.is_empty()).unwrap_or("local@botflow"),
             "username": "local",
             "displayUsername": "local",
             "role": "admin",
@@ -1277,6 +1342,9 @@ pub async fn upsert_local_user_profile(
             "createdAt": Utc::now().to_rfc3339(),
             "updatedAt": Utc::now().to_rfc3339(),
         };
+        if let Some(p) = password_hash.filter(|s| !s.is_empty()) {
+            doc.insert("password", p);
+        }
         return insert_user(db, doc).await;
     }
     find_user_by_id(db, id)

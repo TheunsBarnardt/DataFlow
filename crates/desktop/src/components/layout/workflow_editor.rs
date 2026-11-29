@@ -10,8 +10,8 @@ use crate::components::icons::{
 };
 use crate::components::panels::{
     api_endpoint_form_fields, build_run_input, json_bool, json_id, json_string, needs_execute_dialog,
-    ChatPanel, ExecuteWorkflowDialog, FormField, NodeCatalogItem, NodesPanel, NodesPanelVariant,
-    RunsPanel, WorkflowApiInsights,
+    AuditEventCard, ChatPanel, ExecuteWorkflowDialog, FormField, NodeCatalogItem, NodesPanel,
+    NodesPanelVariant, RunsPanel, WorkflowApiInsights,
 };
 use crate::components::ui::{
     Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, ConfirmDeleteDialog, Switch,
@@ -160,7 +160,10 @@ pub fn WorkflowEditor(
         let id = wf_id_history.clone();
         let _ = refresh_key;
         spawn(async move {
-            let path = format!("/api/audit?resourceId={}&limit=50", urlencoding_quote(&id));
+            let path = format!(
+                "/api/audit?resourceType=workflow&resourceId={}&limit=50",
+                urlencoding_quote(&id)
+            );
             match crate::api::get_json(&path).await {
                 Ok(v) => {
                     history_events.set(
@@ -534,7 +537,7 @@ pub fn WorkflowEditor(
                             div {
                                 h2 { class: "text-base font-semibold", "History" }
                                 p { class: "text-xs text-muted-foreground",
-                                    "Audit trail for this workflow (v{workflow_version()})."
+                                    "Who changed this workflow, when, and what (v{workflow_version()}). Expand a row for detail."
                                 }
                             }
                             button {
@@ -547,26 +550,11 @@ pub fn WorkflowEditor(
                     div { class: "min-h-0 flex-1 overflow-y-auto px-4 pb-4",
                         div { class: "flex flex-col gap-2 pt-2",
                             for ev in history_events().iter().cloned() {
-                                {
-                                    let action = ev.get("action").map(json_string).unwrap_or_default();
-                                    let actor = ev.get("actor").map(json_string).unwrap_or_default();
-                                    let at = ev.get("at").map(json_string).unwrap_or_default();
-                                    rsx! {
-                                        div {
-                                            key: "{json_id(&ev)}",
-                                            class: "rounded-md border bg-card p-2 text-sm",
-                                            Badge { variant: BadgeVariant::Outline, "{action}" }
-                                            div { class: "mt-1 text-xs text-muted-foreground",
-                                                span { class: "font-medium text-foreground", "{actor}" }
-                                                " · {at}"
-                                            }
-                                        }
-                                    }
-                                }
+                                AuditEventCard { key: "{json_id(&ev)}", event: ev }
                             }
                             if history_events().is_empty() && !history_loading() {
                                 div { class: "rounded-md border border-dashed p-6 text-center text-sm text-muted-foreground",
-                                    "No history yet. Save or run this workflow to populate it."
+                                    "No history yet. Save this workflow to populate the change trail."
                                 }
                             }
                             if history_loading() {
