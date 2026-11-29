@@ -225,12 +225,11 @@ pub fn UsersPanel() -> Element {
     };
 
     let save = move |_| {
-        busy.set(true);
         let creating = editing_id().is_none();
         let eid = editing_id();
         let body_name = name();
         let body_user = username();
-        let body_email = email();
+        let body_email = email().trim().to_string();
         let body_pass = password();
         let body_company_id = company_id();
         let body_company_name = companies()
@@ -246,6 +245,24 @@ pub fn UsersPanel() -> Element {
             .collect();
         let status = if enabled() { "active" } else { "disabled" };
         let connect = if connect_grant() { "grant" } else { "deny" };
+
+        if let Err(msg) = botflow_security::credentials::validate_email(&body_email) {
+            err.set(Some(msg.into()));
+            return;
+        }
+        if creating {
+            if let Err(msg) = botflow_security::credentials::validate_password(&body_pass) {
+                err.set(Some(msg.into()));
+                return;
+            }
+        } else if !body_pass.is_empty() {
+            if let Err(msg) = botflow_security::credentials::validate_password(&body_pass) {
+                err.set(Some(msg.into()));
+                return;
+            }
+        }
+
+        busy.set(true);
         spawn(async move {
             let primary = roles.first().cloned().unwrap_or_else(|| "editor".into());
             let result = if creating {
@@ -267,20 +284,21 @@ pub fn UsersPanel() -> Element {
                 )
                 .await
             } else if let Some(uid) = eid {
-                crate::api::patch_json(
-                    &format!("/api/users/{uid}"),
-                    serde_json::json!({
-                        "name": body_name,
-                        "companyId": body_company_id,
-                        "companyName": body_company_name,
-                        "role": primary,
-                        "instanceRoleIds": roles,
-                        "projectMappings": maps,
-                        "status": status,
-                        "connect": connect,
-                    }),
-                )
-                .await
+                let mut body = serde_json::json!({
+                    "name": body_name,
+                    "email": body_email,
+                    "companyId": body_company_id,
+                    "companyName": body_company_name,
+                    "role": primary,
+                    "instanceRoleIds": roles,
+                    "projectMappings": maps,
+                    "status": status,
+                    "connect": connect,
+                });
+                if !body_pass.is_empty() {
+                    body["password"] = serde_json::json!(body_pass);
+                }
+                crate::api::patch_json(&format!("/api/users/{uid}"), body).await
             } else {
                 Err("missing id".into())
             };

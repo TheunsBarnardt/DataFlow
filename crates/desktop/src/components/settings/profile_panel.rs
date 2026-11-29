@@ -1,8 +1,8 @@
 use dioxus::prelude::*;
 
 use crate::components::ui::{
-    Alert, AlertDescription, AlertVariant, Button, Card, CardContent, Input,
-    Label, Skeleton,
+    Alert, AlertDescription, AlertVariant, Button, Card, CardContent, EmailValidationHint, Input,
+    Label, PasswordRequirementsChecklist, Skeleton,
 };
 
 fn json_str(v: &serde_json::Value, key: &str) -> String {
@@ -57,8 +57,8 @@ pub fn ProfilePanel() -> Element {
         let new_pw = new_password();
         let confirm_pw = confirm_password();
 
-        if next_email.is_empty() {
-            err.set(Some("Email is required".into()));
+        if let Err(msg) = botflow_security::credentials::validate_email(&next_email) {
+            err.set(Some(msg.into()));
             ok.set(None);
             return;
         }
@@ -68,8 +68,8 @@ pub fn ProfilePanel() -> Element {
                 ok.set(None);
                 return;
             }
-            if new_pw.len() < 8 {
-                err.set(Some("New password must be at least 8 characters".into()));
+            if let Err(msg) = botflow_security::credentials::validate_password(&new_pw) {
+                err.set(Some(msg.into()));
                 ok.set(None);
                 return;
             }
@@ -190,6 +190,7 @@ pub fn ProfilePanel() -> Element {
                                 value: email(),
                                 oninput: move |e: FormEvent| email.set(e.value()),
                             }
+                            EmailValidationHint { email: email() }
                         }
                         div { class: "flex flex-col gap-1.5",
                             Label { class: Some("text-xs text-muted-foreground".into()), "Display name" }
@@ -228,6 +229,9 @@ pub fn ProfilePanel() -> Element {
                                     autocomplete: Some("new-password".into()),
                                     value: new_password(),
                                     oninput: move |e: FormEvent| new_password.set(e.value()),
+                                }
+                                if !new_password().is_empty() {
+                                    PasswordRequirementsChecklist { password: new_password() }
                                 }
                             }
                             div { class: "flex flex-col gap-1.5",

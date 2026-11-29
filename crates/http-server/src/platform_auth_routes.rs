@@ -64,12 +64,64 @@ async fn get_company(
     }
 }
 
+fn company_crm_from_body(
+    external_ref: Option<String>,
+    website: Option<String>,
+    phone: Option<String>,
+    email: Option<String>,
+    industry: Option<String>,
+    description: Option<String>,
+    address: Option<String>,
+    city: Option<String>,
+    state: Option<String>,
+    postal_code: Option<String>,
+    country: Option<String>,
+    company_type: Option<String>,
+) -> botflow_storage::CompanyCrmFields {
+    botflow_storage::CompanyCrmFields {
+        external_ref,
+        website,
+        phone,
+        email,
+        industry,
+        description,
+        address,
+        city,
+        state,
+        postal_code,
+        country,
+        company_type,
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateCompanyBody {
     name: String,
     #[serde(default)]
     external_ref: Option<String>,
+    #[serde(default)]
+    website: Option<String>,
+    #[serde(default)]
+    phone: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    industry: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    address: Option<String>,
+    #[serde(default)]
+    city: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    postal_code: Option<String>,
+    #[serde(default)]
+    country: Option<String>,
+    #[serde(default, rename = "type")]
+    company_type: Option<String>,
 }
 
 async fn create_company(
@@ -77,12 +129,21 @@ async fn create_company(
     user: AuthUser,
     Json(body): Json<CreateCompanyBody>,
 ) -> Response {
-    match botflow_storage::create_company(
-        &state.app.db,
-        &body.name,
-        body.external_ref.as_deref(),
-    )
-    .await
+    let crm = company_crm_from_body(
+        body.external_ref,
+        body.website,
+        body.phone,
+        body.email,
+        body.industry,
+        body.description,
+        body.address,
+        body.city,
+        body.state,
+        body.postal_code,
+        body.country,
+        body.company_type,
+    );
+    match botflow_storage::create_company(&state.app.db, &body.name, crm).await
     {
         Ok(c) => {
             let (aid, alabel) = audit_actor(&user);
@@ -121,6 +182,18 @@ struct PatchCompanyBody {
     name: Option<String>,
     status: Option<String>,
     external_ref: Option<String>,
+    website: Option<String>,
+    phone: Option<String>,
+    email: Option<String>,
+    industry: Option<String>,
+    description: Option<String>,
+    address: Option<String>,
+    city: Option<String>,
+    state: Option<String>,
+    postal_code: Option<String>,
+    country: Option<String>,
+    #[serde(rename = "type")]
+    company_type: Option<String>,
 }
 
 async fn patch_company(
@@ -133,12 +206,26 @@ async fn patch_company(
         .await
         .ok()
         .flatten();
+    let crm = company_crm_from_body(
+        body.external_ref,
+        body.website,
+        body.phone,
+        body.email,
+        body.industry,
+        body.description,
+        body.address,
+        body.city,
+        body.state,
+        body.postal_code,
+        body.country,
+        body.company_type,
+    );
     match botflow_storage::update_company(
         &state.app.db,
         &id,
         body.name.as_deref(),
         body.status.as_deref(),
-        body.external_ref.as_deref(),
+        crm,
     )
     .await
     {

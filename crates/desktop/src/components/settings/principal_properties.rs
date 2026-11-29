@@ -5,7 +5,8 @@ use dioxus::prelude::*;
 use crate::components::icons::Copy;
 use crate::components::ui::{
     Button, ButtonSize, ButtonVariant, Checkbox, DataTable, DataTableBody, DataTableCell,
-    DataTableHead, DataTableHeader, DataTableRow, Input, Label, Select, SelectOption, Switch,
+    DataTableHead, DataTableHeader, DataTableRow, EmailValidationHint, Input, Label,
+    PasswordRequirementsChecklist, Select, SelectOption, Switch,
 };
 
 /// Seconds for API client expiry presets (never = empty / omit).
@@ -830,14 +831,28 @@ pub fn UserGeneralPage(
                     value: email(),
                     oninput: move |e: FormEvent| email.set(e.value()),
                 }
+                EmailValidationHint { email: email() }
             }
-            if creating {
-                div { class: "flex flex-col gap-1.5",
-                    Label { class: Some("text-xs text-muted-foreground".into()), "Password" }
-                    Input {
-                        r#type: Some("password".into()),
-                        value: password(),
-                        oninput: move |e: FormEvent| password.set(e.value()),
+            div { class: "flex flex-col gap-1.5",
+                Label { class: Some("text-xs text-muted-foreground".into()),
+                    if creating { "Password" } else { "New password" }
+                }
+                Input {
+                    r#type: Some("password".into()),
+                    value: password(),
+                    autocomplete: Some("new-password".into()),
+                    placeholder: if creating {
+                        None
+                    } else {
+                        Some("Leave blank to keep current password".into())
+                    },
+                    oninput: move |e: FormEvent| password.set(e.value()),
+                }
+                if creating || !password().is_empty() {
+                    PasswordRequirementsChecklist { password: password() }
+                } else {
+                    p { class: "text-xs text-muted-foreground",
+                        "Leave blank to keep the current password."
                     }
                 }
             }

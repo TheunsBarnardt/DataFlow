@@ -16,6 +16,7 @@ base64 = { workspace = true }
 botflow-app = { workspace = true }
 botflow-application-services = { workspace = true }
 botflow-node-api = { workspace = true }
+botflow-security = { workspace = true }
 botflow-workflow-model = { workspace = true }
 chrono = { workspace = true }
 dioxus = { version = "0.7", features = ["desktop"] }

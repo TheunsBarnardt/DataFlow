@@ -1,5 +1,6 @@
 mod authentication_panel;
 mod companies_panel;
+mod company_properties;
 mod cutover_panel;
 mod dataflow_api_panel;
 mod principal_properties;

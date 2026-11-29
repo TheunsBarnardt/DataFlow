@@ -10,6 +10,7 @@ mod checkbox;
 mod code_editor;
 mod code_textarea;
 mod confirm_delete_dialog;
+mod credential_validation;
 mod dialog;
 mod data_table;
 mod empty;
@@ -38,6 +39,7 @@ pub use checkbox::Checkbox;
 pub use code_editor::CodeEditor;
 pub use code_textarea::CodeTextarea;
 pub use confirm_delete_dialog::ConfirmDeleteDialog;
+pub use credential_validation::{EmailValidationHint, PasswordRequirementsChecklist};
 pub use dialog::{
     Dialog, DialogAction, DialogBody, DialogClose, DialogContent, DialogDescription, DialogFooter,
     DialogHeader, DialogTitle,

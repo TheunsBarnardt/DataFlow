@@ -153,6 +153,66 @@ pub async fn list_permissions_catalog() -> Value {
 
 // --- Companies ---
 
+/// Optional CRM / contact fields stored on a company document.
+#[derive(Debug, Clone, Default)]
+pub struct CompanyCrmFields {
+    pub external_ref: Option<String>,
+    pub website: Option<String>,
+    pub phone: Option<String>,
+    pub email: Option<String>,
+    pub industry: Option<String>,
+    pub description: Option<String>,
+    pub address: Option<String>,
+    pub city: Option<String>,
+    pub state: Option<String>,
+    pub postal_code: Option<String>,
+    pub country: Option<String>,
+    /// Relationship type: prospect, customer, partner, vendor, other.
+    pub company_type: Option<String>,
+}
+
+fn insert_optional_str(doc: &mut Document, key: &str, value: Option<&str>) {
+    if let Some(v) = value.map(str::trim).filter(|s| !s.is_empty()) {
+        doc.insert(key, v);
+    }
+}
+
+fn set_optional_str(set: &mut Document, key: &str, value: Option<&str>) {
+    if let Some(v) = value {
+        set.insert(key, v.trim());
+    }
+}
+
+fn apply_crm_fields_on_create(doc: &mut Document, crm: &CompanyCrmFields) {
+    insert_optional_str(doc, "externalRef", crm.external_ref.as_deref());
+    insert_optional_str(doc, "website", crm.website.as_deref());
+    insert_optional_str(doc, "phone", crm.phone.as_deref());
+    insert_optional_str(doc, "email", crm.email.as_deref());
+    insert_optional_str(doc, "industry", crm.industry.as_deref());
+    insert_optional_str(doc, "description", crm.description.as_deref());
+    insert_optional_str(doc, "address", crm.address.as_deref());
+    insert_optional_str(doc, "city", crm.city.as_deref());
+    insert_optional_str(doc, "state", crm.state.as_deref());
+    insert_optional_str(doc, "postalCode", crm.postal_code.as_deref());
+    insert_optional_str(doc, "country", crm.country.as_deref());
+    insert_optional_str(doc, "type", crm.company_type.as_deref());
+}
+
+fn apply_crm_fields_on_update(set: &mut Document, crm: &CompanyCrmFields) {
+    set_optional_str(set, "externalRef", crm.external_ref.as_deref());
+    set_optional_str(set, "website", crm.website.as_deref());
+    set_optional_str(set, "phone", crm.phone.as_deref());
+    set_optional_str(set, "email", crm.email.as_deref());
+    set_optional_str(set, "industry", crm.industry.as_deref());
+    set_optional_str(set, "description", crm.description.as_deref());
+    set_optional_str(set, "address", crm.address.as_deref());
+    set_optional_str(set, "city", crm.city.as_deref());
+    set_optional_str(set, "state", crm.state.as_deref());
+    set_optional_str(set, "postalCode", crm.postal_code.as_deref());
+    set_optional_str(set, "country", crm.country.as_deref());
+    set_optional_str(set, "type", crm.company_type.as_deref());
+}
+
 pub async fn list_companies(db: &Db) -> Result<Vec<Value>> {
     let mut cursor = companies_coll(db)
         .find(doc! {})
@@ -172,7 +232,11 @@ pub async fn get_company(db: &Db, id: &str) -> Result<Option<Value>> {
     Ok(Some(document_to_json(doc)?))
 }
 
-pub async fn create_company(db: &Db, name: &str, external_ref: Option<&str>) -> Result<Value> {
+pub async fn create_company(
+    db: &Db,
+    name: &str,
+    crm: CompanyCrmFields,
+) -> Result<Value> {
     let name = name.trim();
     if name.is_empty() {
         anyhow::bail!("name required");
@@ -185,9 +249,7 @@ pub async fn create_company(db: &Db, name: &str, external_ref: Option<&str>) -> 
         "createdAt": now(),
         "updatedAt": now(),
     };
-    if let Some(ext) = external_ref.map(str::trim).filter(|s| !s.is_empty()) {
-        doc.insert("externalRef", ext);
-    }
+    apply_crm_fields_on_create(&mut doc, &crm);
     companies_coll(db).insert_one(doc.clone()).await?;
     document_to_json(doc)
 }
@@ -197,7 +259,7 @@ pub async fn update_company(
     id: &str,
     name: Option<&str>,
     status: Option<&str>,
-    external_ref: Option<&str>,
+    crm: CompanyCrmFields,
 ) -> Result<Option<Value>> {
     let mut set = Document::new();
     if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
@@ -206,9 +268,7 @@ pub async fn update_company(
     if let Some(s) = status.map(str::trim).filter(|s| !s.is_empty()) {
         set.insert("status", s);
     }
-    if let Some(ext) = external_ref {
-        set.insert("externalRef", ext.trim());
-    }
+    apply_crm_fields_on_update(&mut set, &crm);
     if set.is_empty() {
         anyhow::bail!("No values to update");
     }

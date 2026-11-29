@@ -10,7 +10,7 @@ use axum::{
     Json, Router,
 };
 use botflow_application_services::AppState;
-use botflow_security::JwtAuth;
+use botflow_security::{credentials, JwtAuth};
 use botflow_workflow_model::WorkflowDoc;
 use futures::stream::Stream;
 use serde::Deserialize;
@@ -261,10 +261,10 @@ async fn patch_me(
             .into_response();
     }
     if let Some(pw) = new_password {
-        if pw.len() < 8 {
+        if let Err(msg) = credentials::validate_password(pw) {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "New password must be at least 8 characters" })),
+                Json(json!({ "error": msg })),
             )
                 .into_response();
         }
@@ -287,10 +287,10 @@ async fn patch_me(
         .to_string();
 
     if let Some(e) = email {
-        if !e.contains('@') {
+        if let Err(msg) = credentials::validate_email(e) {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "Enter a valid email address" })),
+                Json(json!({ "error": msg })),
             )
                 .into_response();
         }
@@ -459,6 +459,31 @@ async fn create_user_handler(
         )
             .into_response();
     }
+    if let Err(msg) = credentials::validate_email(email) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": msg })),
+        )
+            .into_response();
+    }
+    if let Err(msg) = credentials::validate_password(&body.password) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": msg })),
+        )
+            .into_response();
+    }
+    match botflow_storage::email_taken_by_other(&state.app.db, email, "").await {
+        Ok(true) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "Email is already in use" })),
+            )
+                .into_response();
+        }
+        Ok(false) => {}
+        Err(err) => return error_response(err),
+    }
     let role = body
         .role
         .as_deref()
@@ -571,6 +596,11 @@ struct PatchUserBody {
     company_ids: Option<Vec<String>>,
     name: Option<String>,
     #[serde(default)]
+    email: Option<String>,
+    /// Optional password reset when editing a user (leave empty to keep current).
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
     api_access: Option<Value>,
     #[serde(default)]
     project_mappings: Option<Value>,
@@ -631,6 +661,46 @@ async fn patch_user_handler(
     if let Some(name) = body.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         set.insert("name", name);
     }
+    let email = body
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(e) = email {
+        if let Err(msg) = credentials::validate_email(e) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": msg })),
+            )
+                .into_response();
+        }
+        match botflow_storage::email_taken_by_other(&state.app.db, e, &id).await {
+            Ok(true) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({ "error": "Email is already in use" })),
+                )
+                    .into_response();
+            }
+            Ok(false) => set.insert("email", e),
+            Err(err) => return error_response(err),
+        };
+    }
+    let new_password = body
+        .password
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(pw) = new_password {
+        if let Err(msg) = credentials::validate_password(pw) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": msg })),
+            )
+                .into_response();
+        }
+        set.insert("password", botflow_storage::hash_local_password(pw));
+    }
     if let Some(mappings) = &body.project_mappings {
         match mongodb::bson::to_bson(mappings) {
             Ok(b) => {
@@ -681,12 +751,18 @@ async fn patch_user_handler(
             if let Some(company) = body.company_name.as_ref() {
                 overlay.company_name = Some(company.clone());
             }
+            if let Some(e) = email {
+                overlay.email = Some(e.to_string());
+            }
         }
-        let _ = botflow_storage::upsert_local_user_profile(
+        let password_hash = new_password.map(botflow_storage::hash_local_password);
+        let _ = botflow_storage::upsert_local_user_profile_ext(
             &state.app.db,
             "local",
             body.name.as_deref().map(str::trim),
             body.company_name.as_deref(),
+            email,
+            password_hash.as_deref(),
         )
         .await;
         let user = apply_local_overlay(default_local_user());

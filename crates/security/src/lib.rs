@@ -74,6 +74,116 @@ impl SecretBox {
     }
 }
 
+/// Account email / password rules used by Studio create+update flows.
+pub mod credentials {
+    /// True when `s` looks like a usable email address (local@domain.tld).
+    pub fn is_valid_email(s: &str) -> bool {
+        let s = s.trim();
+        if s.is_empty() || s.len() > 254 || s.contains(char::is_whitespace) {
+            return false;
+        }
+        let Some((local, domain)) = s.split_once('@') else {
+            return false;
+        };
+        if local.is_empty() || local.len() > 64 || domain.is_empty() {
+            return false;
+        }
+        if local.starts_with('.') || local.ends_with('.') || local.contains("..") {
+            return false;
+        }
+        if domain.starts_with('.') || domain.ends_with('.') || domain.contains("..") {
+            return false;
+        }
+        if !domain.contains('.') {
+            return false;
+        }
+        // Domain labels: letters/digits/hyphen; TLD at least 2 alpha chars.
+        let mut labels = domain.split('.');
+        let mut count = 0usize;
+        for label in labels.by_ref() {
+            count += 1;
+            if label.is_empty() || label.len() > 63 {
+                return false;
+            }
+            if label.starts_with('-') || label.ends_with('-') {
+                return false;
+            }
+            if !label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                return false;
+            }
+        }
+        if count < 2 {
+            return false;
+        }
+        let tld = domain.rsplit('.').next().unwrap_or("");
+        tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PasswordChecks {
+        pub over_8_chars: bool,
+        pub has_number: bool,
+        pub has_special: bool,
+        pub has_upper_and_lower: bool,
+    }
+
+    impl PasswordChecks {
+        pub fn evaluate(password: &str) -> Self {
+            let has_upper = password.chars().any(|c| c.is_ascii_uppercase());
+            let has_lower = password.chars().any(|c| c.is_ascii_lowercase());
+            Self {
+                // "over 8 characters" ⇒ strictly more than 8.
+                over_8_chars: password.chars().count() > 8,
+                has_number: password.chars().any(|c| c.is_ascii_digit()),
+                has_special: password.chars().any(|c| !c.is_ascii_alphanumeric()),
+                has_upper_and_lower: has_upper && has_lower,
+            }
+        }
+
+        pub fn ok(self) -> bool {
+            self.over_8_chars && self.has_number && self.has_special && self.has_upper_and_lower
+        }
+
+        pub fn checklist() -> &'static [(&'static str, fn(&Self) -> bool)] {
+            &[
+                ("Password must be over 8 characters", |c| c.over_8_chars),
+                ("Password must contain 1 number", |c| c.has_number),
+                ("Password must contain 1 special character", |c| c.has_special),
+                (
+                    "Password must contain 1 upper case and 1 lower case letter",
+                    |c| c.has_upper_and_lower,
+                ),
+            ]
+        }
+    }
+
+    pub fn validate_email(email: &str) -> Result<(), &'static str> {
+        if email.trim().is_empty() {
+            return Err("Email is required");
+        }
+        if !is_valid_email(email) {
+            return Err("Enter a valid email address");
+        }
+        Ok(())
+    }
+
+    pub fn validate_password(password: &str) -> Result<(), &'static str> {
+        let checks = PasswordChecks::evaluate(password);
+        if checks.ok() {
+            return Ok(());
+        }
+        for (label, test) in PasswordChecks::checklist() {
+            if !test(&checks) {
+                return Err(*label);
+            }
+        }
+        Err("Password does not meet requirements")
+    }
+}
+
 pub fn redact_value(value: &Value) -> Value {
     const SENSITIVE: &[&str] = &[
         "password",
@@ -248,5 +358,36 @@ mod tests {
         let g = SsrfGuard::default();
         assert!(g.validate_url("http://127.0.0.1/x").is_err());
         assert!(g.validate_url("https://example.com").is_ok());
+    }
+
+    #[test]
+    fn email_validation() {
+        assert!(credentials::is_valid_email("julian@me.com"));
+        assert!(credentials::is_valid_email("a.b+c@example.co.uk"));
+        assert!(!credentials::is_valid_email(""));
+        assert!(!credentials::is_valid_email("not-an-email"));
+        assert!(!credentials::is_valid_email("a@b"));
+        assert!(!credentials::is_valid_email("a @b.com"));
+        assert!(!credentials::is_valid_email("@me.com"));
+    }
+
+    #[test]
+    fn password_validation() {
+        let weak = credentials::PasswordChecks::evaluate("short");
+        assert!(!weak.ok());
+        assert!(!weak.over_8_chars);
+
+        let almost = credentials::PasswordChecks::evaluate("Password1");
+        assert!(almost.over_8_chars);
+        assert!(almost.has_number);
+        assert!(almost.has_upper_and_lower);
+        assert!(!almost.has_special);
+        assert!(credentials::validate_password("Password1").is_err());
+
+        assert!(credentials::validate_password("Password1!").is_ok());
+        assert_eq!(
+            credentials::PasswordChecks::evaluate("Password1!").ok(),
+            true
+        );
     }
 }

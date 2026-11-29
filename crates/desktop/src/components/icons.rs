@@ -377,6 +377,23 @@ pub fn CircleCheck(#[props(default)] class: Option<String>) -> Element {
 }
 
 #[component]
+pub fn CircleX(#[props(default)] class: Option<String>) -> Element {
+    rsx! {
+        svg {
+            xmlns: "http://www.w3.org/2000/svg",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "1.75",
+            class: class.clone().unwrap_or_else(|| "h-4 w-4".into()),
+            circle { cx: "12", cy: "12", r: "10" }
+            path { d: "m15 9-6 6" }
+            path { d: "m9 9 6 6" }
+        }
+    }
+}
+
+#[component]
 pub fn CircleAlert(#[props(default)] class: Option<String>) -> Element {
     rsx! {
         svg {
