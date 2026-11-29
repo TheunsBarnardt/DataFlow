@@ -2,7 +2,9 @@
 
 use dioxus::prelude::*;
 
-use crate::components::ui::{Input, Label, Select, SelectOption};
+use crate::components::ui::{
+    Country, Input, InputPhone, Label, PhoneNumber, Select, SelectOption,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CompanyPropertiesPage {
@@ -83,7 +85,8 @@ const COMPANY_TYPES: &[(&str, &str)] = &[
 #[component]
 pub fn CompanyCrmPage(
     website: Signal<String>,
-    phone: Signal<String>,
+    phone_number: Signal<PhoneNumber>,
+    phone_country: Signal<Country>,
     email: Signal<String>,
     industry: Signal<String>,
     company_type: Signal<String>,
@@ -111,10 +114,9 @@ pub fn CompanyCrmPage(
                 }
                 div { class: "flex flex-col gap-1.5",
                     Label { class: Some("text-xs text-muted-foreground".into()), "Phone" }
-                    Input {
-                        value: phone(),
-                        placeholder: Some("+27 11 555 0100".into()),
-                        oninput: move |e: FormEvent| phone.set(e.value()),
+                    InputPhone {
+                        value_signal: Some(phone_number),
+                        country_signal: Some(phone_country),
                     }
                 }
                 div { class: "flex flex-col gap-1.5",

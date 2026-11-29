@@ -291,17 +291,26 @@ pub async fn record_audit(db: &Db, rec: AuditRecord<'_>) -> Result<()> {
         "detail": rec.detail,
     };
 
-    if let Ok(b) = mongodb::bson::to_bson(&changes) {
-        doc.insert("changes", b);
+    match mongodb::bson::to_bson(&changes) {
+        Ok(b) => {
+            doc.insert("changes", b);
+        }
+        Err(e) => tracing::warn!(error = %e, action = rec.action, "audit changes bson encode failed"),
     }
     if let Some(before) = before_store {
-        if let Ok(b) = mongodb::bson::to_bson(&before) {
-            doc.insert("before", b);
+        match mongodb::bson::to_bson(&before) {
+            Ok(b) => {
+                doc.insert("before", b);
+            }
+            Err(e) => tracing::warn!(error = %e, action = rec.action, "audit before bson encode failed"),
         }
     }
     if let Some(after) = after_store {
-        if let Ok(b) = mongodb::bson::to_bson(&after) {
-            doc.insert("after", b);
+        match mongodb::bson::to_bson(&after) {
+            Ok(b) => {
+                doc.insert("after", b);
+            }
+            Err(e) => tracing::warn!(error = %e, action = rec.action, "audit after bson encode failed"),
         }
     }
     // UI-friendly details object
@@ -309,8 +318,11 @@ pub async fn record_audit(db: &Db, rec: AuditRecord<'_>) -> Result<()> {
         "changes": changes,
         "detail": if rec.detail.is_empty() { Value::Null } else { Value::String(rec.detail.into()) },
     });
-    if let Ok(b) = mongodb::bson::to_bson(&details) {
-        doc.insert("details", b);
+    match mongodb::bson::to_bson(&details) {
+        Ok(b) => {
+            doc.insert("details", b);
+        }
+        Err(e) => tracing::warn!(error = %e, action = rec.action, "audit details bson encode failed"),
     }
 
     db.audit_events.insert_one(doc).await?;

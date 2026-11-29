@@ -15,6 +15,7 @@ mod dialog;
 mod data_table;
 mod empty;
 mod input;
+mod input_phone;
 mod item;
 mod label;
 mod page_loader;
@@ -39,7 +40,9 @@ pub use checkbox::Checkbox;
 pub use code_editor::CodeEditor;
 pub use code_textarea::CodeTextarea;
 pub use confirm_delete_dialog::ConfirmDeleteDialog;
-pub use credential_validation::{EmailValidationHint, PasswordRequirementsChecklist};
+pub use credential_validation::{
+    ConfirmPasswordHint, EmailValidationHint, PasswordRequirementsChecklist,
+};
 pub use dialog::{
     Dialog, DialogAction, DialogBody, DialogClose, DialogContent, DialogDescription, DialogFooter,
     DialogHeader, DialogTitle,
@@ -52,6 +55,7 @@ pub use empty::{
     Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
 };
 pub use input::Input;
+pub use input_phone::{parse_phone_number, Country, InputPhone, PhoneNumber};
 pub use item::{
     Item, ItemActions, ItemContent, ItemDescription, ItemFooter, ItemGroup, ItemHeader, ItemMedia,
     ItemMediaVariant, ItemSeparator, ItemSize, ItemTitle, ItemVariant,

@@ -63,3 +63,28 @@ pub fn EmailValidationHint(email: String) -> Element {
         }
     }
 }
+
+/// Live confirm-password match / mismatch hint.
+#[component]
+pub fn ConfirmPasswordHint(password: String, confirm: String) -> Element {
+    if confirm.is_empty() {
+        return rsx! {
+            p { class: "mt-1 text-xs text-muted-foreground", "Re-enter the new password." }
+        };
+    }
+    if password == confirm {
+        rsx! {
+            p { class: "mt-1 flex items-center gap-1.5 text-xs text-emerald-600 dark:text-emerald-500",
+                CircleCheck { class: Some("h-3.5 w-3.5 shrink-0".into()) }
+                "Passwords match."
+            }
+        }
+    } else {
+        rsx! {
+            p { class: "mt-1 flex items-center gap-1.5 text-xs text-destructive",
+                CircleX { class: Some("h-3.5 w-3.5 shrink-0".into()) }
+                "Passwords do not match."
+            }
+        }
+    }
+}

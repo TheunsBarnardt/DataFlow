@@ -155,11 +155,13 @@ pub fn RolesPanel() -> Element {
                 Button { onclick: open_create, "New role" }
             }
 
-            if let Some(message) = err() {
-                Alert {
-                    variant: AlertVariant::Destructive,
-                    class: Some("mx-6 mt-2".into()),
-                    AlertDescription { class: Some("text-destructive".into()), "{message}" }
+            if !editor_open() {
+                if let Some(message) = err() {
+                    Alert {
+                        variant: AlertVariant::Destructive,
+                        class: Some("mx-6 mt-2".into()),
+                        AlertDescription { class: Some("text-destructive".into()), "{message}" }
+                    }
                 }
             }
 
@@ -176,7 +178,10 @@ pub fn RolesPanel() -> Element {
                                 r#type: "button",
                                 class: "absolute inset-0 bg-black/45",
                                 "aria-label": "Close role properties",
-                                onclick: move |_| editor_open.set(false),
+                                onclick: move |_| {
+                                    editor_open.set(false);
+                                    err.set(None);
+                                },
                             }
                             aside {
                                 role: "dialog",
@@ -252,8 +257,12 @@ pub fn RolesPanel() -> Element {
                                 }
                                 PropertiesActions {
                                     busy: busy(),
+                                    error: err(),
                                     on_save: save,
-                                    on_cancel: move |_| editor_open.set(false),
+                                    on_cancel: move |_| {
+                                        editor_open.set(false);
+                                        err.set(None);
+                                    },
                                 }
                             }
                         }

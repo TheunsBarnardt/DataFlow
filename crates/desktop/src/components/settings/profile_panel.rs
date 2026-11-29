@@ -1,8 +1,8 @@
 use dioxus::prelude::*;
 
 use crate::components::ui::{
-    Alert, AlertDescription, AlertVariant, Button, Card, CardContent, EmailValidationHint, Input,
-    Label, PasswordRequirementsChecklist, Skeleton,
+    Alert, AlertDescription, AlertVariant, Button, Card, CardContent, ConfirmPasswordHint,
+    EmailValidationHint, Input, Label, PasswordRequirementsChecklist, Skeleton,
 };
 
 fn json_str(v: &serde_json::Value, key: &str) -> String {
@@ -241,6 +241,12 @@ pub fn ProfilePanel() -> Element {
                                     autocomplete: Some("new-password".into()),
                                     value: confirm_password(),
                                     oninput: move |e: FormEvent| confirm_password.set(e.value()),
+                                }
+                                if !new_password().is_empty() || !confirm_password().is_empty() {
+                                    ConfirmPasswordHint {
+                                        password: new_password(),
+                                        confirm: confirm_password(),
+                                    }
                                 }
                             }
                         }

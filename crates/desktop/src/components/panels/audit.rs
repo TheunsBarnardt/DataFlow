@@ -32,10 +32,42 @@ fn value_preview(v: Option<&serde_json::Value>) -> String {
     match v {
         None => "—".into(),
         Some(serde_json::Value::Null) => "null".into(),
+        Some(serde_json::Value::String(s)) => {
+            if s.len() > 160 {
+                format!("{}…", &s[..157])
+            } else {
+                s.clone()
+            }
+        }
+        Some(serde_json::Value::Bool(b)) => b.to_string(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        Some(obj) if obj.get("added").is_some() || obj.get("updated").is_some() => {
+            // Workflow nodes summary from storage::summarize_workflow_nodes
+            let added = obj
+                .get("added")
+                .and_then(|a| a.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let removed = obj
+                .get("removed")
+                .and_then(|a| a.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let updated = obj
+                .get("updated")
+                .and_then(|a| a.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let count = obj.get("count").and_then(|c| c.as_u64());
+            match count {
+                Some(c) => format!("count={c}; +{added} ~{updated} -{removed}"),
+                None => format!("+{added} ~{updated} -{removed}"),
+            }
+        }
         Some(other) => {
             let s = serde_json::to_string(other).unwrap_or_default();
-            if s.len() > 120 {
-                format!("{}…", &s[..117])
+            if s.len() > 160 {
+                format!("{}…", &s[..157])
             } else {
                 s
             }
@@ -49,6 +81,67 @@ fn event_changes(e: &serde_json::Value) -> Vec<serde_json::Value> {
         .and_then(|c| c.as_array())
         .cloned()
         .unwrap_or_default()
+}
+
+fn event_detail_note(e: &serde_json::Value) -> String {
+    e.get("detail")
+        .or_else(|| e.pointer("/details/detail"))
+        .map(json_string)
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+fn snapshot_present(v: Option<&serde_json::Value>) -> bool {
+    match v {
+        None | Some(serde_json::Value::Null) => false,
+        Some(_) => true,
+    }
+}
+
+fn change_summary_line(changes: &[serde_json::Value], max_fields: usize) -> String {
+    if changes.is_empty() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    for ch in changes.iter().take(max_fields) {
+        let path = ch.get("path").map(json_string).unwrap_or_default();
+        let path = if path.is_empty() {
+            "(root)".to_string()
+        } else {
+            path
+        };
+        let from = value_preview(ch.get("from"));
+        let to = value_preview(ch.get("to"));
+        if from == "—" && to != "—" {
+            parts.push(format!("{path} → {to}"));
+        } else if to == "—" && from != "—" {
+            parts.push(format!("{path} removed ({from})"));
+        } else {
+            parts.push(format!("{path}: {from} → {to}"));
+        }
+    }
+    let remaining = changes.len().saturating_sub(parts.len());
+    if remaining > 0 {
+        parts.push(format!("+{remaining} more"));
+    }
+    parts.join(" · ")
+}
+
+fn resource_label(event: &serde_json::Value) -> (String, String) {
+    let name = event
+        .get("resourceName")
+        .or_else(|| event.get("resource"))
+        .map(json_string)
+        .unwrap_or_default();
+    let id = event.get("resourceId").map(json_string).unwrap_or_default();
+    if !name.is_empty() && name != id {
+        (name, id)
+    } else if !name.is_empty() {
+        (name, String::new())
+    } else {
+        (id, String::new())
+    }
 }
 
 fn build_audit_query(limit: u32, resource_type: &str, resource_id: &str, actor: &str) -> String {
@@ -86,12 +179,7 @@ pub fn AuditEventCard(event: serde_json::Value) -> Element {
     let mut expanded = use_signal(|| false);
     let id = json_id(&event);
     let action = event.get("action").map(json_string).unwrap_or_default();
-    let resource = event
-        .get("resourceName")
-        .or_else(|| event.get("resource"))
-        .or_else(|| event.get("resourceId"))
-        .map(json_string)
-        .unwrap_or_default();
+    let (resource, resource_id) = resource_label(&event);
     let resource_type = event.get("resourceType").map(json_string).unwrap_or_default();
     let actor = event.get("actor").map(json_string).unwrap_or_default();
     let at_raw = event.get("at").map(json_string).unwrap_or_default();
@@ -99,9 +187,15 @@ pub fn AuditEventCard(event: serde_json::Value) -> Element {
     let action_v = action_variant(&action);
     let changes = event_changes(&event);
     let change_count = changes.len();
+    let summary = change_summary_line(&changes, 3);
+    let note = event_detail_note(&event);
     let before = event.get("before").cloned();
     let after = event.get("after").cloned();
-    let has_detail = change_count > 0 || before.is_some() || after.is_some();
+    let has_snapshots = snapshot_present(before.as_ref()) || snapshot_present(after.as_ref());
+    let has_field_diff = change_count > 0;
+    let has_note = !note.is_empty();
+    // Always allow expand so legacy thin events can explain why no diff exists.
+    let can_expand = true;
 
     rsx! {
         Card {
@@ -111,50 +205,59 @@ pub fn AuditEventCard(event: serde_json::Value) -> Element {
             button {
                 r#type: "button",
                 class: "flex w-full flex-col gap-1 text-left",
-                disabled: !has_detail,
+                disabled: !can_expand,
                 onclick: move |_| {
-                    if has_detail {
-                        expanded.set(!expanded());
-                    }
+                    expanded.set(!expanded());
                 },
                 div { class: "flex flex-wrap items-center gap-2",
-                    if has_detail {
-                        if expanded() {
-                            ChevronDown { class: Some("h-3.5 w-3.5 shrink-0 text-muted-foreground".into()) }
-                        } else {
-                            ChevronRight { class: Some("h-3.5 w-3.5 shrink-0 text-muted-foreground".into()) }
-                        }
+                    if expanded() {
+                        ChevronDown { class: Some("h-3.5 w-3.5 shrink-0 text-muted-foreground".into()) }
+                    } else {
+                        ChevronRight { class: Some("h-3.5 w-3.5 shrink-0 text-muted-foreground".into()) }
                     }
                     Badge { variant: action_v, "{action}" }
-                    span { class: "font-medium", "{resource}" }
+                    span { class: "min-w-0 font-medium break-all", "{resource}" }
                     if !resource_type.is_empty() {
                         Badge { variant: BadgeVariant::Outline, "{resource_type}" }
                     }
-                    if change_count > 0 {
-                        span { class: "text-[10px] text-muted-foreground",
+                    if has_field_diff {
+                        span { class: "rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300",
                             if change_count == 1 {
-                                "1 field change"
+                                "1 field changed"
                             } else {
-                                "{change_count} field changes"
+                                "{change_count} fields changed"
                             }
+                        }
+                    } else if !has_snapshots && !has_note {
+                        span { class: "rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground",
+                            "no diff recorded"
                         }
                     }
                 }
                 div { class: "text-xs text-muted-foreground",
                     span { class: "font-medium text-foreground", "{actor}" }
                     " · {at}"
+                    if !resource_id.is_empty() {
+                        " · "
+                        span { class: "font-mono text-[10px]", "{resource_id}" }
+                    }
+                }
+                if !summary.is_empty() {
+                    div { class: "text-[11px] leading-snug text-foreground/80 break-all",
+                        "{summary}"
+                    }
                 }
             }
-            if expanded() && has_detail {
+            if expanded() {
                 div { class: "mt-2 space-y-2 border-t border-border/60 pt-2",
-                    if !changes.is_empty() {
-                        div { class: "overflow-x-auto",
+                    if has_field_diff {
+                        div { class: "overflow-x-auto rounded-md border border-border/60",
                             table { class: "w-full text-left text-[11px]",
                                 thead {
-                                    tr { class: "text-muted-foreground",
-                                        th { class: "py-1 pr-2 font-medium", "Field" }
-                                        th { class: "py-1 pr-2 font-medium", "From" }
-                                        th { class: "py-1 font-medium", "To" }
+                                    tr { class: "bg-muted/40 text-muted-foreground",
+                                        th { class: "px-2 py-1.5 font-medium", "Field" }
+                                        th { class: "px-2 py-1.5 font-medium", "From" }
+                                        th { class: "px-2 py-1.5 font-medium", "To" }
                                     }
                                 }
                                 tbody {
@@ -168,9 +271,9 @@ pub fn AuditEventCard(event: serde_json::Value) -> Element {
                                                 tr {
                                                     key: "{i}",
                                                     class: "align-top border-t border-border/40",
-                                                    td { class: "py-1 pr-2 font-mono text-[10px]", "{path}" }
-                                                    td { class: "py-1 pr-2 font-mono text-[10px] text-muted-foreground break-all", "{from}" }
-                                                    td { class: "py-1 font-mono text-[10px] break-all", "{to}" }
+                                                    td { class: "px-2 py-1.5 font-mono text-[10px] whitespace-nowrap", "{path}" }
+                                                    td { class: "px-2 py-1.5 font-mono text-[10px] text-muted-foreground break-all", "{from}" }
+                                                    td { class: "px-2 py-1.5 font-mono text-[10px] break-all text-foreground", "{to}" }
                                                 }
                                             }
                                         }
@@ -178,20 +281,31 @@ pub fn AuditEventCard(event: serde_json::Value) -> Element {
                                 }
                             }
                         }
+                    } else if has_note {
+                        p { class: "text-xs text-muted-foreground", "{note}" }
+                    } else if !has_snapshots {
+                        p { class: "text-xs text-muted-foreground",
+                            "This event was stored without a before/after snapshot, so field-level changes are unavailable. New edits record diffs automatically — expand those rows to inspect From → To."
+                        }
                     }
-                    if let Some(b) = before.as_ref() {
-                        details { class: "rounded-md border border-border/60 bg-muted/20 p-2",
-                            summary { class: "cursor-pointer text-xs font-medium", "Before" }
-                            pre { class: "mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] text-muted-foreground",
-                                "{pretty_json(b)}"
+
+                    if snapshot_present(before.as_ref()) {
+                        if let Some(b) = before.as_ref() {
+                            details { class: "rounded-md border border-border/60 bg-muted/20 p-2",
+                                summary { class: "cursor-pointer text-xs font-medium", "Before snapshot" }
+                                pre { class: "mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] text-muted-foreground",
+                                    "{pretty_json(b)}"
+                                }
                             }
                         }
                     }
-                    if let Some(a) = after.as_ref() {
-                        details { class: "rounded-md border border-border/60 bg-muted/20 p-2",
-                            summary { class: "cursor-pointer text-xs font-medium", "After" }
-                            pre { class: "mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] text-muted-foreground",
-                                "{pretty_json(a)}"
+                    if snapshot_present(after.as_ref()) {
+                        if let Some(a) = after.as_ref() {
+                            details { class: "rounded-md border border-border/60 bg-muted/20 p-2",
+                                summary { class: "cursor-pointer text-xs font-medium", "After snapshot" }
+                                pre { class: "mt-1 max-h-48 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] text-muted-foreground",
+                                    "{pretty_json(a)}"
+                                }
                             }
                         }
                     }
@@ -276,9 +390,9 @@ pub fn AuditPanel(
                     }
                     p { class: "mt-0.5 text-xs text-muted-foreground",
                         if scope() == "all" {
-                            "Admins see every principal's changes. Expand a row to follow what changed. Signed in as "
+                            "Admins see every principal's changes. Each row shows a From → To summary; expand for the full field table. Signed in as "
                         } else {
-                            "You only see your own changes. Expand a row for field-level detail. Signed in as "
+                            "You only see your own changes. Each row shows a From → To summary; expand for the full field table. Signed in as "
                         }
                         span { class: "font-medium text-foreground", "{actor_name}" }
                         "."

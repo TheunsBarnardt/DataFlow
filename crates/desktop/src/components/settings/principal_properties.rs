@@ -4,9 +4,9 @@ use dioxus::prelude::*;
 
 use crate::components::icons::Copy;
 use crate::components::ui::{
-    Button, ButtonSize, ButtonVariant, Checkbox, DataTable, DataTableBody, DataTableCell,
-    DataTableHead, DataTableHeader, DataTableRow, EmailValidationHint, Input, Label,
-    PasswordRequirementsChecklist, Select, SelectOption, Switch,
+    Alert, AlertDescription, AlertVariant, Button, ButtonSize, ButtonVariant, Checkbox, DataTable,
+    DataTableBody, DataTableCell, DataTableHead, DataTableHeader, DataTableRow, EmailValidationHint,
+    Input, Label, PasswordRequirementsChecklist, Select, SelectOption, Switch,
 };
 
 /// Seconds for API client expiry presets (never = empty / omit).
@@ -978,23 +978,39 @@ pub fn ApiClientGeneralPage(
 }
 
 /// Shared footer actions for properties dialog.
+///
+/// Pass `error` so validation / save failures render *inside* the dialog
+/// (alerts behind the z-[200] overlay are invisible).
 #[component]
 pub fn PropertiesActions(
     busy: bool,
     on_save: EventHandler<()>,
     on_cancel: EventHandler<()>,
+    #[props(default)] error: Option<String>,
 ) -> Element {
     rsx! {
-        div { class: "flex justify-end gap-2 border-t px-4 py-3",
-            Button {
-                variant: ButtonVariant::Ghost,
-                onclick: move |_| on_cancel.call(()),
-                "Cancel"
+        div { class: "shrink-0 border-t bg-background",
+            if let Some(message) = error {
+                Alert {
+                    variant: AlertVariant::Destructive,
+                    class: Some("mx-4 mt-3".into()),
+                    AlertDescription {
+                        class: Some("text-destructive".into()),
+                        "{message}"
+                    }
+                }
             }
-            Button {
-                disabled: busy,
-                onclick: move |_| on_save.call(()),
-                "OK"
+            div { class: "flex justify-end gap-2 px-4 py-3",
+                Button {
+                    variant: ButtonVariant::Ghost,
+                    onclick: move |_| on_cancel.call(()),
+                    "Cancel"
+                }
+                Button {
+                    disabled: busy,
+                    onclick: move |_| on_save.call(()),
+                    "OK"
+                }
             }
         }
     }

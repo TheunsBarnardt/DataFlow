@@ -6,8 +6,8 @@ use super::company_properties::{
 };
 use super::principal_properties::PropertiesActions;
 use crate::components::ui::{
-    Alert, AlertDescription, AlertVariant, Button, ButtonVariant, Card, CardContent,
-    ConfirmDeleteDialog, Empty, EmptyDescription,
+    parse_phone_number, Alert, AlertDescription, AlertVariant, Button, ButtonVariant, Card,
+    CardContent, ConfirmDeleteDialog, Country, Empty, EmptyDescription, PhoneNumber,
 };
 
 fn json_str(v: &serde_json::Value, key: &str) -> String {
@@ -32,7 +32,8 @@ pub fn CompaniesPanel() -> Element {
     let mut name = use_signal(String::new);
     let mut external_ref = use_signal(String::new);
     let mut website = use_signal(String::new);
-    let mut phone = use_signal(String::new);
+    let mut phone_number = use_signal(PhoneNumber::default);
+    let mut phone_country = use_signal(|| Country::SouthAfrica);
     let mut email = use_signal(String::new);
     let mut industry = use_signal(String::new);
     let mut company_type = use_signal(String::new);
@@ -72,7 +73,8 @@ pub fn CompaniesPanel() -> Element {
         name.set(String::new());
         external_ref.set(String::new());
         website.set(String::new());
-        phone.set(String::new());
+        phone_number.set(PhoneNumber::default());
+        phone_country.set(Country::SouthAfrica);
         email.set(String::new());
         industry.set(String::new());
         company_type.set(String::new());
@@ -95,11 +97,20 @@ pub fn CompaniesPanel() -> Element {
         }
         busy.set(true);
         let edit = editing_id();
+        let phone_stored = {
+            let pn = phone_number();
+            let pc = phone_country();
+            if pn.is_empty() {
+                String::new()
+            } else {
+                pn.format_international(pc)
+            }
+        };
         let mut body = serde_json::json!({
             "name": n,
             "externalRef": external_ref().trim(),
             "website": website().trim(),
-            "phone": phone().trim(),
+            "phone": phone_stored,
             "email": email().trim(),
             "industry": industry().trim(),
             "description": description().trim(),
@@ -126,7 +137,8 @@ pub fn CompaniesPanel() -> Element {
                     name.set(String::new());
                     external_ref.set(String::new());
                     website.set(String::new());
-                    phone.set(String::new());
+                    phone_number.set(PhoneNumber::default());
+                    phone_country.set(Country::SouthAfrica);
                     email.set(String::new());
                     industry.set(String::new());
                     company_type.set(String::new());
@@ -169,11 +181,13 @@ pub fn CompaniesPanel() -> Element {
                 Button { onclick: open_create, "New company" }
             }
 
-            if let Some(message) = err() {
-                Alert {
-                    variant: AlertVariant::Destructive,
-                    class: Some("mx-6 mt-2".into()),
-                    AlertDescription { class: Some("text-destructive".into()), "{message}" }
+            if !editor_open() {
+                if let Some(message) = err() {
+                    Alert {
+                        variant: AlertVariant::Destructive,
+                        class: Some("mx-6 mt-2".into()),
+                        AlertDescription { class: Some("text-destructive".into()), "{message}" }
+                    }
                 }
             }
 
@@ -190,7 +204,10 @@ pub fn CompaniesPanel() -> Element {
                                 r#type: "button",
                                 class: "absolute inset-0 bg-black/45",
                                 "aria-label": "Close company properties",
-                                onclick: move |_| editor_open.set(false),
+                                onclick: move |_| {
+                                    editor_open.set(false);
+                                    err.set(None);
+                                },
                             }
                             aside {
                                 role: "dialog",
@@ -217,7 +234,8 @@ pub fn CompaniesPanel() -> Element {
                                             CompanyPropertiesPage::Crm => rsx! {
                                                 CompanyCrmPage {
                                                     website,
-                                                    phone,
+                                                    phone_number,
+                                                    phone_country,
                                                     email,
                                                     industry,
                                                     company_type,
@@ -237,8 +255,12 @@ pub fn CompaniesPanel() -> Element {
                                 }
                                 PropertiesActions {
                                     busy: busy(),
+                                    error: err(),
                                     on_save: save,
-                                    on_cancel: move |_| editor_open.set(false),
+                                    on_cancel: move |_| {
+                                        editor_open.set(false);
+                                        err.set(None);
+                                    },
                                 }
                             }
                         }
@@ -290,7 +312,12 @@ pub fn CompaniesPanel() -> Element {
                                                     name.set(json_str(&c_edit, "name"));
                                                     external_ref.set(json_str(&c_edit, "externalRef"));
                                                     website.set(json_str(&c_edit, "website"));
-                                                    phone.set(json_str(&c_edit, "phone"));
+                                                    {
+                                                        let (pc, pn) =
+                                                            parse_phone_number(&json_str(&c_edit, "phone"));
+                                                        phone_country.set(pc);
+                                                        phone_number.set(pn);
+                                                    }
                                                     email.set(json_str(&c_edit, "email"));
                                                     industry.set(json_str(&c_edit, "industry"));
                                                     company_type.set(json_str(&c_edit, "type"));

@@ -358,11 +358,13 @@ pub fn DataFlowApiPanel() -> Element {
                 Button { onclick: open_create, "New API client" }
             }
 
-            if let Some(message) = err() {
-                Alert {
-                    variant: AlertVariant::Destructive,
-                    class: Some("mx-6 mt-2".into()),
-                    AlertDescription { class: Some("text-destructive".into()), "{message}" }
+            if !editor_open() {
+                if let Some(message) = err() {
+                    Alert {
+                        variant: AlertVariant::Destructive,
+                        class: Some("mx-6 mt-2".into()),
+                        AlertDescription { class: Some("text-destructive".into()), "{message}" }
+                    }
                 }
             }
 
@@ -381,6 +383,7 @@ pub fn DataFlowApiPanel() -> Element {
                                 "aria-label": "Close API client properties",
                                 onclick: move |_| {
                                     editor_open.set(false);
+                                    err.set(None);
                                     revealed_secret.set(None);
                                     revealed_password.set(None);
                                 },
@@ -438,9 +441,11 @@ pub fn DataFlowApiPanel() -> Element {
                                 }
                                 PropertiesActions {
                                     busy: busy(),
+                                    error: err(),
                                     on_save: save,
                                     on_cancel: move |_| {
                                         editor_open.set(false);
+                                        err.set(None);
                                         revealed_secret.set(None);
                                         revealed_password.set(None);
                                     },
