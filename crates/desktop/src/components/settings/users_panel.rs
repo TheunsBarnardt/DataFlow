@@ -1,14 +1,15 @@
 use dioxus::prelude::*;
 
-use super::api_access_editor::{
-    parse_projects, ApiAccessDraft, ApiAccessEditor, ProjectOpt,
+use super::principal_properties::{
+    mappings_from_principal, role_ids_from_principal, EndpointRow, FlowRow, InstanceRolesPage,
+    MappingPage, ProjectMappingDraft, ProjectRow, PropertiesActions, PropertiesPage,
+    PropertiesSidebar, StatusPage, UserGeneralPage,
 };
 use crate::components::ui::{
-    Alert, AlertDescription, AlertVariant, Button, ButtonVariant, Card, CardContent, CardHeader,
-    CardTitle, DataTable, DataTableBody, DataTableCell, DataTableHead, DataTableHeader, DataTableRow,
-    Empty, EmptyDescription, Input, Label, Select, SelectOption, Switch,
+    Alert, AlertDescription, AlertVariant, Button, ButtonVariant, Card, CardContent,
+    DataTable, DataTableBody, DataTableCell, DataTableHead, DataTableHeader, DataTableRow, Empty,
+    EmptyDescription,
 };
-use crate::roles::DATAFLOW_ROLES;
 
 fn json_str(v: &serde_json::Value, key: &str) -> String {
     v.get(key)
@@ -31,51 +32,60 @@ fn user_active(v: &serde_json::Value) -> bool {
     }
 }
 
-#[component]
-fn RoleSelect(
-    value: String,
-    class: Option<String>,
-    on_change: EventHandler<String>,
-) -> Element {
-    rsx! {
-        Select {
-            class: class,
-            value: value.clone(),
-            onchange: move |e: FormEvent| on_change.call(e.value()),
-            for role in DATAFLOW_ROLES.iter() {
-                SelectOption {
-                    value: (*role).to_string(),
-                    selected: value == *role,
-                    "{role}"
-                }
-            }
-        }
-    }
+fn parse_projects(v: &serde_json::Value) -> Vec<ProjectRow> {
+    v.get("projects")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| {
+            let id = p
+                .get("_id")
+                .and_then(|x| x.as_str())
+                .or_else(|| p.get("id").and_then(|x| x.as_str()))?
+                .to_string();
+            let name = p.get("name").and_then(|x| x.as_str()).unwrap_or("");
+            let slug = p.get("slug").and_then(|x| x.as_str()).unwrap_or("");
+            Some(ProjectRow {
+                id,
+                label: format!("{name} (/apis/{slug})"),
+            })
+        })
+        .collect()
 }
 
 #[component]
 pub fn UsersPanel() -> Element {
     let mut users = use_signal(Vec::<serde_json::Value>::new);
-    let mut projects = use_signal(Vec::<ProjectOpt>::new);
+    let mut roles_catalog = use_signal(Vec::<serde_json::Value>::new);
+    let mut projects = use_signal(Vec::<ProjectRow>::new);
+    let mut endpoints = use_signal(Vec::<EndpointRow>::new);
+    let mut flows = use_signal(Vec::<FlowRow>::new);
     let mut loading = use_signal(|| true);
     let mut err = use_signal(|| None::<String>);
     let mut busy = use_signal(|| false);
 
-    let mut email = use_signal(String::new);
-    let mut username = use_signal(String::new);
-    let mut name = use_signal(String::new);
-    let mut password = use_signal(String::new);
-    let mut role = use_signal(|| "editor".to_string());
-    let mut company_name = use_signal(String::new);
-    let mut override_access = use_signal(|| false);
-    let mut access = use_signal(ApiAccessDraft::default);
+    let mut editor_open = use_signal(|| false);
     let mut editing_id = use_signal(|| None::<String>);
+    let mut page = use_signal(|| PropertiesPage::General);
+
+    let mut name = use_signal(String::new);
+    let mut username = use_signal(String::new);
+    let mut email = use_signal(String::new);
+    let mut password = use_signal(String::new);
+    let mut company = use_signal(String::new);
+    let mut role_ids = use_signal(Vec::<String>::new);
+    let mut mappings = use_signal(Vec::<ProjectMappingDraft>::new);
+    let mut enabled = use_signal(|| true);
+    let mut connect_grant = use_signal(|| true);
 
     let reload = move || {
         spawn(async move {
             loading.set(true);
             let users_res = crate::api::get_json("/api/users").await;
+            let roles_res = crate::api::get_json("/api/roles").await;
             let projects_res = crate::api::get_json("/api/api-projects").await;
+            let workflows_res = crate::api::get_json("/api/workflows").await;
             match users_res {
                 Ok(v) => {
                     users.set(
@@ -88,9 +98,90 @@ pub fn UsersPanel() -> Element {
                 }
                 Err(e) => err.set(Some(e)),
             }
-            if let Ok(v) = projects_res {
-                projects.set(parse_projects(&v));
+            if let Ok(v) = roles_res {
+                roles_catalog.set(
+                    v.get("roles")
+                        .and_then(|x| x.as_array())
+                        .cloned()
+                        .unwrap_or_default(),
+                );
             }
+            let mut project_rows = Vec::new();
+            if let Ok(v) = projects_res {
+                project_rows = parse_projects(&v);
+                projects.set(project_rows.clone());
+            }
+            let mut all_eps = Vec::new();
+            for p in &project_rows {
+                if let Ok(eps) =
+                    crate::api::get_json(&format!("/api/api-projects/{}/endpoints", p.id)).await
+                {
+                    let arr = eps
+                        .get("endpoints")
+                        .and_then(|x| x.as_array())
+                        .cloned()
+                        .unwrap_or_else(|| eps.as_array().cloned().unwrap_or_default());
+                    for ep in arr {
+                        let id = ep
+                            .get("id")
+                            .and_then(|x| x.as_str())
+                            .or_else(|| ep.get("_id").and_then(|x| x.as_str()))
+                            .unwrap_or("")
+                            .to_string();
+                        if id.is_empty() {
+                            continue;
+                        }
+                        let method = ep.get("method").and_then(|x| x.as_str()).unwrap_or("GET");
+                        let path = ep.get("path").and_then(|x| x.as_str()).unwrap_or("");
+                        all_eps.push(EndpointRow {
+                            id,
+                            project_id: p.id.clone(),
+                            label: format!("{method} /{path}"),
+                        });
+                    }
+                }
+            }
+            endpoints.set(all_eps);
+            let mut flow_rows = Vec::new();
+            if let Ok(v) = workflows_res {
+                let arr = v
+                    .get("workflows")
+                    .and_then(|x| x.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                for w in arr {
+                    let id = w
+                        .get("id")
+                        .and_then(|x| x.as_str())
+                        .or_else(|| w.get("_id").and_then(|x| x.as_str()))
+                        .unwrap_or("")
+                        .to_string();
+                    let wname = w
+                        .get("name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let label = if wname.is_empty() {
+                        id.clone()
+                    } else {
+                        wname
+                    };
+                    let pid = w
+                        .get("apiProjectId")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if id.is_empty() || pid.is_empty() {
+                        continue;
+                    }
+                    flow_rows.push(FlowRow {
+                        id,
+                        project_id: pid,
+                        label,
+                    });
+                }
+            }
+            flows.set(flow_rows);
             loading.set(false);
         });
     };
@@ -99,66 +190,77 @@ pub fn UsersPanel() -> Element {
         reload();
     });
 
-    let create_user = move |_| {
-        let body = {
-            let mut body = serde_json::json!({
-                "email": email(),
-                "username": username(),
-                "name": name(),
-                "password": password(),
-                "role": role(),
-                "companyName": company_name(),
-            });
-            if override_access() {
-                body["apiAccess"] = access().to_json();
-            }
-            body
-        };
-        busy.set(true);
-        spawn(async move {
-            match crate::api::post_json("/api/users", body).await {
-                Ok(_) => {
-                    email.set(String::new());
-                    username.set(String::new());
-                    name.set(String::new());
-                    password.set(String::new());
-                    company_name.set(String::new());
-                    override_access.set(false);
-                    access.set(ApiAccessDraft::default());
-                    err.set(None);
-                    if let Ok(v) = crate::api::get_json("/api/users").await {
-                        users.set(
-                            v.get("users")
-                                .and_then(|x| x.as_array())
-                                .cloned()
-                                .unwrap_or_default(),
-                        );
-                    }
-                }
-                Err(e) => err.set(Some(e)),
-            }
-            busy.set(false);
-        });
+    let open_create = move |_| {
+        editing_id.set(None);
+        name.set(String::new());
+        username.set(String::new());
+        email.set(String::new());
+        password.set(String::new());
+        company.set(String::new());
+        role_ids.set(vec!["editor".into()]);
+        mappings.set(Vec::new());
+        enabled.set(true);
+        connect_grant.set(true);
+        page.set(PropertiesPage::General);
+        editor_open.set(true);
     };
 
-    let save_override = move |_| {
-        let Some(uid) = editing_id() else {
-            return;
-        };
+    let save = move |_| {
         busy.set(true);
-        let use_override = override_access();
-        let draft = access();
+        let creating = editing_id().is_none();
+        let eid = editing_id();
+        let body_name = name();
+        let body_user = username();
+        let body_email = email();
+        let body_pass = password();
+        let body_company = company();
+        let roles = role_ids();
+        let maps: Vec<_> = mappings()
+            .into_iter()
+            .filter(|m| m.mapped)
+            .map(|m| m.to_json())
+            .collect();
+        let status = if enabled() { "active" } else { "disabled" };
+        let connect = if connect_grant() { "grant" } else { "deny" };
         spawn(async move {
-            let body = if use_override {
-                serde_json::json!({ "apiAccess": draft.to_json() })
+            let primary = roles.first().cloned().unwrap_or_else(|| "editor".into());
+            let result = if creating {
+                crate::api::post_json(
+                    "/api/users",
+                    serde_json::json!({
+                        "name": body_name,
+                        "username": body_user,
+                        "email": body_email,
+                        "password": body_pass,
+                        "companyName": body_company,
+                        "role": primary,
+                        "instanceRoleIds": roles,
+                        "projectMappings": maps,
+                        "status": status,
+                        "connect": connect,
+                    }),
+                )
+                .await
+            } else if let Some(uid) = eid {
+                crate::api::patch_json(
+                    &format!("/api/users/{uid}"),
+                    serde_json::json!({
+                        "name": body_name,
+                        "companyName": body_company,
+                        "role": primary,
+                        "instanceRoleIds": roles,
+                        "projectMappings": maps,
+                        "status": status,
+                        "connect": connect,
+                    }),
+                )
+                .await
             } else {
-                serde_json::json!({ "clearApiAccess": true })
+                Err("missing id".into())
             };
-            match crate::api::patch_json(&format!("/api/users/{uid}"), body).await {
+            match result {
                 Ok(_) => {
-                    editing_id.set(None);
-                    override_access.set(false);
-                    access.set(ApiAccessDraft::default());
+                    editor_open.set(false);
                     err.set(None);
                     if let Ok(v) = crate::api::get_json("/api/users").await {
                         users.set(
@@ -175,15 +277,18 @@ pub fn UsersPanel() -> Element {
         });
     };
 
-    let is_editing = editing_id().is_some();
+    let creating = editing_id().is_none();
 
     rsx! {
         div { class: "flex h-full min-h-0 flex-1 flex-col overflow-auto",
-            div { class: "border-b px-8 py-5",
-                h1 { class: "text-[1.75rem] font-normal leading-[1.25]", "Users" }
-                p { class: "mt-1 text-sm text-muted-foreground",
-                    "Create accounts, assign roles, and optionally override API call access per user."
+            div { class: "flex items-start justify-between gap-4 border-b px-8 py-5",
+                div {
+                    h1 { class: "text-[1.75rem] font-normal leading-[1.25]", "Users" }
+                    p { class: "mt-1 text-sm text-muted-foreground",
+                        "Individuals who sign in with JWT + refresh. Configure instance roles, project mapping, and status like SQL Login Properties."
+                    }
                 }
+                Button { onclick: open_create, "New user" }
             }
 
             if let Some(message) = err() {
@@ -197,109 +302,62 @@ pub fn UsersPanel() -> Element {
                 }
             }
 
-            div { class: "grid min-h-0 flex-1 gap-6 p-6 lg:grid-cols-[minmax(320px,420px)_1fr]",
-                Card {
-                    CardHeader { class: Some("px-4 pt-4 pb-0".into()),
-                        CardTitle { class: Some("text-sm".into()),
-                            if is_editing { "Edit API access override" } else { "Create user" }
+            if editor_open() {
+                div { class: "mx-6 mt-4 flex min-h-[28rem] flex-col overflow-hidden rounded-lg border bg-background shadow-sm",
+                    div { class: "border-b px-4 py-3 text-sm font-medium",
+                        if creating { "Login Properties — New user" } else {
+                            "Login Properties — {username()}"
                         }
                     }
-                    CardContent { class: Some("space-y-3 px-4 pb-4".into()),
-                        if !is_editing {
-                            div { class: "flex flex-col gap-1.5",
-                                Label { class: Some("text-xs text-muted-foreground".into()), "Display name" }
-                                Input {
-                                    placeholder: Some("Display name".into()),
-                                    value: name(),
-                                    oninput: move |e: FormEvent| name.set(e.value()),
-                                }
-                            }
-                            div { class: "flex flex-col gap-1.5",
-                                Label { class: Some("text-xs text-muted-foreground".into()), "Username" }
-                                Input {
-                                    placeholder: Some("Username".into()),
-                                    value: username(),
-                                    oninput: move |e: FormEvent| username.set(e.value()),
-                                }
-                            }
-                            div { class: "flex flex-col gap-1.5",
-                                Label { class: Some("text-xs text-muted-foreground".into()), "Email" }
-                                Input {
-                                    placeholder: Some("Email".into()),
-                                    r#type: Some("email".into()),
-                                    value: email(),
-                                    oninput: move |e: FormEvent| email.set(e.value()),
-                                }
-                            }
-                            div { class: "flex flex-col gap-1.5",
-                                Label { class: Some("text-xs text-muted-foreground".into()), "Password" }
-                                Input {
-                                    placeholder: Some("Password".into()),
-                                    r#type: Some("password".into()),
-                                    value: password(),
-                                    oninput: move |e: FormEvent| password.set(e.value()),
-                                }
-                            }
-                            div { class: "flex flex-col gap-1.5",
-                                Label { class: Some("text-xs text-muted-foreground".into()), "Company" }
-                                Input {
-                                    placeholder: Some("Company (optional)".into()),
-                                    value: company_name(),
-                                    oninput: move |e: FormEvent| company_name.set(e.value()),
-                                }
-                            }
-                            div { class: "flex flex-col gap-1.5",
-                                Label { class: Some("text-xs text-muted-foreground".into()), "Role" }
-                                RoleSelect {
-                                    value: role(),
-                                    class: None,
-                                    on_change: move |r| role.set(r),
-                                }
+                    div { class: "flex min-h-0 flex-1",
+                        PropertiesSidebar {
+                            page: page(),
+                            on_select: move |p| page.set(p),
+                        }
+                        div { class: "flex min-h-0 min-w-0 flex-1 flex-col",
+                            match page() {
+                                PropertiesPage::General => rsx! {
+                                    UserGeneralPage {
+                                        name,
+                                        username,
+                                        email,
+                                        password,
+                                        company,
+                                        creating,
+                                    }
+                                },
+                                PropertiesPage::InstanceRoles => rsx! {
+                                    InstanceRolesPage {
+                                        catalog: roles_catalog(),
+                                        selected: role_ids,
+                                    }
+                                },
+                                PropertiesPage::Mapping => rsx! {
+                                    MappingPage {
+                                        projects: projects(),
+                                        endpoints: endpoints(),
+                                        flows: flows(),
+                                        mappings,
+                                    }
+                                },
+                                PropertiesPage::Status => rsx! {
+                                    StatusPage {
+                                        enabled,
+                                        connect_grant,
+                                    }
+                                },
                             }
                         }
-                        div { class: "flex items-center gap-2 rounded-md border p-2",
-                            Switch {
-                                checked: override_access(),
-                                on_checked_change: move |v| override_access.set(v),
-                            }
-                            Label { class: Some("text-sm".into()),
-                                "Custom API call access (override role)"
-                            }
-                        }
-                        if override_access() {
-                            ApiAccessEditor {
-                                draft: access,
-                                projects: projects(),
-                                compact: true,
-                            }
-                        }
-                        if is_editing {
-                            div { class: "flex items-center gap-2",
-                                Button {
-                                    disabled: busy(),
-                                    onclick: save_override,
-                                    "Save override"
-                                }
-                                Button {
-                                    variant: ButtonVariant::Ghost,
-                                    onclick: move |_| {
-                                        editing_id.set(None);
-                                        override_access.set(false);
-                                        access.set(ApiAccessDraft::default());
-                                    },
-                                    "Cancel"
-                                }
-                            }
-                        } else {
-                            Button {
-                                disabled: busy(),
-                                onclick: create_user,
-                                "Create"
-                            }
-                        }
+                    }
+                    PropertiesActions {
+                        busy: busy(),
+                        on_save: save,
+                        on_cancel: move |_| editor_open.set(false),
                     }
                 }
+            }
 
+            div { class: "min-h-0 flex-1 p-6",
                 Card { class: Some("min-w-0 overflow-auto p-0 gap-0".into()),
                     if loading() {
                         CardContent { class: Some("p-4 text-sm text-muted-foreground".into()), "Loading…" }
@@ -312,9 +370,10 @@ pub fn UsersPanel() -> Element {
                             DataTableHeader { class: Some("bg-muted/40 text-xs".into()),
                                 DataTableRow {
                                     DataTableHead { class: Some("px-3 py-2".into()), "User" }
-                                    DataTableHead { class: Some("px-3 py-2".into()), "Role" }
-                                    DataTableHead { class: Some("px-3 py-2".into()), "API access" }
-                                    DataTableHead { class: Some("px-3 py-2".into()), "Active" }
+                                    DataTableHead { class: Some("px-3 py-2".into()), "Roles" }
+                                    DataTableHead { class: Some("px-3 py-2".into()), "Mapped projects" }
+                                    DataTableHead { class: Some("px-3 py-2".into()), "Status" }
+                                    DataTableHead { class: Some("px-3 py-2".into()), "" }
                                 }
                             }
                             DataTableBody {
@@ -323,111 +382,48 @@ pub fn UsersPanel() -> Element {
                                         let id = user_id(&u);
                                         let display = {
                                             let un = json_str(&u, "username");
-                                            if un.is_empty() {
-                                                json_str(&u, "name")
-                                            } else {
-                                                un
-                                            }
+                                            if un.is_empty() { json_str(&u, "name") } else { un }
                                         };
                                         let mail = json_str(&u, "email");
-                                        let company = json_str(&u, "companyName");
-                                        let user_role = {
-                                            let r = json_str(&u, "role");
-                                            if r.is_empty() { "editor".into() } else { r }
-                                        };
+                                        let roles = role_ids_from_principal(&u).join(", ");
+                                        let map_count = mappings_from_principal(&u)
+                                            .into_iter()
+                                            .filter(|m| m.mapped)
+                                            .count();
                                         let active = user_active(&u);
-                                        let sub = if company.is_empty() {
-                                            mail.clone()
-                                        } else {
-                                            format!("{mail} · {company}")
-                                        };
-                                        let uid_role = id.clone();
-                                        let uid_status = id.clone();
                                         let uid_edit = id.clone();
-                                        let has_override = u.get("apiAccess").is_some()
-                                            && !u.get("apiAccess").map(|x| x.is_null()).unwrap_or(true);
-                                        let access_label = if has_override {
-                                            "Custom".to_string()
-                                        } else {
-                                            "Role default".to_string()
-                                        };
-                                        let access_json = u
-                                            .get("apiAccess")
-                                            .cloned()
-                                            .unwrap_or(serde_json::json!({}));
+                                        let u_edit = u.clone();
                                         rsx! {
-                                            DataTableRow {
-                                                key: "{id}",
+                                            DataTableRow { key: "{id}",
                                                 DataTableCell { class: Some("px-3 py-2".into()),
                                                     div { class: "font-medium", "{display}" }
-                                                    div { class: "text-xs text-muted-foreground", "{sub}" }
+                                                    div { class: "text-xs text-muted-foreground", "{mail}" }
+                                                }
+                                                DataTableCell { class: Some("px-3 py-2 text-xs".into()), "{roles}" }
+                                                DataTableCell { class: Some("px-3 py-2 text-xs".into()), "{map_count}" }
+                                                DataTableCell { class: Some("px-3 py-2 text-xs".into()),
+                                                    if active { "Enabled" } else { "Disabled" }
                                                 }
                                                 DataTableCell { class: Some("px-3 py-2".into()),
-                                                    RoleSelect {
-                                                        class: Some("h-8 text-xs".into()),
-                                                        value: user_role.clone(),
-                                                        on_change: move |next| {
-                                                            let uid = uid_role.clone();
-                                                            spawn(async move {
-                                                                let _ = crate::api::patch_json(
-                                                                    &format!("/api/users/{uid}"),
-                                                                    serde_json::json!({ "role": next }),
-                                                                )
-                                                                .await;
-                                                                if let Ok(v) = crate::api::get_json("/api/users").await {
-                                                                    users.set(
-                                                                        v.get("users")
-                                                                            .and_then(|x| x.as_array())
-                                                                            .cloned()
-                                                                            .unwrap_or_default(),
-                                                                    );
-                                                                }
-                                                            });
+                                                    Button {
+                                                        class: Some("h-7 text-xs".into()),
+                                                        variant: ButtonVariant::Outline,
+                                                        onclick: move |_| {
+                                                            editing_id.set(Some(uid_edit.clone()));
+                                                            name.set(json_str(&u_edit, "name"));
+                                                            username.set(json_str(&u_edit, "username"));
+                                                            email.set(json_str(&u_edit, "email"));
+                                                            password.set(String::new());
+                                                            company.set(json_str(&u_edit, "companyName"));
+                                                            role_ids.set(role_ids_from_principal(&u_edit));
+                                                            mappings.set(mappings_from_principal(&u_edit));
+                                                            enabled.set(user_active(&u_edit));
+                                                            let connect = json_str(&u_edit, "connect");
+                                                            connect_grant.set(connect != "deny");
+                                                            page.set(PropertiesPage::General);
+                                                            editor_open.set(true);
                                                         },
-                                                    }
-                                                }
-                                                DataTableCell { class: Some("px-3 py-2".into()),
-                                                    div { class: "flex flex-col gap-1",
-                                                        span { class: "text-xs text-muted-foreground", "{access_label}" }
-                                                        Button {
-                                                            class: Some("h-7 w-fit text-xs".into()),
-                                                            variant: ButtonVariant::Outline,
-                                                            onclick: move |_| {
-                                                                editing_id.set(Some(uid_edit.clone()));
-                                                                override_access.set(has_override);
-                                                                access.set(if has_override {
-                                                                    ApiAccessDraft::from_json(&access_json)
-                                                                } else {
-                                                                    ApiAccessDraft::default()
-                                                                });
-                                                            },
-                                                            "Configure"
-                                                        }
-                                                    }
-                                                }
-                                                DataTableCell { class: Some("px-3 py-2".into()),
-                                                    Switch {
-                                                        size: Some("sm".into()),
-                                                        checked: active,
-                                                        on_checked_change: move |checked| {
-                                                            let uid = uid_status.clone();
-                                                            let status = if checked { "active" } else { "disabled" };
-                                                            spawn(async move {
-                                                                let _ = crate::api::patch_json(
-                                                                    &format!("/api/users/{uid}"),
-                                                                    serde_json::json!({ "status": status }),
-                                                                )
-                                                                .await;
-                                                                if let Ok(v) = crate::api::get_json("/api/users").await {
-                                                                    users.set(
-                                                                        v.get("users")
-                                                                            .and_then(|x| x.as_array())
-                                                                            .cloned()
-                                                                            .unwrap_or_default(),
-                                                                    );
-                                                                }
-                                                            });
-                                                        },
+                                                        "Properties"
                                                     }
                                                 }
                                             }

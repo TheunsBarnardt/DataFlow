@@ -47,6 +47,8 @@ fn str_vec(v: &Value, key: &str) -> Vec<String> {
 /// Built-in permission catalog (extensible via custom role permissions).
 pub fn default_permission_catalog() -> Value {
     json!([
+        { "id": "studio.access", "label": "Sign in to BotFlow Studio", "group": "studio" },
+        { "id": "audit.view_all", "label": "View all users' audit & API activity", "group": "studio" },
         { "id": "settings.manage", "label": "Manage settings & users", "group": "studio" },
         { "id": "workflows.read", "label": "View workflows", "group": "studio" },
         { "id": "workflows.write", "label": "Create and edit workflows", "group": "studio" },
@@ -67,9 +69,10 @@ fn default_role_docs() -> Vec<Document> {
         doc! {
             "id": "admin",
             "name": "Admin",
-            "description": "Full instance control, including users and settings.",
+            "description": "Full instance control, including users, settings, and all activity logs.",
             "builtin": true,
             "permissions": [
+                "studio.access", "audit.view_all",
                 "settings.manage", "workflows.read", "workflows.write", "credentials.manage",
                 "execute", "api.invoke", "mcp.invoke", "companies.manage", "roles.manage",
                 "identities.manage", "keys.manage", "bff.invoke"
@@ -80,9 +83,10 @@ fn default_role_docs() -> Vec<Document> {
         doc! {
             "id": "editor",
             "name": "Editor",
-            "description": "Build and run workflows; cannot manage users or roles.",
+            "description": "Build and run workflows; cannot manage users or see others' audits.",
             "builtin": true,
             "permissions": [
+                "studio.access",
                 "workflows.read", "workflows.write", "credentials.manage",
                 "execute", "api.invoke", "bff.invoke"
             ],
@@ -92,16 +96,16 @@ fn default_role_docs() -> Vec<Document> {
         doc! {
             "id": "viewer",
             "name": "Viewer",
-            "description": "Read-only access to workflows, runs, and insights.",
+            "description": "Read-only Studio access to workflows, runs, and own activity.",
             "builtin": true,
-            "permissions": ["workflows.read"],
+            "permissions": ["studio.access", "workflows.read"],
             "createdAt": now(),
             "updatedAt": now(),
         },
         doc! {
             "id": "api_consumer",
             "name": "API consumer",
-            "description": "Call published API project endpoints with scoped keys.",
+            "description": "Call published API project endpoints only (no Studio UI).",
             "builtin": true,
             "permissions": ["api.invoke"],
             "createdAt": now(),
@@ -327,14 +331,17 @@ pub async fn update_role(
     get_role(db, id).await
 }
 
-/// Resolve effective API call access: user `apiAccess` fully replaces role when present.
-/// Missing/`null` user override → role `apiAccess` (or `{}` = unrestricted within `api.invoke`).
+/// Resolve effective API call access from principal projectMappings (preferred) or legacy apiAccess.
 pub async fn effective_api_access(
     db: &Db,
     user: Option<&Value>,
     role_id: &str,
 ) -> Result<Value> {
     if let Some(u) = user {
+        let mappings = crate::principal_project_mappings(u);
+        if !mappings.is_empty() {
+            return Ok(crate::project_mappings_to_api_access(&mappings));
+        }
         if let Some(access) = u.get("apiAccess") {
             if !access.is_null() {
                 return Ok(access.clone());
@@ -348,7 +355,8 @@ pub async fn effective_api_access(
             }
         }
     }
-    Ok(json!({}))
+    // Deny-by-default when nothing configured.
+    Ok(json!({ "projectIds": [] }))
 }
 
 /// True when the permission list grants API invoke (or wildcard).
@@ -513,42 +521,30 @@ pub async fn delete_linked_identity(db: &Db, id: &str) -> Result<bool> {
 
 /// Build auth context injected into workflow runs for a user principal.
 pub async fn build_auth_context(db: &Db, principal_id: &str, role_id: &str) -> Result<Value> {
-    let permissions = permissions_for_role(db, role_id).await?;
-    let links = list_linked_identities(db, Some(principal_id)).await?;
-    let user = crate::find_user_by_id(db, principal_id).await?;
-    let api_access = effective_api_access(db, user.as_ref(), role_id).await?;
-    let company_ids = user
-        .as_ref()
-        .and_then(|u| u.get("companyIds"))
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let company_name = user
-        .as_ref()
-        .and_then(|u| u.get("companyName"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let company_id = user
-        .as_ref()
-        .and_then(|u| u.get("companyId"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    Ok(json!({
-        "sub": principal_id,
-        "role": role_id,
-        "permissions": permissions,
-        "apiAccess": api_access,
-        "companyId": company_id,
-        "companyIds": company_ids,
-        "companyName": company_name,
-        "linkedIdentities": links,
-    }))
+    let mut ctx = crate::build_principal_auth_context(db, principal_id).await?;
+    // Preserve JWT role claim when principal has no stored roles yet.
+    if let Some(obj) = ctx.as_object_mut() {
+        if obj
+            .get("instanceRoleIds")
+            .and_then(|v| v.as_array())
+            .map(|a| a.is_empty())
+            .unwrap_or(true)
+        {
+            obj.insert("role".into(), json!(role_id));
+            obj.insert("instanceRoleIds".into(), json!([role_id]));
+            let permissions = permissions_for_role(db, role_id).await?;
+            obj.insert("permissions".into(), json!(permissions));
+            obj.insert(
+                "studioAccess".into(),
+                json!(crate::permissions_include_studio_access(&permissions)),
+            );
+            obj.insert(
+                "auditViewAll".into(),
+                json!(crate::permissions_include_audit_view_all(&permissions)),
+            );
+        }
+    }
+    Ok(ctx)
 }
 
 /// Platform cutover checklist status for operators.

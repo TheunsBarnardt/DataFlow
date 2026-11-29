@@ -186,10 +186,25 @@ impl JwtAuth {
         Ok(encode(&Header::default(), &claims, &self.encoding)?)
     }
 
+    pub fn issue_with_ttl(&self, sub: &str, role: &str, ttl: Duration) -> Result<String> {
+        let now = Utc::now();
+        let claims = Claims {
+            sub: sub.into(),
+            role: role.into(),
+            iat: now.timestamp(),
+            exp: (now + ttl).timestamp(),
+        };
+        Ok(encode(&Header::default(), &claims, &self.encoding)?)
+    }
+
     pub fn verify(&self, token: &str) -> Result<Claims, SecurityError> {
         decode::<Claims>(token, &self.decoding, &Validation::default())
             .map(|d| d.claims)
             .map_err(|_| SecurityError::Unauthorized)
+    }
+
+    pub fn ttl_hours(&self) -> i64 {
+        self.ttl_hours
     }
 }
 

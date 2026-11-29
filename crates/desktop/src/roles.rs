@@ -1,12 +1,3 @@
-pub const DATAFLOW_ROLES: &[&str] = &[
-    "admin",
-    "editor",
-    "viewer",
-    "api_consumer",
-    "mcp_consumer",
-    "shell_user",
-];
-
 #[allow(dead_code)]
 pub struct RoleCapability {
     pub id: &'static str,

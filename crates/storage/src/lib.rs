@@ -11,7 +11,9 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tracing::info;
 
 mod platform_auth;
+mod principals;
 pub use platform_auth::*;
+pub use principals::*;
 
 #[derive(Clone)]
 pub struct Db {
@@ -153,6 +155,20 @@ impl Db {
             )
             .await;
         let _ = ensure_platform_auth_seeded(self).await;
+        let _ = ensure_principals_migrated(self).await;
+        let _ = self
+            .audit_events
+            .create_index(IndexModel::builder().keys(doc! { "actorId": 1, "at": -1 }).build())
+            .await;
+        let _ = botflow_db(self)
+            .collection::<Document>("refresh_tokens")
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! { "tokenHash": 1 })
+                    .options(IndexOptions::builder().unique(true).build())
+                    .build(),
+            )
+            .await;
         Ok(())
     }
 }
@@ -384,10 +400,22 @@ pub async fn list_runs(db: &Db, workflow_id: Option<&str>, limit: i64) -> Result
 }
 
 pub async fn insert_audit(db: &Db, actor: &str, action: &str, resource: &str, detail: &str) -> Result<()> {
+    insert_audit_for(db, actor, actor, action, resource, detail).await
+}
+
+pub async fn insert_audit_for(
+    db: &Db,
+    actor_id: &str,
+    actor_label: &str,
+    action: &str,
+    resource: &str,
+    detail: &str,
+) -> Result<()> {
     db.audit_events
         .insert_one(doc! {
             "at": mongodb::bson::DateTime::now(),
-            "actor": actor,
+            "actorId": actor_id,
+            "actor": actor_label,
             "action": action,
             "resource": resource,
             "detail": detail,
@@ -712,9 +740,27 @@ pub async fn delete_runs(db: &Db, workflow_id: Option<&str>) -> Result<u64> {
 }
 
 pub async fn list_audit(db: &Db, limit: i64) -> Result<Vec<Document>> {
+    list_audit_scoped(db, limit, None).await
+}
+
+/// When `actor_id` is Some, only that principal's events are returned.
+pub async fn list_audit_scoped(
+    db: &Db,
+    limit: i64,
+    actor_id: Option<&str>,
+) -> Result<Vec<Document>> {
+    let filter = match actor_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(aid) => doc! {
+            "$or": [
+                { "actorId": aid },
+                { "actor": aid },
+            ]
+        },
+        None => doc! {},
+    };
     let mut cursor = db
         .audit_events
-        .find(doc! {})
+        .find(filter)
         .sort(doc! { "at": -1 })
         .limit(limit)
         .await?;
@@ -1074,7 +1120,7 @@ pub(crate) fn botflow_db(db: &Db) -> mongodb::Database {
         .unwrap_or_else(|| db.client.database("botflow"))
 }
 
-fn users_coll(db: &Db) -> Collection<Document> {
+pub(crate) fn users_coll(db: &Db) -> Collection<Document> {
     botflow_db(db).collection::<Document>("user")
 }
 
@@ -1391,6 +1437,8 @@ fn public_api_key_json(mut value: serde_json::Value) -> serde_json::Value {
     if let Some(obj) = value.as_object_mut() {
         obj.remove("keyHash");
         obj.remove("key");
+        obj.remove("clientPasswordHash");
+        obj.remove("clientPassword");
         if let Some(id) = obj.remove("id").or_else(|| obj.get("_id").cloned()) {
             obj.insert("id".into(), id);
         }
@@ -1467,14 +1515,52 @@ pub async fn create_instance_api_key(
         .filter(|&s| s > 0)
         .map(|secs| (now + chrono::Duration::seconds(secs)).to_rfc3339());
     let metadata = input.metadata.unwrap_or_else(|| serde_json::json!({}));
+    let client_id = format!("bfc_{}", uuid::Uuid::new_v4().simple());
+    let client_password_raw = format!(
+        "bfp_{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let client_password_hash = hash_local_password(&client_password_raw);
+    let project_ids = list_api_projects(db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| {
+            p.get("_id")
+                .and_then(|v| v.as_str())
+                .or_else(|| p.get("id").and_then(|v| v.as_str()))
+                .map(String::from)
+        })
+        .collect::<Vec<_>>();
+    let mappings = if metadata
+        .get("projectMappings")
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false)
+    {
+        metadata
+            .get("projectMappings")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!([]))
+    } else {
+        serde_json::Value::Array(api_access_to_project_mappings(&metadata, &project_ids))
+    };
 
     let mut doc = doc! {
         "id": &id,
         "name": name,
+        "kind": "api_client",
+        "clientId": &client_id,
+        "clientPasswordHash": &client_password_hash,
         "prefix": INSTANCE_API_KEY_PREFIX,
         "start": &start,
         "keyHash": &key_hash,
         "enabled": true,
+        "status": "active",
+        "connect": "grant",
+        "instanceRoleIds": ["api_consumer"],
+        "projectMappings": mongodb::bson::to_bson(&mappings)?,
         "metadata": mongodb::bson::to_bson(&metadata)?,
         "createdAt": now.to_rfc3339(),
         "updatedAt": now.to_rfc3339(),
@@ -1487,12 +1573,18 @@ pub async fn create_instance_api_key(
     }
 
     instance_api_keys_coll(db).insert_one(doc.clone()).await?;
-    let mut public = document_to_json(doc)?;
+    let mut public = public_api_key_json(document_to_json(doc)?);
     if let Some(obj) = public.as_object_mut() {
         obj.insert("id".into(), serde_json::Value::String(id));
+        obj.insert("clientId".into(), serde_json::Value::String(client_id));
+        // One-time reveal (not stored as plaintext).
+        obj.insert(
+            "clientPassword".into(),
+            serde_json::Value::String(client_password_raw),
+        );
     }
     Ok(CreatedInstanceApiKey {
-        public: public_api_key_json(public),
+        public,
         secret,
     })
 }
@@ -1504,15 +1596,68 @@ pub async fn update_instance_api_key(
     name: Option<&str>,
     metadata: Option<serde_json::Value>,
 ) -> Result<Option<serde_json::Value>> {
+    update_instance_api_key_ex(
+        db,
+        id,
+        UpdateInstanceApiKeyInput {
+            enabled,
+            name: name.map(|s| s.to_string()),
+            metadata,
+            project_mappings: None,
+            instance_role_ids: None,
+            status: None,
+            connect: None,
+        },
+    )
+    .await
+}
+
+#[derive(Default)]
+pub struct UpdateInstanceApiKeyInput {
+    pub enabled: Option<bool>,
+    pub name: Option<String>,
+    pub metadata: Option<serde_json::Value>,
+    pub project_mappings: Option<serde_json::Value>,
+    pub instance_role_ids: Option<Vec<String>>,
+    pub status: Option<String>,
+    pub connect: Option<String>,
+}
+
+pub async fn update_instance_api_key_ex(
+    db: &Db,
+    id: &str,
+    input: UpdateInstanceApiKeyInput,
+) -> Result<Option<serde_json::Value>> {
     let mut set = Document::new();
-    if let Some(enabled) = enabled {
+    if let Some(enabled) = input.enabled {
         set.insert("enabled", enabled);
+        set.insert("status", if enabled { "active" } else { "disabled" });
     }
-    if let Some(name) = name.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(name) = input.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         set.insert("name", name);
     }
-    if let Some(metadata) = metadata {
+    if let Some(metadata) = input.metadata {
+        if let Some(maps) = metadata.get("projectMappings") {
+            set.insert("projectMappings", mongodb::bson::to_bson(maps)?);
+        }
         set.insert("metadata", mongodb::bson::to_bson(&metadata)?);
+    }
+    if let Some(maps) = input.project_mappings {
+        set.insert("projectMappings", mongodb::bson::to_bson(&maps)?);
+    }
+    if let Some(roles) = input.instance_role_ids {
+        let arr: Vec<_> = roles
+            .into_iter()
+            .map(mongodb::bson::Bson::String)
+            .collect();
+        set.insert("instanceRoleIds", arr);
+    }
+    if let Some(status) = input.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        set.insert("status", status);
+        set.insert("enabled", status == "active");
+    }
+    if let Some(connect) = input.connect.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        set.insert("connect", connect);
     }
     if set.is_empty() {
         anyhow::bail!("No values to update");
@@ -1698,8 +1843,7 @@ pub fn api_access_allows(
     true
 }
 
-/// Whether an instance API key's metadata allows the given call.
-/// Optional `companyId` on the key is informational for operators.
+/// Whether an instance API key's metadata / projectMappings allows the given call.
 pub fn instance_api_key_allows(
     key: &serde_json::Value,
     project_id: &str,
@@ -1708,8 +1852,60 @@ pub fn instance_api_key_allows(
     path: &str,
     endpoint_id: Option<&str>,
 ) -> bool {
+    if !principal_can_connect(key) {
+        return false;
+    }
+    let mappings = principal_project_mappings(key);
+    if !mappings.is_empty() {
+        return project_mapping_allows(
+            &mappings,
+            project_id,
+            project_slug,
+            method,
+            endpoint_id,
+            None,
+        );
+    }
     let meta = key.get("metadata").unwrap_or(&serde_json::Value::Null);
     api_access_allows(meta, project_id, project_slug, method, path, endpoint_id)
+}
+
+/// Whether a JWT principal auth context allows a call (mappings preferred).
+pub fn auth_context_allows(
+    ctx: &serde_json::Value,
+    project_id: &str,
+    project_slug: &str,
+    method: &str,
+    path: &str,
+    endpoint_id: Option<&str>,
+    flow_id: Option<&str>,
+) -> bool {
+    if !principal_can_connect(ctx) {
+        return false;
+    }
+    let mappings = principal_project_mappings(ctx);
+    if !mappings.is_empty() {
+        return project_mapping_allows(
+            &mappings,
+            project_id,
+            project_slug,
+            method,
+            endpoint_id,
+            flow_id,
+        );
+    }
+    let access = ctx
+        .get("apiAccess")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    api_access_allows(
+        &access,
+        project_id,
+        project_slug,
+        method,
+        path,
+        endpoint_id,
+    )
 }
 
 #[cfg(test)]

@@ -67,6 +67,7 @@ pub fn TableBody(#[props(default)] class: Option<String>, children: Element) -> 
 pub fn TableRow(
     #[props(default)] class: Option<String>,
     #[props(default)] data_state: Option<String>,
+    #[props(default)] onclick: Option<EventHandler<MouseEvent>>,
     children: Element,
 ) -> Element {
     let class = tw_merge!(
@@ -78,6 +79,11 @@ pub fn TableRow(
             "data-slot": "table-row",
             class: "{class}",
             "data-state": data_state.as_deref(),
+            onclick: move |e| {
+                if let Some(h) = &onclick {
+                    h.call(e);
+                }
+            },
             {children}
         }
     }
@@ -108,6 +114,7 @@ pub fn TableCell(
     #[props(default)] class: Option<String>,
     #[props(default)] title: Option<String>,
     #[props(default)] colspan: Option<u32>,
+    #[props(default)] onclick: Option<EventHandler<MouseEvent>>,
     children: Element,
 ) -> Element {
     let class = tw_merge!(
@@ -120,6 +127,11 @@ pub fn TableCell(
             class: "{class}",
             title: title,
             colspan: colspan,
+            onclick: move |e| {
+                if let Some(h) = &onclick {
+                    h.call(e);
+                }
+            },
             {children}
         }
     }

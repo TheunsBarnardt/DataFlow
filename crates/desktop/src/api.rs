@@ -3,6 +3,7 @@ use std::sync::{OnceLock, RwLock};
 
 static BASE_URL: OnceLock<RwLock<String>> = OnceLock::new();
 static AUTH_TOKEN: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+static REFRESH_TOKEN: OnceLock<RwLock<Option<String>>> = OnceLock::new();
 /// Engine Tokio runtime — UI futures (Dioxus) must hop here for reqwest.
 static TOKIO_HANDLE: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 
@@ -35,6 +36,21 @@ pub fn set_auth_token(token: Option<String>) {
 
 pub fn auth_token() -> Option<String> {
     AUTH_TOKEN
+        .get()
+        .and_then(|t| t.read().unwrap().clone())
+}
+
+#[allow(dead_code)]
+pub fn set_refresh_token(token: Option<String>) {
+    *REFRESH_TOKEN
+        .get_or_init(|| RwLock::new(None))
+        .write()
+        .unwrap() = token;
+}
+
+#[allow(dead_code)]
+pub fn refresh_token() -> Option<String> {
+    REFRESH_TOKEN
         .get()
         .and_then(|t| t.read().unwrap().clone())
 }

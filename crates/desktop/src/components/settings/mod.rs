@@ -1,8 +1,8 @@
-mod api_access_editor;
 mod authentication_panel;
 mod companies_panel;
 mod cutover_panel;
 mod dataflow_api_panel;
+mod principal_properties;
 mod profile_panel;
 mod roles_panel;
 mod settings_nav;

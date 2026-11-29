@@ -1,0 +1,873 @@
+//! MSSQL-style principal properties: General / Instance Roles / Mapping / Status.
+
+use dioxus::prelude::*;
+
+use crate::components::icons::Copy;
+use crate::components::ui::{
+    Button, ButtonSize, ButtonVariant, Checkbox, DataTable, DataTableBody, DataTableCell,
+    DataTableHead, DataTableHeader, DataTableRow, Input, Label, Select, SelectOption, Switch,
+};
+
+fn escape_js_template(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('`', "\\`").replace('$', "\\$")
+}
+
+fn copy_to_clipboard(text: &str) {
+    let escaped = escape_js_template(text);
+    let _ = document::eval(&format!(
+        "navigator.clipboard.writeText(`{escaped}`).catch(()=>{{}})"
+    ));
+}
+
+/// Seconds for API client expiry presets (never = empty / omit).
+pub const EXPIRES_WEEK_SECS: &str = "604800"; // 7 days
+pub const EXPIRES_MONTH_SECS: &str = "2592000"; // 30 days
+pub const EXPIRES_3_MONTH_SECS: &str = "7776000"; // 90 days
+pub const EXPIRES_6_MONTH_SECS: &str = "15552000"; // 180 days
+pub const EXPIRES_YEAR_SECS: &str = "31536000"; // 365 days
+
+#[component]
+fn CopyableValue(label: String, value: String) -> Element {
+    let mut copied = use_signal(|| false);
+    let value_display = value.clone();
+    rsx! {
+        div { class: "flex flex-col gap-1.5",
+            Label { class: Some("text-xs text-muted-foreground".into()), "{label}" }
+            div { class: "flex items-stretch gap-1",
+                code { class: "min-w-0 flex-1 break-all rounded border bg-muted/40 px-2 py-1 text-xs",
+                    "{value_display}"
+                }
+                Button {
+                    variant: ButtonVariant::Outline,
+                    size: ButtonSize::IconSm,
+                    class: Some("h-8 w-8 shrink-0".into()),
+                    title: Some("Copy".into()),
+                    onclick: move |_| {
+                        copy_to_clipboard(&value);
+                        copied.set(true);
+                        spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                            copied.set(false);
+                        });
+                    },
+                    if copied() {
+                        span { class: "text-xs font-semibold", "✓" }
+                    } else {
+                        Copy { class: Some("h-3.5 w-3.5".into()) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PropertiesPage {
+    General,
+    InstanceRoles,
+    Mapping,
+    Status,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct ProjectRow {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct EndpointRow {
+    pub id: String,
+    pub label: String,
+    pub project_id: String,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct FlowRow {
+    pub id: String,
+    pub label: String,
+    pub project_id: String,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct ProjectMappingDraft {
+    pub project_id: String,
+    pub mapped: bool,
+    pub access_types: Vec<String>,
+    pub allowed_endpoint_ids: Vec<String>,
+    pub allowed_flow_ids: Vec<String>,
+}
+
+impl ProjectMappingDraft {
+    pub fn from_json(v: &serde_json::Value) -> Self {
+        Self {
+            project_id: v
+                .get("projectId")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            mapped: v.get("mapped").and_then(|x| x.as_bool()).unwrap_or(true),
+            access_types: v
+                .get("accessTypes")
+                .and_then(|x| x.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|i| i.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec!["public".into()]),
+            allowed_endpoint_ids: v
+                .get("allowedEndpointIds")
+                .and_then(|x| x.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|i| i.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            allowed_flow_ids: v
+                .get("allowedFlowIds")
+                .and_then(|x| x.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|i| i.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "projectId": self.project_id,
+            "mapped": self.mapped,
+            "accessTypes": self.access_types,
+            "allowedEndpointIds": self.allowed_endpoint_ids,
+            "allowedFlowIds": self.allowed_flow_ids,
+        })
+    }
+}
+
+pub fn mappings_from_principal(v: &serde_json::Value) -> Vec<ProjectMappingDraft> {
+    v.get("projectMappings")
+        .and_then(|x| x.as_array())
+        .map(|arr| arr.iter().map(ProjectMappingDraft::from_json).collect())
+        .unwrap_or_default()
+}
+
+pub fn role_ids_from_principal(v: &serde_json::Value) -> Vec<String> {
+    let ids = v
+        .get("instanceRoleIds")
+        .and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|i| i.as_str().map(String::from))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if !ids.is_empty() {
+        return ids;
+    }
+    let r = v.get("role").and_then(|x| x.as_str()).unwrap_or("editor");
+    vec![r.to_string()]
+}
+
+const ACCESS_TYPES: &[(&str, &str)] = &[
+    ("public", "Project membership only — no API invoke by itself"),
+    ("reader", "Read-only calls: GET, HEAD, OPTIONS"),
+    ("writer", "Invoke any HTTP method on allowed APIs"),
+    ("owner", "Full invoke plus manage project settings"),
+];
+
+#[component]
+pub fn PropertiesSidebar(
+    page: PropertiesPage,
+    on_select: EventHandler<PropertiesPage>,
+) -> Element {
+    let items = [
+        (PropertiesPage::General, "General"),
+        (PropertiesPage::InstanceRoles, "Instance Roles"),
+        (PropertiesPage::Mapping, "Mapping"),
+        (PropertiesPage::Status, "Status"),
+    ];
+    rsx! {
+        div { class: "flex w-44 shrink-0 flex-col border-r bg-muted/30",
+            div { class: "border-b px-3 py-2 text-[11px] font-medium uppercase tracking-wide text-muted-foreground",
+                "Select a page"
+            }
+            for (p, label) in items {
+                button {
+                    class: if page == p {
+                        "px-3 py-2 text-left text-sm bg-background font-medium border-l-2 border-primary"
+                    } else {
+                        "px-3 py-2 text-left text-sm text-muted-foreground hover:bg-muted/50 border-l-2 border-transparent"
+                    },
+                    onclick: move |_| on_select.call(p),
+                    "{label}"
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn MappingPage(
+    projects: Vec<ProjectRow>,
+    endpoints: Vec<EndpointRow>,
+    flows: Vec<FlowRow>,
+    mappings: Signal<Vec<ProjectMappingDraft>>,
+) -> Element {
+    let mut selected = use_signal(|| {
+        projects
+            .first()
+            .map(|p| p.id.clone())
+            .unwrap_or_default()
+    });
+
+    let selected_id = selected();
+    let current = mappings()
+        .into_iter()
+        .find(|m| m.project_id == selected_id);
+    let is_mapped = current.as_ref().map(|m| m.mapped).unwrap_or(false);
+    let access = current
+        .as_ref()
+        .map(|m| m.access_types.clone())
+        .unwrap_or_else(|| vec!["public".into()]);
+    let allowed_eps = current
+        .as_ref()
+        .map(|m| m.allowed_endpoint_ids.clone())
+        .unwrap_or_default();
+    let allowed_flows = current
+        .as_ref()
+        .map(|m| m.allowed_flow_ids.clone())
+        .unwrap_or_default();
+    let eps_for_sel: Vec<EndpointRow> = endpoints
+        .iter()
+        .filter(|e| e.project_id == selected_id)
+        .cloned()
+        .collect();
+    let flows_for_sel: Vec<FlowRow> = flows
+        .iter()
+        .filter(|f| f.project_id == selected_id)
+        .cloned()
+        .collect();
+    let all_eps_checked = !eps_for_sel.is_empty()
+        && eps_for_sel
+            .iter()
+            .all(|ep| allowed_eps.iter().any(|id| id == &ep.id));
+    let all_flows_checked = !flows_for_sel.is_empty()
+        && flows_for_sel
+            .iter()
+            .all(|f| allowed_flows.iter().any(|id| id == &f.id));
+    let selected_label = projects
+        .iter()
+        .find(|p| p.id == selected_id)
+        .map(|p| p.label.clone())
+        .unwrap_or_else(|| selected_id.clone());
+
+    rsx! {
+        div { class: "flex min-h-0 flex-1 flex-col gap-3 overflow-hidden p-4",
+            div {
+                p { class: "text-sm text-muted-foreground",
+                    "Map this principal to API projects, choose access types, then allow individual API calls or flows."
+                }
+            }
+            div { class: "min-h-0 flex-1 overflow-auto rounded-md border",
+                DataTable { class: Some("max-w-none".into()),
+                    DataTableHeader { class: Some("bg-muted/40 text-xs".into()),
+                        DataTableRow {
+                            DataTableHead { class: Some("w-10 px-3 py-2".into()), "Map" }
+                            DataTableHead { class: Some("px-3 py-2".into()), "Project" }
+                        }
+                    }
+                    DataTableBody {
+                        for p in projects.iter().cloned() {
+                            {
+                                let pid = p.id.clone();
+                                let pid_sel = p.id.clone();
+                                let pid_toggle = p.id.clone();
+                                let mapped = mappings()
+                                    .iter()
+                                    .find(|m| m.project_id == pid)
+                                    .map(|m| m.mapped)
+                                    .unwrap_or(false);
+                                let selected_row = selected() == pid;
+                                let plabel = p.label.clone();
+                                rsx! {
+                                    DataTableRow {
+                                        key: "{pid}",
+                                        class: Some(if selected_row {
+                                            "cursor-pointer border-l-2 border-l-primary bg-primary/15 hover:bg-primary/20 data-[state=selected]:bg-primary/15".into()
+                                        } else {
+                                            "cursor-pointer border-l-2 border-l-transparent".into()
+                                        }),
+                                        data_state: if selected_row { Some("selected".into()) } else { None },
+                                        onclick: move |_| {
+                                            mappings.with_mut(|list| {
+                                                if !list.iter().any(|m| m.project_id == pid_sel) {
+                                                    list.push(ProjectMappingDraft {
+                                                        project_id: pid_sel.clone(),
+                                                        mapped: false,
+                                                        access_types: vec!["public".into()],
+                                                        allowed_endpoint_ids: Vec::new(),
+                                                        allowed_flow_ids: Vec::new(),
+                                                    });
+                                                }
+                                            });
+                                            selected.set(pid_sel.clone());
+                                        },
+                                        DataTableCell { class: Some("w-10 px-3 py-2".into()),
+                                            Checkbox {
+                                                checked: mapped,
+                                                aria_label: format!("Map {plabel}"),
+                                                on_checked_change: move |next| {
+                                                    let id = pid_toggle.clone();
+                                                    selected.set(id.clone());
+                                                    mappings.with_mut(|list| {
+                                                        if let Some(m) = list.iter_mut().find(|m| m.project_id == id) {
+                                                            m.mapped = next;
+                                                            if next && m.access_types.is_empty() {
+                                                                m.access_types = vec!["public".into(), "reader".into()];
+                                                            }
+                                                        } else {
+                                                            list.push(ProjectMappingDraft {
+                                                                project_id: id,
+                                                                mapped: next,
+                                                                access_types: vec!["public".into(), "reader".into()],
+                                                                allowed_endpoint_ids: Vec::new(),
+                                                                allowed_flow_ids: Vec::new(),
+                                                            });
+                                                        }
+                                                    });
+                                                },
+                                            }
+                                        }
+                                        DataTableCell {
+                                            class: Some(if selected_row {
+                                                "px-3 py-2 text-sm font-medium".into()
+                                            } else {
+                                                "px-3 py-2 text-sm".into()
+                                            }),
+                                            "{plabel}"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            div { class: "rounded-md border p-3",
+                Label { class: Some("mb-2 block text-xs font-medium".into()),
+                    "Access type membership for: {selected_label}"
+                }
+                div { class: "grid max-h-36 grid-cols-2 gap-1 overflow-y-auto sm:grid-cols-4",
+                    for (tid, desc) in ACCESS_TYPES {
+                        {
+                            let tid_s = (*tid).to_string();
+                            let desc_s = (*desc).to_string();
+                            let checked = access.iter().any(|t| t == &tid_s);
+                            let disabled = !is_mapped || selected_id.is_empty();
+                            let sid = selected_id.clone();
+                            let tid_handler = tid_s.clone();
+                            rsx! {
+                                label { class: if disabled {
+                                    "flex cursor-not-allowed items-start gap-2 rounded px-1 py-1 opacity-50"
+                                } else {
+                                    "flex cursor-pointer items-start gap-2 rounded px-1 py-1 hover:bg-muted/40"
+                                },
+                                    Checkbox {
+                                        checked,
+                                        disabled: disabled,
+                                        aria_label: tid_s.clone(),
+                                        on_checked_change: move |next| {
+                                            if disabled { return; }
+                                            let id = sid.clone();
+                                            let t = tid_handler.clone();
+                                            mappings.with_mut(|list| {
+                                                if let Some(m) = list.iter_mut().find(|m| m.project_id == id) {
+                                                    if next {
+                                                        if !m.access_types.iter().any(|x| x == &t) {
+                                                            m.access_types.push(t);
+                                                        }
+                                                    } else {
+                                                        m.access_types.retain(|x| x != &t);
+                                                        if !m.access_types.iter().any(|x| x == "public") {
+                                                            m.access_types.insert(0, "public".into());
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        },
+                                    }
+                                    span { class: "text-sm",
+                                        span { class: "block font-medium", "{tid_s}" }
+                                        span { class: "block text-[11px] text-muted-foreground", "{desc_s}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            div { class: "grid min-h-0 flex-1 gap-3 overflow-hidden md:grid-cols-2",
+                div { class: "flex min-h-0 flex-col rounded-md border",
+                    div { class: "border-b px-3 py-2",
+                        Label { class: Some("text-xs font-medium".into()), "Allow API calls" }
+                        p { class: "text-[11px] text-muted-foreground",
+                            "None checked = all in project (within access types)."
+                        }
+                    }
+                    div { class: "min-h-0 flex-1 space-y-0.5 overflow-y-auto p-2",
+                        if eps_for_sel.is_empty() {
+                            p { class: "px-1 py-2 text-xs text-muted-foreground", "No endpoints for this project." }
+                        } else {
+                            {
+                                let disabled = !is_mapped;
+                                let sid = selected_id.clone();
+                                let all_ids: Vec<String> =
+                                    eps_for_sel.iter().map(|e| e.id.clone()).collect();
+                                rsx! {
+                                    label { class: "sticky top-0 z-10 -mx-2 mb-0.5 flex items-center gap-2 border-b bg-background px-3 py-1.5 text-sm",
+                                        Checkbox {
+                                            checked: all_eps_checked,
+                                            disabled: disabled,
+                                            aria_label: "Check all API calls".into(),
+                                            on_checked_change: move |next| {
+                                                if disabled { return; }
+                                                let id = sid.clone();
+                                                let ids = all_ids.clone();
+                                                mappings.with_mut(|list| {
+                                                    if let Some(m) = list.iter_mut().find(|m| m.project_id == id) {
+                                                        if next {
+                                                            m.allowed_endpoint_ids = ids;
+                                                        } else {
+                                                            m.allowed_endpoint_ids.clear();
+                                                        }
+                                                    }
+                                                });
+                                            },
+                                        }
+                                        span { class: "truncate font-medium", "All" }
+                                    }
+                                }
+                            }
+                            for ep in eps_for_sel.iter().cloned() {
+                                {
+                                    let eid = ep.id.clone();
+                                    let eid_h = ep.id.clone();
+                                    let checked = allowed_eps.iter().any(|id| id == &eid);
+                                    let disabled = !is_mapped;
+                                    let sid = selected_id.clone();
+                                    let elabel = ep.label.clone();
+                                    rsx! {
+                                        label { class: "flex items-center gap-2 rounded px-1 py-1 text-sm hover:bg-muted/40",
+                                            Checkbox {
+                                                checked,
+                                                disabled: disabled,
+                                                aria_label: elabel.clone(),
+                                                on_checked_change: move |next| {
+                                                    if disabled { return; }
+                                                    let id = sid.clone();
+                                                    let eid = eid_h.clone();
+                                                    mappings.with_mut(|list| {
+                                                        if let Some(m) = list.iter_mut().find(|m| m.project_id == id) {
+                                                            if next {
+                                                                if !m.allowed_endpoint_ids.iter().any(|x| x == &eid) {
+                                                                    m.allowed_endpoint_ids.push(eid);
+                                                                }
+                                                            } else {
+                                                                m.allowed_endpoint_ids.retain(|x| x != &eid);
+                                                            }
+                                                        }
+                                                    });
+                                                },
+                                            }
+                                            span { class: "truncate", "{elabel}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                div { class: "flex min-h-0 flex-col rounded-md border",
+                    div { class: "border-b px-3 py-2",
+                        Label { class: Some("text-xs font-medium".into()), "Allow flows" }
+                        p { class: "text-[11px] text-muted-foreground",
+                            "Workflows linked to the selected project."
+                        }
+                    }
+                    div { class: "min-h-0 flex-1 space-y-0.5 overflow-y-auto p-2",
+                        if flows_for_sel.is_empty() {
+                            p { class: "px-1 py-2 text-xs text-muted-foreground", "No linked flows." }
+                        } else {
+                            {
+                                let disabled = !is_mapped;
+                                let sid = selected_id.clone();
+                                let all_ids: Vec<String> =
+                                    flows_for_sel.iter().map(|f| f.id.clone()).collect();
+                                rsx! {
+                                    label { class: "sticky top-0 z-10 -mx-2 mb-0.5 flex items-center gap-2 border-b bg-background px-3 py-1.5 text-sm",
+                                        Checkbox {
+                                            checked: all_flows_checked,
+                                            disabled: disabled,
+                                            aria_label: "Check all flows".into(),
+                                            on_checked_change: move |next| {
+                                                if disabled { return; }
+                                                let id = sid.clone();
+                                                let ids = all_ids.clone();
+                                                mappings.with_mut(|list| {
+                                                    if let Some(m) = list.iter_mut().find(|m| m.project_id == id) {
+                                                        if next {
+                                                            m.allowed_flow_ids = ids;
+                                                        } else {
+                                                            m.allowed_flow_ids.clear();
+                                                        }
+                                                    }
+                                                });
+                                            },
+                                        }
+                                        span { class: "truncate font-medium", "All" }
+                                    }
+                                }
+                            }
+                            for flow in flows_for_sel.iter().cloned() {
+                                {
+                                    let fid = flow.id.clone();
+                                    let fid_h = flow.id.clone();
+                                    let checked = allowed_flows.iter().any(|id| id == &fid);
+                                    let disabled = !is_mapped;
+                                    let sid = selected_id.clone();
+                                    let flabel = flow.label.clone();
+                                    rsx! {
+                                        label { class: "flex items-center gap-2 rounded px-1 py-1 text-sm hover:bg-muted/40",
+                                            Checkbox {
+                                                checked,
+                                                disabled: disabled,
+                                                aria_label: flabel.clone(),
+                                                on_checked_change: move |next| {
+                                                    if disabled { return; }
+                                                    let id = sid.clone();
+                                                    let fid = fid_h.clone();
+                                                    mappings.with_mut(|list| {
+                                                        if let Some(m) = list.iter_mut().find(|m| m.project_id == id) {
+                                                            if next {
+                                                                if !m.allowed_flow_ids.iter().any(|x| x == &fid) {
+                                                                    m.allowed_flow_ids.push(fid);
+                                                                }
+                                                            } else {
+                                                                m.allowed_flow_ids.retain(|x| x != &fid);
+                                                            }
+                                                        }
+                                                    });
+                                                },
+                                            }
+                                            span { class: "truncate", "{flabel}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn InstanceRolesPage(
+    catalog: Vec<serde_json::Value>,
+    selected: Signal<Vec<String>>,
+) -> Element {
+    rsx! {
+        div { class: "space-y-2 p-4",
+            p { class: "text-sm text-muted-foreground",
+                "Instance role is used to grant studio-wide privileges (like SQL Server roles)."
+            }
+            div { class: "max-h-80 space-y-1 overflow-y-auto rounded-md border p-2",
+                for role in catalog {
+                    {
+                        let id = role.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let name = role.get("name").and_then(|v| v.as_str()).unwrap_or(&id).to_string();
+                        let desc = role.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        let checked = selected().iter().any(|x| x == &id);
+                        let id_t = id.clone();
+                        rsx! {
+                            label { class: "flex cursor-pointer items-start gap-2 rounded px-2 py-2 hover:bg-muted/40",
+                                Checkbox {
+                                    checked,
+                                    aria_label: name.clone(),
+                                    on_checked_change: move |next| {
+                                        selected.with_mut(|ids| {
+                                            if next {
+                                                if !ids.iter().any(|x| x == &id_t) {
+                                                    ids.push(id_t.clone());
+                                                }
+                                            } else {
+                                                ids.retain(|x| x != &id_t);
+                                            }
+                                        });
+                                    },
+                                }
+                                span {
+                                    span { class: "block text-sm font-medium", "{name}" }
+                                    code { class: "text-[11px] text-muted-foreground", "{id}" }
+                                    if !desc.is_empty() {
+                                        span { class: "mt-0.5 block text-xs text-muted-foreground", "{desc}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn StatusPage(
+    enabled: Signal<bool>,
+    connect_grant: Signal<bool>,
+) -> Element {
+    rsx! {
+        div { class: "space-y-6 p-4",
+            div {
+                Label { class: Some("mb-2 block text-sm font-medium".into()),
+                    "Permission to connect"
+                }
+                div { class: "flex gap-4",
+                    label { class: "flex items-center gap-2 text-sm",
+                        input {
+                            r#type: "radio",
+                            checked: connect_grant(),
+                            onchange: move |_| connect_grant.set(true),
+                        }
+                        "Grant"
+                    }
+                    label { class: "flex items-center gap-2 text-sm",
+                        input {
+                            r#type: "radio",
+                            checked: !connect_grant(),
+                            onchange: move |_| connect_grant.set(false),
+                        }
+                        "Deny"
+                    }
+                }
+            }
+            div {
+                Label { class: Some("mb-2 block text-sm font-medium".into()),
+                    "Login"
+                }
+                div { class: "flex gap-4",
+                    label { class: "flex items-center gap-2 text-sm",
+                        input {
+                            r#type: "radio",
+                            checked: enabled(),
+                            onchange: move |_| enabled.set(true),
+                        }
+                        "Enabled"
+                    }
+                    label { class: "flex items-center gap-2 text-sm",
+                        input {
+                            r#type: "radio",
+                            checked: !enabled(),
+                            onchange: move |_| enabled.set(false),
+                        }
+                        "Disabled"
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+pub fn UserGeneralPage(
+    name: Signal<String>,
+    username: Signal<String>,
+    email: Signal<String>,
+    password: Signal<String>,
+    company: Signal<String>,
+    creating: bool,
+) -> Element {
+    rsx! {
+        div { class: "space-y-3 p-4",
+            div { class: "flex flex-col gap-1.5",
+                Label { class: Some("text-xs text-muted-foreground".into()), "Display name" }
+                Input {
+                    value: name(),
+                    oninput: move |e: FormEvent| name.set(e.value()),
+                }
+            }
+            div { class: "flex flex-col gap-1.5",
+                Label { class: Some("text-xs text-muted-foreground".into()), "Username" }
+                Input {
+                    value: username(),
+                    disabled: !creating,
+                    oninput: move |e: FormEvent| username.set(e.value()),
+                }
+            }
+            div { class: "flex flex-col gap-1.5",
+                Label { class: Some("text-xs text-muted-foreground".into()), "Email" }
+                Input {
+                    r#type: Some("email".into()),
+                    value: email(),
+                    oninput: move |e: FormEvent| email.set(e.value()),
+                }
+            }
+            if creating {
+                div { class: "flex flex-col gap-1.5",
+                    Label { class: Some("text-xs text-muted-foreground".into()), "Password" }
+                    Input {
+                        r#type: Some("password".into()),
+                        value: password(),
+                        oninput: move |e: FormEvent| password.set(e.value()),
+                    }
+                }
+            }
+            div { class: "flex flex-col gap-1.5",
+                Label { class: Some("text-xs text-muted-foreground".into()), "Company" }
+                Input {
+                    value: company(),
+                    oninput: move |e: FormEvent| company.set(e.value()),
+                }
+            }
+            p { class: "text-xs text-muted-foreground",
+                "Individuals sign in with username/password and receive a JWT plus refresh token. Studio access depends on Instance Roles."
+            }
+        }
+    }
+}
+
+#[component]
+pub fn ApiClientGeneralPage(
+    name: Signal<String>,
+    company_id: Signal<String>,
+    companies: Vec<(String, String)>,
+    expires_in: Signal<String>,
+    creating: bool,
+    client_id: String,
+    revealed_secret: Option<String>,
+    revealed_password: Option<String>,
+) -> Element {
+    rsx! {
+        div { class: "space-y-3 p-4",
+            div { class: "flex flex-col gap-1.5",
+                Label { class: Some("text-xs text-muted-foreground".into()), "Name" }
+                Input {
+                    value: name(),
+                    oninput: move |e: FormEvent| name.set(e.value()),
+                }
+            }
+            if !client_id.is_empty() {
+                CopyableValue {
+                    label: "Client ID".to_string(),
+                    value: client_id.clone(),
+                }
+            }
+            if let Some(pw) = revealed_password.clone() {
+                CopyableValue {
+                    label: "Client password (show once)".to_string(),
+                    value: pw,
+                }
+            }
+            if let Some(sec) = revealed_secret.clone() {
+                CopyableValue {
+                    label: "API key / secret (show once)".to_string(),
+                    value: sec,
+                }
+            }
+            div { class: "flex flex-col gap-1.5",
+                Label { class: Some("text-xs text-muted-foreground".into()), "Company" }
+                Select {
+                    value: company_id(),
+                    onchange: move |e: FormEvent| company_id.set(e.value()),
+                    SelectOption { value: "".to_string(), selected: company_id().is_empty(), "— none —" }
+                    for (id, label) in companies {
+                        SelectOption {
+                            value: id.clone(),
+                            selected: company_id() == id,
+                            "{label}"
+                        }
+                    }
+                }
+            }
+            if creating {
+                div { class: "flex flex-col gap-1.5",
+                    Label { class: Some("text-xs text-muted-foreground".into()), "Expires" }
+                    Select {
+                        value: expires_in(),
+                        onchange: move |e: FormEvent| expires_in.set(e.value()),
+                        SelectOption {
+                            value: EXPIRES_WEEK_SECS.to_string(),
+                            selected: expires_in() == EXPIRES_WEEK_SECS,
+                            "1 week"
+                        }
+                        SelectOption {
+                            value: EXPIRES_MONTH_SECS.to_string(),
+                            selected: expires_in() == EXPIRES_MONTH_SECS,
+                            "1 month"
+                        }
+                        SelectOption {
+                            value: EXPIRES_3_MONTH_SECS.to_string(),
+                            selected: expires_in() == EXPIRES_3_MONTH_SECS,
+                            "3 months"
+                        }
+                        SelectOption {
+                            value: EXPIRES_6_MONTH_SECS.to_string(),
+                            selected: expires_in() == EXPIRES_6_MONTH_SECS,
+                            "6 months"
+                        }
+                        SelectOption {
+                            value: EXPIRES_YEAR_SECS.to_string(),
+                            selected: expires_in() == EXPIRES_YEAR_SECS,
+                            "1 year"
+                        }
+                        SelectOption {
+                            value: "".to_string(),
+                            selected: expires_in().is_empty(),
+                            "Never"
+                        }
+                    }
+                }
+            }
+            p { class: "text-xs text-muted-foreground",
+                "Company API clients use clientId, password, and apiKey/secret. They cannot open BotFlow Studio."
+            }
+        }
+    }
+}
+
+/// Shared footer actions for properties dialog.
+#[component]
+pub fn PropertiesActions(
+    busy: bool,
+    on_save: EventHandler<()>,
+    on_cancel: EventHandler<()>,
+) -> Element {
+    rsx! {
+        div { class: "flex justify-end gap-2 border-t px-4 py-3",
+            Button {
+                variant: ButtonVariant::Ghost,
+                onclick: move |_| on_cancel.call(()),
+                "Cancel"
+            }
+            Button {
+                disabled: busy,
+                onclick: move |_| on_save.call(()),
+                "OK"
+            }
+        }
+    }
+}
+
+// Silence unused import warnings for Switch if not used in this file yet.
+#[allow(dead_code)]
+fn _switch_keep() {
+    let _ = Switch;
+}

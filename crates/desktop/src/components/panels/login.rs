@@ -49,11 +49,21 @@ pub fn LoginPage(on_logged_in: EventHandler<(String, String)>) -> Element {
                             let body = serde_json::json!({
                                 "username": em,
                                 "password": pw,
+                                "studio": true,
                             });
                             match crate::api::post_json("/api/v1/auth/login", body).await {
                                 Ok(res) => {
-                                    if let Some(token) = res.get("token").and_then(|v| v.as_str()) {
+                                    if let Some(token) = res
+                                        .get("accessToken")
+                                        .or_else(|| res.get("token"))
+                                        .and_then(|v| v.as_str())
+                                    {
                                         crate::api::set_auth_token(Some(token.to_string()));
+                                    }
+                                    if let Some(rt) =
+                                        res.get("refreshToken").and_then(|v| v.as_str())
+                                    {
+                                        crate::api::set_refresh_token(Some(rt.to_string()));
                                     }
                                     let role = res
                                         .get("role")

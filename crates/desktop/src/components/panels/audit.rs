@@ -42,6 +42,7 @@ pub fn AuditPanel(
     #[props(default = "admin".to_string())] actor_name: String,
 ) -> Element {
     let mut events = use_signal(Vec::<serde_json::Value>::new);
+    let mut scope = use_signal(|| "own".to_string());
     let mut err = use_signal(|| None::<String>);
     let mut loading = use_signal(|| true);
     let mut exporting = use_signal(|| false);
@@ -73,6 +74,12 @@ pub fn AuditPanel(
                             .cloned()
                             .unwrap_or_default(),
                     );
+                    scope.set(
+                        v.get("scope")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("own")
+                            .to_string(),
+                    );
                     err.set(None);
                 }
                 Err(e) => err.set(Some(e)),
@@ -85,9 +92,15 @@ pub fn AuditPanel(
         div { class: "flex h-full flex-col gap-3 p-3",
             div { class: "flex flex-wrap items-start justify-between gap-3",
                 div { class: "min-w-0",
-                    h2 { class: "text-sm font-semibold", "Audit trail" }
+                    h2 { class: "text-sm font-semibold",
+                        if scope() == "all" { "Audit trail — all activity" } else { "Audit trail — your activity" }
+                    }
                     p { class: "mt-0.5 text-xs text-muted-foreground",
-                        "Who created, edited, or deleted a workflow — and when runs started or finished. Signed in as "
+                        if scope() == "all" {
+                            "Admins see every principal's audits and API activity. Signed in as "
+                        } else {
+                            "You only see your own logs and actions. Signed in as "
+                        }
                         span { class: "font-medium text-foreground", "{actor_name}" }
                         "."
                     }

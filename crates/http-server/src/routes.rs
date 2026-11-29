@@ -40,6 +40,10 @@ pub fn router(app: AppState, cfg: crate::HttpConfig) -> Router {
         .route("/api/v1/health", get(health))
         .route("/api/health", get(health))
         .route("/api/v1/auth/login", post(login))
+        .route("/api/auth/login", post(login))
+        .route("/api/v1/auth/refresh", post(refresh_token))
+        .route("/api/auth/refresh", post(refresh_token))
+        .route("/api/project-access-types", get(list_project_access_types))
         .route("/api/v1/nodes", get(list_nodes))
         .route("/api/nodes", get(list_nodes))
         .route("/api/v1/workflows", get(list_workflows).post(create_workflow))
@@ -286,6 +290,8 @@ struct CreateUserBody {
     #[serde(default)]
     role: Option<String>,
     #[serde(default)]
+    instance_role_ids: Option<Vec<String>>,
+    #[serde(default)]
     company_name: Option<String>,
     #[serde(default)]
     company_id: Option<String>,
@@ -293,13 +299,22 @@ struct CreateUserBody {
     company_ids: Option<Vec<String>>,
     #[serde(default)]
     api_access: Option<Value>,
+    #[serde(default)]
+    project_mappings: Option<Value>,
+    #[serde(default)]
+    connect: Option<String>,
+    #[serde(default)]
+    status: Option<String>,
 }
 
 async fn create_user_handler(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Json(body): Json<CreateUserBody>,
 ) -> Response {
+    if let Err(r) = require_studio(&state, &user).await {
+        return r;
+    }
     let email = body.email.trim();
     let name = body.name.trim();
     let username = body.username.trim();
@@ -315,20 +330,30 @@ async fn create_user_handler(
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or("editor");
+    let role_ids = body
+        .instance_role_ids
+        .clone()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec![role.to_string()]);
     let company = body.company_name.as_deref().unwrap_or("");
     let company_id = body.company_id.as_deref().unwrap_or("");
     let id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
+    let status = body.status.as_deref().unwrap_or("active");
+    let connect = body.connect.as_deref().unwrap_or("grant");
     let mut doc = mongodb::bson::doc! {
         "id": &id,
+        "kind": "user",
         "email": email,
         "name": name,
         "username": username.to_lowercase(),
         "displayUsername": username,
-        "role": role,
+        "role": role_ids.first().map(|s| s.as_str()).unwrap_or(role),
+        "instanceRoleIds": role_ids,
         "companyName": company,
         "companyId": company_id,
-        "status": "active",
+        "status": status,
+        "connect": connect,
         "password": botflow_storage::hash_local_password(&body.password),
         "createdAt": &now,
         "updatedAt": &now,
@@ -340,10 +365,10 @@ async fn create_user_handler(
             .collect();
         doc.insert("companyIds", arr);
     }
-    if let Some(access) = &body.api_access {
-        match mongodb::bson::to_bson(access) {
+    if let Some(mappings) = &body.project_mappings {
+        match mongodb::bson::to_bson(mappings) {
             Ok(b) => {
-                doc.insert("apiAccess", b);
+                doc.insert("projectMappings", b);
             }
             Err(e) => {
                 return (
@@ -353,9 +378,38 @@ async fn create_user_handler(
                     .into_response();
             }
         }
+    } else if let Some(access) = &body.api_access {
+        let pids = botflow_storage::list_api_projects(&state.app.db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| {
+                p.get("_id")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| p.get("id").and_then(|v| v.as_str()))
+                    .map(String::from)
+            })
+            .collect::<Vec<_>>();
+        let mappings = botflow_storage::api_access_to_project_mappings(access, &pids);
+        if let Ok(b) = mongodb::bson::to_bson(&mappings) {
+            doc.insert("projectMappings", b);
+        }
+    } else {
+        doc.insert("projectMappings", Vec::<mongodb::bson::Bson>::new());
     }
     match botflow_storage::insert_user(&state.app.db, doc).await {
-        Ok(user) => (StatusCode::CREATED, Json(json!({ "user": user }))).into_response(),
+        Ok(user) => {
+            let _ = botflow_storage::insert_audit_for(
+                &state.app.db,
+                &user.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                name,
+                "user.create",
+                &id,
+                "",
+            )
+            .await;
+            (StatusCode::CREATED, Json(json!({ "user": user }))).into_response()
+        }
         Err(e) => error_response(e),
     }
 }
@@ -364,13 +418,18 @@ async fn create_user_handler(
 #[serde(rename_all = "camelCase")]
 struct PatchUserBody {
     role: Option<String>,
+    #[serde(default)]
+    instance_role_ids: Option<Vec<String>>,
     status: Option<String>,
+    connect: Option<String>,
     company_name: Option<String>,
     company_id: Option<String>,
     company_ids: Option<Vec<String>>,
     name: Option<String>,
     #[serde(default)]
     api_access: Option<Value>,
+    #[serde(default)]
+    project_mappings: Option<Value>,
     /// When true, clears user `apiAccess` so the role default applies again.
     #[serde(default)]
     clear_api_access: Option<bool>,
@@ -378,16 +437,35 @@ struct PatchUserBody {
 
 async fn patch_user_handler(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
     Json(body): Json<PatchUserBody>,
 ) -> Response {
+    if let Err(r) = require_studio(&state, &user).await {
+        return r;
+    }
     let mut set = mongodb::bson::Document::new();
     if let Some(role) = body.role.as_deref().filter(|s| !s.is_empty()) {
         set.insert("role", role);
+        if body.instance_role_ids.is_none() {
+            set.insert("instanceRoleIds", vec![role.to_string()]);
+        }
+    }
+    if let Some(roles) = &body.instance_role_ids {
+        let arr: Vec<_> = roles
+            .iter()
+            .map(|s| mongodb::bson::Bson::String(s.clone()))
+            .collect();
+        set.insert("instanceRoleIds", arr);
+        if let Some(first) = roles.first() {
+            set.insert("role", first.clone());
+        }
     }
     if let Some(status) = body.status.as_deref().filter(|s| !s.is_empty()) {
         set.insert("status", status);
+    }
+    if let Some(connect) = body.connect.as_deref().filter(|s| !s.is_empty()) {
+        set.insert("connect", connect);
     }
     if let Some(company) = body.company_name.as_ref() {
         set.insert("companyName", company);
@@ -405,12 +483,10 @@ async fn patch_user_handler(
     if let Some(name) = body.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         set.insert("name", name);
     }
-    if body.clear_api_access.unwrap_or(false) {
-        // Handled via $unset below after $set.
-    } else if let Some(access) = &body.api_access {
-        match mongodb::bson::to_bson(access) {
+    if let Some(mappings) = &body.project_mappings {
+        match mongodb::bson::to_bson(mappings) {
             Ok(b) => {
-                set.insert("apiAccess", b);
+                set.insert("projectMappings", b);
             }
             Err(e) => {
                 return (
@@ -419,6 +495,24 @@ async fn patch_user_handler(
                 )
                     .into_response();
             }
+        }
+    } else if body.clear_api_access.unwrap_or(false) {
+        // Handled via $unset below.
+    } else if let Some(access) = &body.api_access {
+        let pids = botflow_storage::list_api_projects(&state.app.db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| {
+                p.get("_id")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| p.get("id").and_then(|v| v.as_str()))
+                    .map(String::from)
+            })
+            .collect::<Vec<_>>();
+        let mappings = botflow_storage::api_access_to_project_mappings(access, &pids);
+        if let Ok(b) = mongodb::bson::to_bson(&mappings) {
+            set.insert("projectMappings", b);
         }
     }
     let clear_access = body.clear_api_access.unwrap_or(false);
@@ -535,20 +629,37 @@ struct PatchApiKeyBody {
     enabled: Option<bool>,
     name: Option<String>,
     metadata: Option<Value>,
+    #[serde(default)]
+    project_mappings: Option<Value>,
+    #[serde(default)]
+    instance_role_ids: Option<Vec<String>>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    connect: Option<String>,
 }
 
 async fn patch_api_key_handler(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(key_id): Path<String>,
     Json(body): Json<PatchApiKeyBody>,
 ) -> Response {
-    match botflow_storage::update_instance_api_key(
+    if let Err(r) = require_studio(&state, &user).await {
+        return r;
+    }
+    match botflow_storage::update_instance_api_key_ex(
         &state.app.db,
         &key_id,
-        body.enabled,
-        body.name.as_deref(),
-        body.metadata,
+        botflow_storage::UpdateInstanceApiKeyInput {
+            enabled: body.enabled,
+            name: body.name,
+            metadata: body.metadata,
+            project_mappings: body.project_mappings,
+            instance_role_ids: body.instance_role_ids,
+            status: body.status,
+            connect: body.connect,
+        },
     )
     .await
     {
@@ -649,9 +760,85 @@ async fn health() -> Json<Value> {
 struct LoginReq {
     username: String,
     password: String,
+    /// When true (desktop Studio), require `studio.access`.
+    #[serde(default)]
+    studio: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RefreshReq {
+    refresh_token: String,
+    #[serde(default)]
+    studio: Option<bool>,
+}
+
+async fn issue_user_session(
+    state: &HttpState,
+    principal_id: &str,
+    role: &str,
+    for_studio: bool,
+) -> Response {
+    let auth = match botflow_storage::build_auth_context(&state.app.db, principal_id, role).await {
+        Ok(a) => a,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    if !botflow_storage::principal_can_connect(&auth) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "login disabled or connect denied" })),
+        )
+            .into_response();
+    }
+    let studio_ok = auth
+        .get("studioAccess")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if for_studio && !studio_ok {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "This account can call APIs only; it cannot open BotFlow Studio.",
+                "code": "studio_access_required",
+            })),
+        )
+            .into_response();
+    }
+    let primary_role = auth
+        .get("role")
+        .and_then(|v| v.as_str())
+        .unwrap_or(role);
+    let token = match state.jwt.issue(principal_id, primary_role) {
+        Ok(t) => t,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let refresh = botflow_storage::new_refresh_token();
+    let exp = chrono::Utc::now() + chrono::Duration::days(30);
+    let _ = botflow_storage::store_refresh_token(&state.app.db, principal_id, &refresh, exp).await;
+    Json(json!({
+        "token": token,
+        "accessToken": token,
+        "refreshToken": refresh,
+        "role": primary_role,
+        "auth": auth,
+    }))
+    .into_response()
 }
 
 async fn login(State(state): State<HttpState>, Json(body): Json<LoginReq>) -> Response {
+    let for_studio = body.studio.unwrap_or(true);
     // Prefer Mongo user store; fall back to env admin for bootstrap.
     if let Ok(Some(u)) =
         botflow_storage::find_user_by_identity(&state.app.db, body.username.trim()).await
@@ -676,19 +863,7 @@ async fn login(State(state): State<HttpState>, Json(body): Json<LoginReq>) -> Re
                     .get("id")
                     .and_then(|v| v.as_str())
                     .unwrap_or(body.username.trim());
-                return match state.jwt.issue(sub, role) {
-                    Ok(token) => {
-                        let auth = botflow_storage::build_auth_context(&state.app.db, sub, role)
-                            .await
-                            .ok();
-                        Json(json!({ "token": token, "role": role, "auth": auth })).into_response()
-                    }
-                    Err(e) => (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "error": e.to_string() })),
-                    )
-                        .into_response(),
-                };
+                return issue_user_session(&state, sub, role, for_studio).await;
             }
         }
     }
@@ -702,14 +877,70 @@ async fn login(State(state): State<HttpState>, Json(body): Json<LoginReq>) -> Re
         )
             .into_response();
     }
-    match state.jwt.issue(&body.username, "admin") {
-        Ok(token) => Json(json!({ "token": token, "role": "admin" })).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": e.to_string() })),
+    issue_user_session(&state, &body.username, "admin", for_studio).await
+}
+
+async fn refresh_token(State(state): State<HttpState>, Json(body): Json<RefreshReq>) -> Response {
+    let for_studio = body.studio.unwrap_or(true);
+    let Some(principal_id) =
+        botflow_storage::consume_refresh_token(&state.app.db, body.refresh_token.trim())
+            .await
+            .ok()
+            .flatten()
+    else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid refresh token" })),
         )
-            .into_response(),
+            .into_response();
+    };
+    let role = botflow_storage::find_user_by_id(&state.app.db, &principal_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|u| u.get("role").and_then(|v| v.as_str()).map(str::to_string))
+        .unwrap_or_else(|| "editor".into());
+    issue_user_session(&state, &principal_id, &role, for_studio).await
+}
+
+async fn list_project_access_types() -> Json<Value> {
+    Json(json!({ "accessTypes": botflow_storage::project_access_types() }))
+}
+
+async fn require_studio(state: &HttpState, user: &AuthUser) -> Result<Value, Response> {
+    if state.auth_disabled {
+        return Ok(json!({
+            "sub": user.sub,
+            "role": "admin",
+            "permissions": ["*"],
+            "studioAccess": true,
+            "auditViewAll": true,
+        }));
     }
+    let auth = botflow_storage::build_auth_context(&state.app.db, &user.sub, &user.role)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        })?;
+    let ok = auth
+        .get("studioAccess")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !ok {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "Studio access required",
+                "code": "studio_access_required",
+            })),
+        )
+            .into_response());
+    }
+    Ok(auth)
 }
 
 async fn list_nodes(State(state): State<HttpState>, _user: AuthUser) -> Json<Value> {
@@ -1269,9 +1500,52 @@ async fn upsert_schedule(
     }
 }
 
-async fn list_audit(State(state): State<HttpState>, _user: AuthUser) -> Response {
-    match botflow_storage::list_audit(&state.app.db, 100).await {
-        Ok(list) => Json(json!({ "events": list })).into_response(),
+#[derive(Deserialize)]
+struct AuditQuery {
+    #[serde(default = "default_audit_limit")]
+    limit: i64,
+    #[serde(default)]
+    resource_id: Option<String>,
+}
+
+fn default_audit_limit() -> i64 {
+    100
+}
+
+async fn list_audit(
+    State(state): State<HttpState>,
+    user: AuthUser,
+    Query(q): Query<AuditQuery>,
+) -> Response {
+    let auth = match require_studio(&state, &user).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let view_all = auth
+        .get("auditViewAll")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let actor_filter = if view_all {
+        None
+    } else {
+        Some(user.sub.as_str())
+    };
+    let limit = q.limit.clamp(1, 5000);
+    match botflow_storage::list_audit_scoped(&state.app.db, limit, actor_filter).await {
+        Ok(mut list) => {
+            if let Some(rid) = q.resource_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                list.retain(|doc| {
+                    doc.get_str("resource")
+                        .map(|r| r.contains(rid))
+                        .unwrap_or(false)
+                });
+            }
+            Json(json!({
+                "events": list,
+                "scope": if view_all { "all" } else { "own" },
+            }))
+            .into_response()
+        }
         Err(e) => error_response(e),
     }
 }

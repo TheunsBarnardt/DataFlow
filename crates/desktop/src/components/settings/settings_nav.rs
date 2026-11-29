@@ -91,7 +91,7 @@ pub fn visible_settings_nav(is_admin: bool) -> Vec<SettingsNavGroup> {
                 },
                 SettingsNavItem {
                     id: SettingsPageId::Roles,
-                    label: "Roles",
+                    label: "Instance Roles",
                     badge: None,
                     admin_only: true,
                 },

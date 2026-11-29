@@ -540,7 +540,7 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
-/// Enforce `api.invoke` + effective `apiAccess` for a JWT principal context.
+/// Enforce `api.invoke` + Level 1–3 project mapping (or legacy apiAccess).
 fn enforce_jwt_api_access(
     ctx: &Value,
     project: &Value,
@@ -560,17 +560,21 @@ fn enforce_jwt_api_access(
     if !botflow_storage::permissions_include_api_invoke(&perms) {
         return Err(forbidden());
     }
-    let access = ctx.get("apiAccess").cloned().unwrap_or_else(|| json!({}));
     let pid = project_id(project);
     let slug = json_str(project, "slug");
     let eid = endpoint_doc_id(endpoint);
-    if !botflow_storage::api_access_allows(
-        &access,
+    let flow_id = endpoint
+        .get("workflowId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    if !botflow_storage::auth_context_allows(
+        ctx,
         &pid,
         &slug,
         method,
         path,
         if eid.is_empty() { None } else { Some(eid.as_str()) },
+        flow_id,
     ) {
         return Err(forbidden());
     }
