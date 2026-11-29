@@ -1,0 +1,792 @@
+use anyhow::{anyhow, Result};
+use botflow_storage::{self as storage, ThreadDoc, ThreadMessage};
+use botflow_workflow_model::WorkflowDoc;
+use botflow_workflow_validation::validate_workflow;
+use serde_json::{json, Value};
+use tracing::warn;
+
+use crate::AppState;
+
+const MAX_TOOL_ROUNDS: usize = 8;
+const NODE_SCHEMAS_JSON: &str = include_str!("../../desktop/assets/node-schemas.json");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentProvider {
+    /// Microsoft Copilot via Azure OpenAI / Microsoft Foundry (company license).
+    MicrosoftCopilot,
+    /// Claude — typically via OpenRouter until an Anthropic key is available.
+    Claude,
+    /// Cursor app has no public API; treated like OpenRouter for model access.
+    Cursor,
+    OpenRouter,
+    OpenAiCompatible,
+}
+
+impl AgentProvider {
+    fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "microsoft_copilot" | "microsoft" | "ms_copilot" | "azure" | "azure_openai"
+            | "foundry" => Self::MicrosoftCopilot,
+            "claude" | "anthropic" => Self::Claude,
+            "cursor" => Self::Cursor,
+            "openrouter" => Self::OpenRouter,
+            _ => Self::OpenAiCompatible,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::MicrosoftCopilot => "microsoft_copilot",
+            Self::Claude => "claude",
+            Self::Cursor => "cursor",
+            Self::OpenRouter => "openrouter",
+            Self::OpenAiCompatible => "openai_compatible",
+        }
+    }
+
+    fn default_model(self) -> &'static str {
+        match self {
+            Self::MicrosoftCopilot => "gpt-4o",
+            Self::Claude | Self::Cursor | Self::OpenRouter => "anthropic/claude-sonnet-4",
+            Self::OpenAiCompatible => "gpt-4o-mini",
+        }
+    }
+
+    fn default_base(self) -> &'static str {
+        match self {
+            Self::MicrosoftCopilot => "",
+            // Claude/Cursor apps are not APIs — default traffic through OpenRouter.
+            Self::Claude | Self::Cursor | Self::OpenRouter => "https://openrouter.ai/api/v1",
+            Self::OpenAiCompatible => "https://api.openai.com/v1",
+        }
+    }
+
+    fn uses_azure_api_key_header(self) -> bool {
+        matches!(self, Self::MicrosoftCopilot)
+    }
+
+    fn uses_openrouter_headers(self) -> bool {
+        matches!(self, Self::OpenRouter | Self::Claude | Self::Cursor)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AgentLlmConfig {
+    provider: AgentProvider,
+    model: String,
+    base_url: String,
+    api_key: String,
+}
+
+fn agent_missing_key_help() -> String {
+    "No AI API access is configured yet. Apps (Microsoft Copilot, Claude, Cursor) are not API keys.\n\
+     • Microsoft Copilot → ask IT for Azure OpenAI / Foundry endpoint + key\n\
+     • Claude or Cursor → easiest is OpenRouter (Settings → Assistant → OpenRouter)\n\
+     Or paste workflow JSON to apply offline."
+        .into()
+}
+
+fn normalize_chat_base(base: &str) -> String {
+    base.trim().trim_end_matches('/').to_string()
+}
+
+fn tool_defs() -> Value {
+    json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "get_workflow",
+                "description": "Load the current workflow document bound to this chat.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "update_workflow",
+                "description": "Replace the open workflow with a full WorkflowDoc (name, nodes, edges, etc). Must be valid.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "workflow": {
+                            "type": "object",
+                            "description": "Full WorkflowDoc in camelCase (nodes, edges, name, ...)"
+                        }
+                    },
+                    "required": ["workflow"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "validate_workflow",
+                "description": "Validate a WorkflowDoc without saving.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "workflow": { "type": "object" }
+                    },
+                    "required": ["workflow"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "list_node_types",
+                "description": "List available node types from the registry.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "get_node_schema",
+                "description": "Get parameter schema/defaults for a node type.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "type": {
+                            "type": "string",
+                            "description": "Node type id, e.g. webhook or httpRequest"
+                        }
+                    },
+                    "required": ["type"],
+                    "additionalProperties": false
+                }
+            }
+        }
+    ])
+}
+
+fn system_prompt(workflow_id: &str) -> String {
+    format!(
+        r#"You are the BotFlow studio Agent. Your job is to create and edit workflows (flows) for the user, similar to how a coding agent edits files.
+
+Rules:
+- The open workflow id is `{workflow_id}`. Always edit that workflow unless the user asks otherwise.
+- Use tools to inspect and update the workflow. Prefer get_workflow before changing.
+- Workflow JSON uses camelCase. Each node needs: id, type, name, position {{x,y}}, parameters.
+- Edges need: id, source, target (node ids).
+- Prefer a single trigger (webhook, manual, schedule, apiEndpoint, …). Graph must be acyclic.
+- Use real registry types (webhook, httpRequest, set, if, merge, …). Call list_node_types / get_node_schema when unsure.
+- When the user asks for "create webhook http flow", build webhook → httpRequest with sensible defaults (POST webhook path, HTTP POST to https://httpbin.org/post forwarding the item body).
+- When the user pastes workflow JSON, parse it and call update_workflow (preserve _id / id as the open workflow).
+- After updating, briefly confirm what you changed in plain language.
+- Never invent node types that are not in the registry."#
+    )
+}
+
+fn try_parse_workflow_json(content: &str) -> Option<Value> {
+    let trimmed = content.trim();
+    if !(trimmed.starts_with('{') && trimmed.contains("\"nodes\"")) {
+        // Also accept fenced code blocks
+        if let Some(start) = trimmed.find('{') {
+            let candidate = &trimmed[start..];
+            if let Some(end) = candidate.rfind('}') {
+                let slice = &candidate[..=end];
+                if let Ok(v) = serde_json::from_str::<Value>(slice) {
+                    if v.get("nodes").is_some() {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    serde_json::from_str::<Value>(trimmed).ok().filter(|v| v.get("nodes").is_some())
+}
+
+fn title_from_user(content: &str) -> String {
+    let line = content.lines().next().unwrap_or(content).trim();
+    let mut t: String = line.chars().take(48).collect();
+    if line.chars().count() > 48 {
+        t.push('…');
+    }
+    if t.is_empty() {
+        "New chat".into()
+    } else {
+        t
+    }
+}
+
+fn merge_workflow_update(existing: &WorkflowDoc, patch: Value) -> Result<WorkflowDoc> {
+    let mut base = serde_json::to_value(existing)?;
+    if let Some(obj) = patch.as_object() {
+        for (k, v) in obj {
+            if k == "_id" || k == "id" {
+                continue;
+            }
+            base[k] = v.clone();
+        }
+    } else {
+        return Err(anyhow!("workflow must be an object"));
+    }
+    // Keep identity
+    if let Some(id) = &existing.id {
+        base["_id"] = json!(id);
+    }
+    let mut wf: WorkflowDoc = serde_json::from_value(base)?;
+    wf.id = existing.id.clone();
+    Ok(wf)
+}
+
+impl AppState {
+    pub async fn public_agent_settings(&self) -> Result<Value> {
+        let raw = storage::get_agent_settings_raw(&self.db).await?;
+        Ok(self.to_public_agent_settings(&raw))
+    }
+
+    fn to_public_agent_settings(&self, raw: &Value) -> Value {
+        let provider = raw
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .unwrap_or("microsoft_copilot");
+        let has_key = raw
+            .get("apiKeyEncrypted")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        json!({
+            "provider": provider,
+            "model": raw.get("model").and_then(|v| v.as_str()).unwrap_or(""),
+            "baseUrl": raw.get("baseUrl").and_then(|v| v.as_str()).unwrap_or(""),
+            "hasApiKey": has_key,
+        })
+    }
+
+    pub async fn update_agent_settings(&self, patch: Value) -> Result<Value> {
+        let mut current = storage::get_agent_settings_raw(&self.db).await?;
+        let provider = patch
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| {
+                current
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("microsoft_copilot")
+            })
+            .to_string();
+        let model = patch
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                current
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            });
+        let base_url = patch
+            .get("baseUrl")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| {
+                current
+                    .get("baseUrl")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            });
+
+        if let Some(obj) = current.as_object_mut() {
+            obj.insert("provider".into(), json!(provider));
+            obj.insert("model".into(), json!(model));
+            obj.insert("baseUrl".into(), json!(base_url));
+        }
+
+        if let Some(api_key) = patch.get("apiKey").and_then(|v| v.as_str()) {
+            let key = api_key.trim();
+            if !key.is_empty() {
+                let enc = self
+                    .secrets
+                    .encrypt_json(&json!({ "apiKey": key }))
+                    .map_err(|e| anyhow!("failed to encrypt API key: {e}"))?;
+                if let Some(obj) = current.as_object_mut() {
+                    obj.insert("apiKeyEncrypted".into(), json!(enc));
+                }
+            }
+        }
+
+        let saved = storage::save_agent_settings_raw(&self.db, current).await?;
+        Ok(self.to_public_agent_settings(&saved))
+    }
+
+    pub async fn test_agent_settings(&self) -> Result<Value> {
+        let cfg = self.resolve_agent_llm().await?;
+        if cfg.api_key.is_empty() {
+            return Err(anyhow!(agent_missing_key_help()));
+        }
+        if cfg.provider == AgentProvider::MicrosoftCopilot && cfg.base_url.is_empty() {
+            return Err(anyhow!(
+                "Microsoft Copilot needs an Azure OpenAI endpoint. Open Settings → Assistant and paste Keys and Endpoint from Azure."
+            ));
+        }
+        let client = reqwest::Client::new();
+        let url = format!("{}/chat/completions", normalize_chat_base(&cfg.base_url));
+        let body = json!({
+            "model": cfg.model,
+            "messages": [{"role":"user","content":"Reply with exactly: ok"}],
+            "max_tokens": 16,
+        });
+        let mut req = client.post(&url).header("Content-Type", "application/json");
+        req = if cfg.provider.uses_azure_api_key_header() {
+            req.header("api-key", &cfg.api_key)
+        } else {
+            req.bearer_auth(&cfg.api_key)
+        };
+        if cfg.provider.uses_openrouter_headers() {
+            req = req
+                .header("HTTP-Referer", "https://botflow.local")
+                .header("X-Title", "BotFlow Agent");
+        }
+        let resp = req
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| anyhow!("connection failed: {e}"))?;
+        let status = resp.status();
+        let v: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        if !status.is_success() {
+            let err = v
+                .pointer("/error/message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("provider rejected the request");
+            return Err(anyhow!("{err}"));
+        }
+        Ok(json!({
+            "ok": true,
+            "provider": cfg.provider.as_str(),
+            "model": cfg.model,
+            "message": format!("Connected to {} ({})", cfg.provider.as_str(), cfg.model),
+        }))
+    }
+
+    async fn resolve_agent_llm(&self) -> Result<AgentLlmConfig> {
+        let raw = storage::get_agent_settings_raw(&self.db).await?;
+        let provider = AgentProvider::parse(
+            raw.get("provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("microsoft_copilot"),
+        );
+        let mut model = raw
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if model.is_empty() {
+            model = provider.default_model().into();
+        }
+        let mut base_url = raw
+            .get("baseUrl")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if base_url.is_empty() {
+            base_url = provider.default_base().into();
+        }
+        let mut api_key = String::new();
+        if let Some(enc) = raw.get("apiKeyEncrypted").and_then(|v| v.as_str()) {
+            if !enc.is_empty() {
+                if let Ok(Value::Object(map)) = self.secrets.decrypt_json(enc) {
+                    if let Some(k) = map.get("apiKey").and_then(|v| v.as_str()) {
+                        api_key = k.to_string();
+                    }
+                }
+            }
+        }
+        Ok(AgentLlmConfig {
+            provider,
+            model,
+            base_url: normalize_chat_base(&base_url),
+            api_key,
+        })
+    }
+
+    pub async fn list_threads(&self) -> Result<Vec<ThreadDoc>> {
+        storage::list_threads(&self.db).await
+    }
+
+    pub async fn get_thread(&self, id: &str) -> Result<Option<ThreadDoc>> {
+        storage::get_thread(&self.db, id).await
+    }
+
+    pub async fn create_thread(
+        &self,
+        workflow_id: Option<String>,
+        title: Option<String>,
+        created_by: Option<String>,
+    ) -> Result<ThreadDoc> {
+        let thread = ThreadDoc {
+            id: None,
+            title: title.unwrap_or_else(|| "New chat".into()),
+            workflow_id,
+            messages: Vec::new(),
+            created_by,
+            created_at: None,
+            updated_at: None,
+        };
+        storage::insert_thread(&self.db, thread).await
+    }
+
+    pub async fn post_thread_message(
+        &self,
+        thread_id: &str,
+        content: String,
+        workflow_id: Option<String>,
+        actor_id: &str,
+        actor: &str,
+    ) -> Result<ThreadDoc> {
+        let mut thread = storage::get_thread(&self.db, thread_id)
+            .await?
+            .ok_or_else(|| anyhow!("thread not found"))?;
+
+        if let Some(wid) = workflow_id.filter(|s| !s.is_empty()) {
+            thread.workflow_id = Some(wid);
+        }
+
+        let user_msg = storage::new_message("user", content.clone());
+        thread.messages.push(user_msg);
+
+        if thread.title == "New chat" || thread.title.trim().is_empty() {
+            thread.title = title_from_user(&content);
+        }
+
+        let wid = thread
+            .workflow_id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("workflowId is required — open a workflow and try again"))?;
+
+        // Direct JSON apply path (works without API key)
+        if let Some(raw) = try_parse_workflow_json(&content) {
+            match self.apply_workflow_json(&wid, raw, actor_id, actor).await {
+                Ok(summary) => {
+                    thread
+                        .messages
+                        .push(storage::new_tool_message("update_workflow", summary.clone()));
+                    thread.messages.push(storage::new_message(
+                        "assistant",
+                        "Applied the pasted workflow JSON to the open flow.",
+                    ));
+                }
+                Err(e) => {
+                    thread.messages.push(storage::new_message(
+                        "assistant",
+                        format!("Could not apply workflow JSON: {e}"),
+                    ));
+                }
+            }
+            return storage::replace_thread(&self.db, thread_id, thread)
+                .await?
+                .ok_or_else(|| anyhow!("thread not found"));
+        }
+
+        let cfg = self.resolve_agent_llm().await?;
+        if cfg.api_key.is_empty() {
+            thread
+                .messages
+                .push(storage::new_message("assistant", agent_missing_key_help()));
+            return storage::replace_thread(&self.db, thread_id, thread)
+                .await?
+                .ok_or_else(|| anyhow!("thread not found"));
+        }
+        if cfg.provider == AgentProvider::MicrosoftCopilot && cfg.base_url.is_empty() {
+            thread.messages.push(storage::new_message(
+                "assistant",
+                "Microsoft Copilot needs an Azure OpenAI endpoint. Open Settings → Assistant and paste the endpoint from Azure Portal.",
+            ));
+            return storage::replace_thread(&self.db, thread_id, thread)
+                .await?
+                .ok_or_else(|| anyhow!("thread not found"));
+        }
+
+        self.run_agent_loop(&mut thread, &wid, &cfg, actor_id, actor)
+            .await?;
+
+        storage::replace_thread(&self.db, thread_id, thread)
+            .await?
+            .ok_or_else(|| anyhow!("thread not found"))
+    }
+
+    async fn apply_workflow_json(
+        &self,
+        workflow_id: &str,
+        raw: Value,
+        actor_id: &str,
+        actor: &str,
+    ) -> Result<String> {
+        let existing = self
+            .get_workflow(workflow_id)
+            .await?
+            .ok_or_else(|| anyhow!("workflow not found: {workflow_id}"))?;
+        let wf = merge_workflow_update(&existing, raw)?;
+        let saved = self
+            .update_workflow_as(workflow_id, wf, actor_id, actor)
+            .await?
+            .ok_or_else(|| anyhow!("workflow not found"))?;
+        Ok(json!({
+            "ok": true,
+            "id": saved.id,
+            "name": saved.name,
+            "nodeCount": saved.nodes.len(),
+            "edgeCount": saved.edges.len(),
+        })
+        .to_string())
+    }
+
+    async fn run_agent_loop(
+        &self,
+        thread: &mut ThreadDoc,
+        workflow_id: &str,
+        cfg: &AgentLlmConfig,
+        actor_id: &str,
+        actor: &str,
+    ) -> Result<()> {
+        let client = reqwest::Client::new();
+        let mut messages = vec![json!({
+            "role": "system",
+            "content": system_prompt(workflow_id),
+        })];
+
+        for m in &thread.messages {
+            messages.push(thread_msg_to_openai(m));
+        }
+
+        for _ in 0..MAX_TOOL_ROUNDS {
+            let body = json!({
+                "model": cfg.model,
+                "messages": messages,
+                "tools": tool_defs(),
+                "tool_choice": "auto",
+            });
+            let url = format!("{}/chat/completions", cfg.base_url);
+            let mut req = client
+                .post(&url)
+                .header("Content-Type", "application/json");
+            req = if cfg.provider.uses_azure_api_key_header() {
+                req.header("api-key", &cfg.api_key)
+            } else {
+                req.bearer_auth(&cfg.api_key)
+            };
+            if cfg.provider.uses_openrouter_headers() {
+                req = req
+                    .header("HTTP-Referer", "https://botflow.local")
+                    .header("X-Title", "BotFlow Agent");
+            }
+            let resp = req
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| anyhow!("llm request failed: {e}"))?;
+            let status = resp.status();
+            let v: Value = resp
+                .json()
+                .await
+                .map_err(|e| anyhow!("llm response parse failed: {e}"))?;
+            if !status.is_success() {
+                let err = v
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("LLM request failed");
+                thread
+                    .messages
+                    .push(storage::new_message("assistant", format!("LLM error: {err}")));
+                return Ok(());
+            }
+
+            let choice = v
+                .pointer("/choices/0/message")
+                .cloned()
+                .ok_or_else(|| anyhow!("LLM response missing choices"))?;
+
+            let tool_calls = choice
+                .get("tool_calls")
+                .and_then(|t| t.as_array())
+                .cloned()
+                .unwrap_or_default();
+
+            let content = choice
+                .get("content")
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .to_string();
+
+            if tool_calls.is_empty() {
+                if !content.trim().is_empty() {
+                    thread
+                        .messages
+                        .push(storage::new_message("assistant", content));
+                } else {
+                    thread.messages.push(storage::new_message(
+                        "assistant",
+                        "Done.",
+                    ));
+                }
+                return Ok(());
+            }
+
+            // Persist assistant tool-call turn for history (content may be empty)
+            if !content.trim().is_empty() {
+                thread
+                    .messages
+                    .push(storage::new_message("assistant", content.clone()));
+            }
+
+            messages.push(choice);
+
+            for call in &tool_calls {
+                let call_id = call.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                let name = call
+                    .pointer("/function/name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                let args_raw = call
+                    .pointer("/function/arguments")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("{}");
+                let args: Value = serde_json::from_str(args_raw).unwrap_or_else(|_| json!({}));
+
+                let result = self
+                    .execute_agent_tool(name, &args, workflow_id, actor_id, actor)
+                    .await;
+
+                let result_str = match &result {
+                    Ok(v) => v.to_string(),
+                    Err(e) => json!({ "ok": false, "error": e.to_string() }).to_string(),
+                };
+
+                thread
+                    .messages
+                    .push(storage::new_tool_message(name, result_str.clone()));
+
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": result_str,
+                }));
+            }
+        }
+
+        thread.messages.push(storage::new_message(
+            "assistant",
+            "Stopped after too many tool rounds. Ask me to continue if needed.",
+        ));
+        Ok(())
+    }
+
+    async fn execute_agent_tool(
+        &self,
+        name: &str,
+        args: &Value,
+        workflow_id: &str,
+        actor_id: &str,
+        actor: &str,
+    ) -> Result<Value> {
+        match name {
+            "get_workflow" => {
+                let wf = self
+                    .get_workflow(workflow_id)
+                    .await?
+                    .ok_or_else(|| anyhow!("workflow not found"))?;
+                Ok(serde_json::to_value(wf)?)
+            }
+            "list_node_types" => {
+                let nodes: Vec<Value> = self
+                    .registry
+                    .list_metadata()
+                    .into_iter()
+                    .map(|m| {
+                        json!({
+                            "type": m.type_name,
+                            "label": m.display_name,
+                            "category": m.category,
+                            "description": m.description,
+                            "isTrigger": m.is_trigger,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "nodes": nodes }))
+            }
+            "get_node_schema" => {
+                let ty = args
+                    .get("type")
+                    .and_then(|t| t.as_str())
+                    .ok_or_else(|| anyhow!("type required"))?;
+                let schemas: Value = serde_json::from_str(NODE_SCHEMAS_JSON)
+                    .unwrap_or_else(|_| json!({}));
+                match schemas.get(ty) {
+                    Some(s) => Ok(json!({ "type": ty, "schema": s })),
+                    None => Ok(json!({
+                        "type": ty,
+                        "schema": null,
+                        "note": "No UI schema for this type; use registry defaults."
+                    })),
+                }
+            }
+            "validate_workflow" => {
+                let raw = args
+                    .get("workflow")
+                    .cloned()
+                    .ok_or_else(|| anyhow!("workflow required"))?;
+                let existing = self
+                    .get_workflow(workflow_id)
+                    .await?
+                    .ok_or_else(|| anyhow!("workflow not found"))?;
+                let wf = merge_workflow_update(&existing, raw)?;
+                let issues = validate_workflow(&wf, Some(&self.registry));
+                Ok(json!({
+                    "ok": issues.ok(),
+                    "issues": issues.issues,
+                }))
+            }
+            "update_workflow" => {
+                let raw = args
+                    .get("workflow")
+                    .cloned()
+                    .ok_or_else(|| anyhow!("workflow required"))?;
+                let summary = self
+                    .apply_workflow_json(workflow_id, raw, actor_id, actor)
+                    .await?;
+                Ok(serde_json::from_str(&summary).unwrap_or(json!({ "ok": true })))
+            }
+            other => {
+                warn!(tool = other, "unknown agent tool");
+                Err(anyhow!("unknown tool: {other}"))
+            }
+        }
+    }
+}
+
+fn thread_msg_to_openai(m: &ThreadMessage) -> Value {
+    match m.role.as_str() {
+        "tool" => json!({
+            "role": "assistant",
+            "content": format!("[tool {}] {}", m.tool_name.as_deref().unwrap_or("tool"), m.content),
+        }),
+        "user" | "assistant" => json!({
+            "role": m.role,
+            "content": m.content,
+        }),
+        _ => json!({
+            "role": "user",
+            "content": m.content,
+        }),
+    }
+}

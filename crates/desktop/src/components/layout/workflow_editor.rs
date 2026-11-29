@@ -118,6 +118,7 @@ pub fn WorkflowEditor(
     let wf_id_menu_duplicate = workflow_id.clone();
     let wf_id_menu_download = workflow_id.clone();
     let wf_id_menu_delete = workflow_id.clone();
+    let wf_id_agent = workflow_id.clone();
 
     use_effect(move || {
         name_draft.set(workflow_name());
@@ -627,6 +628,7 @@ pub fn WorkflowEditor(
                         on_add_node,
                         on_execute_click,
                         on_reload,
+                        wf_id_agent,
                         canvas,
                         details,
                     )}
@@ -730,6 +732,7 @@ fn editor_main(
     on_add_node: EventHandler<NodeCatalogItem>,
     on_execute_click: EventHandler<()>,
     on_reload: Option<EventHandler<()>>,
+    workflow_id: String,
     canvas: Element,
     details: Option<Element>,
 ) -> Element {
@@ -744,6 +747,7 @@ fn editor_main(
                     on_add_node,
                     on_execute_click,
                     on_reload,
+                    workflow_id,
                     canvas,
                 )}
                 if show_details {
@@ -767,6 +771,7 @@ fn editor_canvas_stack(
     on_add_node: EventHandler<NodeCatalogItem>,
     on_execute_click: EventHandler<()>,
     on_reload: Option<EventHandler<()>>,
+    workflow_id: String,
     canvas: Element,
 ) -> Element {
     rsx! {
@@ -808,6 +813,7 @@ fn editor_canvas_stack(
                 aside { class: "absolute inset-y-0 right-0 z-20 flex w-[min(100%,36rem)] flex-col border-l bg-card shadow-xl",
                     ChatPanel {
                         compact: true,
+                        workflow_id: Some(workflow_id.clone()),
                         on_workflow_changed: on_reload,
                     }
                 }

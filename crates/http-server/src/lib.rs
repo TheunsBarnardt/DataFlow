@@ -1,3 +1,4 @@
+mod agent_routes;
 mod auth;
 mod insights;
 mod platform_auth_routes;

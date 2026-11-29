@@ -112,6 +112,11 @@ pub fn router(app: AppState, cfg: crate::HttpConfig) -> Router {
             get(get_authentication_settings_handler).patch(patch_authentication_settings_handler),
         )
         .route(
+            "/api/settings/agent",
+            get(get_agent_settings_handler).patch(patch_agent_settings_handler),
+        )
+        .route("/api/settings/agent/test", post(test_agent_settings_handler))
+        .route(
             "/api/settings/api-keys",
             get(list_api_keys_handler).post(create_api_key_handler),
         )
@@ -134,6 +139,7 @@ pub fn router(app: AppState, cfg: crate::HttpConfig) -> Router {
             post(create_api_endpoint),
         )
         .merge(crate::platform_auth_routes::platform_auth_router())
+        .merge(crate::agent_routes::router())
         .with_state(state)
 }
 
@@ -811,6 +817,31 @@ async fn get_authentication_settings_handler(
             let public = botflow_storage::public_authentication_settings(&settings);
             Json(json!({ "settings": public })).into_response()
         }
+        Err(e) => error_response(e),
+    }
+}
+
+async fn get_agent_settings_handler(State(state): State<HttpState>, _user: AuthUser) -> Response {
+    match state.app.public_agent_settings().await {
+        Ok(settings) => Json(json!({ "settings": settings })).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+async fn patch_agent_settings_handler(
+    State(state): State<HttpState>,
+    _user: AuthUser,
+    Json(body): Json<Value>,
+) -> Response {
+    match state.app.update_agent_settings(body).await {
+        Ok(settings) => Json(json!({ "settings": settings })).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+async fn test_agent_settings_handler(State(state): State<HttpState>, _user: AuthUser) -> Response {
+    match state.app.test_agent_settings().await {
+        Ok(v) => Json(v).into_response(),
         Err(e) => error_response(e),
     }
 }

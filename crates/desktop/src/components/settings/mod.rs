@@ -1,3 +1,4 @@
+mod assistant_panel;
 mod authentication_panel;
 mod companies_panel;
 mod company_properties;

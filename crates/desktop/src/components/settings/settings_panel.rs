@@ -1,5 +1,6 @@
 use dioxus::prelude::*;
 
+use super::assistant_panel::AssistantPanel;
 use super::authentication_panel::AuthenticationPanel;
 use super::companies_panel::CompaniesPanel;
 use super::cutover_panel::CutoverPanel;
@@ -51,25 +52,15 @@ pub fn SettingsPanel(
                     title: "Instance-level MCP",
                     description: "Expose BotFlow tools over MCP for agents and IDE clients.",
                 }
-            } else if page == SettingsPageId::Assistant {
-                StubPage {
-                    title: "Assistant",
-                    description: "Configure the in-app workflow assistant.",
-                }
-            } else if page == SettingsPageId::Agents {
-                StubPage {
-                    title: "Agents",
-                    description: "Preview settings for autonomous agent runs.",
-                }
+            } else if page == SettingsPageId::Assistant
+                || page == SettingsPageId::Agents
+                || page == SettingsPageId::Chat
+            {
+                AssistantPanel {}
             } else if page == SettingsPageId::Context {
                 StubPage {
                     title: "Context",
                     description: "Preview controls for shared agent context.",
-                }
-            } else if page == SettingsPageId::Chat {
-                StubPage {
-                    title: "Chat",
-                    description: "Chat surface settings for assistants and agents.",
                 }
             } else if page == SettingsPageId::Api {
                 DataFlowApiPanel {}

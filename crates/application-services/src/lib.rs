@@ -1,3 +1,5 @@
+mod agent;
+
 use anyhow::{anyhow, Result};
 use botflow_events::EventBus;
 use botflow_node_api::NodeRegistry;

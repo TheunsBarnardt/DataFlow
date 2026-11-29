@@ -128,21 +128,9 @@ pub fn visible_settings_nav(is_admin: bool) -> Vec<SettingsNavGroup> {
                     admin_only: false,
                 },
                 SettingsNavItem {
-                    id: SettingsPageId::Agents,
-                    label: "Agents",
-                    badge: Some("Preview"),
-                    admin_only: false,
-                },
-                SettingsNavItem {
                     id: SettingsPageId::Context,
                     label: "Context",
                     badge: Some("Preview"),
-                    admin_only: false,
-                },
-                SettingsNavItem {
-                    id: SettingsPageId::Chat,
-                    label: "Chat",
-                    badge: None,
                     admin_only: false,
                 },
             ],

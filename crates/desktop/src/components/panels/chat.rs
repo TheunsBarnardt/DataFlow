@@ -1,10 +1,17 @@
 use dioxus::prelude::*;
 
-use crate::components::icons::{Bot, ChevronDown, ChevronLeft, ChevronRight, History, Pencil, Wrench};
+use crate::components::icons::{
+    ArrowUp, Bot, ChevronDown, ChevronLeft, FileText, History, Paperclip, Pencil, Wrench, X,
+};
 use crate::components::panels::{json_id, json_string};
 use crate::components::ui::{
-    Alert, AlertDescription, AlertVariant, Button, ButtonSize, ButtonVariant, ResizableHandle,
-    ResizableOrientation, ResizablePanel, ResizablePanelGroup, Textarea,
+    Alert, AlertDescription, AlertVariant, Attachment, AttachmentAction, AttachmentActions,
+    AttachmentContent, AttachmentDescription, AttachmentMedia, AttachmentTitle, Avatar,
+    AvatarFallback, AvatarSize, Bubble, BubbleContent, BubbleVariant, Button, ButtonSize,
+    ButtonVariant, InputGroupButton, InputGroupButtonSize, InputPrompt, InputPromptFooter,
+    InputPromptSubmit, InputPromptTextarea, InputPromptTools, Marker, MarkerContent, MarkerIcon,
+    MarkerVariant, Message, MessageAlign, MessageAvatar, MessageContent, MessageHeader,
+    ResizableHandle, ResizableOrientation, ResizablePanel, ResizablePanelGroup, Spinner,
 };
 
 #[derive(Clone, Debug)]
@@ -92,6 +99,12 @@ fn format_tool_result(content: &str) -> String {
     }
 }
 
+fn looks_like_workflow_json(content: &str) -> bool {
+    let t = content.trim();
+    (t.starts_with('{') && t.contains("\"nodes\""))
+        || (t.contains("```") && t.contains("\"nodes\""))
+}
+
 fn parse_iso(iso: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     chrono::DateTime::parse_from_rfc3339(iso)
         .ok()
@@ -173,6 +186,7 @@ fn build_history_groups(history: &[serde_json::Value]) -> Vec<HistoryGroup> {
 #[component]
 pub fn ChatPanel(
     #[props(default)] compact: bool,
+    #[props(default)] workflow_id: Option<String>,
     on_workflow_changed: Option<EventHandler<()>>,
 ) -> Element {
     let mut thread = use_signal(|| None::<serde_json::Value>);
@@ -181,6 +195,9 @@ pub fn ChatPanel(
     let mut text = use_signal(String::new);
     let mut busy = use_signal(|| false);
     let mut err = use_signal(|| None::<String>);
+    let mut pending_attachment = use_signal(|| None::<String>);
+
+    let wf_id = workflow_id.clone().unwrap_or_default();
 
     let refresh_history = move || {
         spawn(async move {
@@ -198,7 +215,9 @@ pub fn ChatPanel(
         });
     };
 
+    let wf_for_mount = wf_id.clone();
     use_effect(move || {
+        let wf = wf_for_mount.clone();
         spawn(async move {
             match crate::api::get_json("/api/threads").await {
                 Ok(v) => {
@@ -223,7 +242,12 @@ pub fn ChatPanel(
                             return;
                         }
                     }
-                    match crate::api::post_json("/api/threads", serde_json::json!({})).await {
+                    let body = if wf.is_empty() {
+                        serde_json::json!({})
+                    } else {
+                        serde_json::json!({ "workflowId": wf })
+                    };
+                    match crate::api::post_json("/api/threads", body).await {
                         Ok(created) => {
                             if let Some(t) = created.get("thread") {
                                 thread.set(Some(t.clone()));
@@ -273,6 +297,64 @@ pub fn ChatPanel(
         "rounded-md border"
     };
 
+    let is_submit_disabled =
+        busy() || thread().is_none() || (text().trim().is_empty() && pending_attachment().is_none());
+
+    let wf_for_send = wf_id.clone();
+    let send_message = EventHandler::new(move |_| {
+        let Some(t) = thread() else { return };
+        let tid = json_id(&t);
+        let mut content = text().trim().to_string();
+        if let Some(att) = pending_attachment() {
+            if content.is_empty() {
+                content = att;
+            } else if !content.contains(&att) {
+                content = format!("{content}\n\n{att}");
+            }
+        }
+        if content.is_empty() || busy() {
+            return;
+        }
+        at_bottom.set(true);
+        busy.set(true);
+        let cb = on_workflow_changed;
+        let wf = wf_for_send.clone();
+        spawn(async move {
+            let path = format!("/api/threads/{tid}/messages");
+            let body = if wf.is_empty() {
+                serde_json::json!({ "content": content })
+            } else {
+                serde_json::json!({ "content": content, "workflowId": wf })
+            };
+            match crate::api::post_json(&path, body).await {
+                Ok(v) => {
+                    if let Some(updated) = v.get("thread") {
+                        thread.set(Some(updated.clone()));
+                    }
+                    text.set(String::new());
+                    pending_attachment.set(None);
+                    err.set(None);
+                    if let Some(h) = cb.as_ref() {
+                        h.call(());
+                    }
+                    if let Ok(hist) = crate::api::get_json("/api/threads").await {
+                        history.set(
+                            hist.get("threads")
+                                .and_then(|x| x.as_array())
+                                .cloned()
+                                .unwrap_or_default(),
+                        );
+                    }
+                }
+                Err(e) => err.set(Some(e)),
+            }
+            busy.set(false);
+        });
+    });
+    let send_on_submit = send_message.clone();
+    let send_on_click = send_message.clone();
+    let wf_for_new = wf_id.clone();
+
     rsx! {
         div {
             class: if compact {
@@ -316,15 +398,20 @@ pub fn ChatPanel(
                         size: ButtonSize::Sm,
                         variant: ButtonVariant::Outline,
                         onclick: move |_| {
+                            let wf = wf_for_new.clone();
                             spawn(async move {
-                                match crate::api::post_json("/api/threads", serde_json::json!({}))
-                                    .await
-                                {
+                                let body = if wf.is_empty() {
+                                    serde_json::json!({})
+                                } else {
+                                    serde_json::json!({ "workflowId": wf })
+                                };
+                                match crate::api::post_json("/api/threads", body).await {
                                     Ok(v) => {
                                         if let Some(t) = v.get("thread") {
                                             thread.set(Some(t.clone()));
                                         }
                                         text.set(String::new());
+                                        pending_attachment.set(None);
                                         err.set(None);
                                         if let Ok(h) = crate::api::get_json("/api/threads").await {
                                             history.set(
@@ -387,10 +474,11 @@ pub fn ChatPanel(
                             } else {
                                 for group in history_groups {
                                     div { key: "{group.label}", class: "mb-3",
-                                        div { class: "px-2 pb-1.5 text-[11px] font-medium text-muted-foreground",
-                                            "{group.label}"
+                                        Marker {
+                                            variant: MarkerVariant::Separator,
+                                            MarkerContent { class: Some("text-[11px] font-medium".into()), "{group.label}" }
                                         }
-                                        div { class: "flex flex-col gap-0.5",
+                                        div { class: "mt-1.5 flex flex-col gap-0.5",
                                             for item in group.items {
                                                 {
                                                     let item_id = json_id(&item);
@@ -419,6 +507,7 @@ pub fn ChatPanel(
                                                                                 thread.set(Some(t.clone()));
                                                                             }
                                                                             text.set(String::new());
+                                                                            pending_attachment.set(None);
                                                                             err.set(None);
                                                                         }
                                                                         Err(e) => err.set(Some(e)),
@@ -444,10 +533,10 @@ pub fn ChatPanel(
                                     }
                                 }
                             }
+                            }
                         }
-                        }
+                        ResizableHandle { handle_index: 0, container_px: 720.0 }
                     }
-                    ResizableHandle { handle_index: 0, container_px: 720.0 }
                 }
 
                 ResizablePanel {
@@ -479,16 +568,18 @@ pub fn ChatPanel(
                                 },
                                 div { class: "flex flex-col gap-4 p-3",
                             if turns.is_empty() && !busy() {
-                                div { class: "flex gap-2",
-                                    div {
-                                        class: "flex size-8 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground",
-                                        Bot { class: Some("h-4 w-4".into()) }
+                                Message {
+                                    MessageAvatar {
+                                        Avatar { size: AvatarSize::Default,
+                                            AvatarFallback { Bot { class: Some("h-4 w-4".into()) } }
+                                        }
                                     }
-                                    div { class: "flex min-w-0 flex-1 flex-col gap-1",
-                                        div { class: "text-xs font-medium text-muted-foreground", "Agent" }
-                                        div {
-                                            class: "rounded-lg bg-muted px-3 py-2 text-sm text-foreground",
-                                            "Try: \"create webhook http flow\" or paste workflow JSON."
+                                    MessageContent {
+                                        MessageHeader { "Agent" }
+                                        Bubble { variant: BubbleVariant::Muted,
+                                            BubbleContent {
+                                                "Try: \"create webhook http flow\" or paste workflow JSON."
+                                            }
                                         }
                                     }
                                 }
@@ -496,13 +587,28 @@ pub fn ChatPanel(
 
                             for turn in turns {
                                 match turn {
-                                    Turn::User { message } => rsx! {
-                                        div {
-                                            key: "{message.id}",
-                                            class: "flex justify-end",
-                                            div {
-                                                class: "max-w-[85%] rounded-lg bg-primary/10 px-3 py-2 text-sm whitespace-pre-wrap text-foreground",
-                                                "{message.content}"
+                                    Turn::User { message } => {
+                                        let is_json = looks_like_workflow_json(&message.content);
+                                        rsx! {
+                                            Message {
+                                                key: "{message.id}",
+                                                align: MessageAlign::End,
+                                                MessageContent {
+                                                    if is_json {
+                                                        Attachment { class: Some("w-full max-w-[85%] self-end".into()),
+                                                            AttachmentMedia {
+                                                                FileText {}
+                                                            }
+                                                            AttachmentContent {
+                                                                AttachmentTitle { "workflow.json" }
+                                                                AttachmentDescription { "Workflow JSON" }
+                                                            }
+                                                        }
+                                                    }
+                                                    Bubble {
+                                                        BubbleContent { "{message.content}" }
+                                                    }
+                                                }
                                             }
                                         }
                                     },
@@ -515,37 +621,33 @@ pub fn ChatPanel(
                                             });
                                         rsx! {
                                             div { key: "{key}", class: "flex flex-col gap-2",
-                                                if !tools.is_empty() {
-                                                    div { class: "flex w-full min-w-0 flex-col gap-1.5 rounded-md border bg-muted/20 p-2",
-                                                        for tool in tools {
-                                                            details { key: "{tool.id}", class: "w-full min-w-0 rounded-md border bg-background/90",
-                                                                summary {
-                                                                    class: "flex cursor-pointer list-none items-center gap-2 px-2 py-1.5 text-sm text-muted-foreground marker:content-none hover:text-foreground",
-                                                                    Wrench { class: Some("h-3.5 w-3.5 shrink-0".into()) }
-                                                                    span { class: "min-w-0 truncate font-medium",
-                                                                        "{format_tool_title(tool.tool_name.as_deref())}"
-                                                                    }
-                                                                    ChevronRight { class: Some("ml-auto h-3.5 w-3.5 shrink-0 opacity-60".into()) }
-                                                                }
-                                                                pre {
-                                                                    class: "mb-1 ml-4 overflow-x-auto border-l py-2 pr-2 pl-3 whitespace-pre-wrap text-xs text-foreground",
-                                                                    "{format_tool_result(&tool.content)}"
+                                                for tool in tools {
+                                                    details { key: "{tool.id}", class: "w-full min-w-0",
+                                                        summary { class: "list-none marker:content-none",
+                                                            Marker {
+                                                                MarkerIcon { Wrench {} }
+                                                                MarkerContent {
+                                                                    "{format_tool_title(tool.tool_name.as_deref())}"
                                                                 }
                                                             }
+                                                        }
+                                                        pre {
+                                                            class: "mb-1 ml-6 overflow-x-auto border-l py-2 pr-2 pl-3 whitespace-pre-wrap text-xs text-foreground",
+                                                            "{format_tool_result(&tool.content)}"
                                                         }
                                                     }
                                                 }
                                                 if let Some(msg) = message {
-                                                    div { class: "flex gap-2",
-                                                        div {
-                                                            class: "flex size-8 shrink-0 items-center justify-center rounded-full bg-muted text-muted-foreground",
-                                                            Bot { class: Some("h-4 w-4".into()) }
+                                                    Message {
+                                                        MessageAvatar {
+                                                            Avatar {
+                                                                AvatarFallback { Bot { class: Some("h-4 w-4".into()) } }
+                                                            }
                                                         }
-                                                        div { class: "flex min-w-0 flex-1 flex-col gap-1",
-                                                            div { class: "text-xs font-medium text-muted-foreground", "Agent" }
-                                                            div {
-                                                                class: "rounded-lg bg-muted px-3 py-2 text-sm whitespace-pre-wrap text-foreground",
-                                                                "{msg.content}"
+                                                        MessageContent {
+                                                            MessageHeader { "Agent" }
+                                                            Bubble { variant: BubbleVariant::Muted,
+                                                                BubbleContent { "{msg.content}" }
                                                             }
                                                         }
                                                     }
@@ -557,10 +659,10 @@ pub fn ChatPanel(
                             }
 
                             if busy() {
-                                div {
-                                    class: "flex items-center gap-2 rounded-md border px-3 py-2 text-sm text-muted-foreground",
-                                    Wrench { class: Some("h-3.5 w-3.5 shrink-0".into()) }
-                                    span { class: "font-medium", "Working on your request" }
+                                Marker {
+                                    role: Some("status".into()),
+                                    MarkerIcon { Spinner {} }
+                                    MarkerContent { class: Some("shimmer".into()), "Thinking..." }
                                 }
                             }
                             }
@@ -588,108 +690,62 @@ pub fn ChatPanel(
                             min_pct: 18.0,
                             max_pct: 55.0,
                             class: Some("flex min-h-0 flex-col gap-2 pt-2".into()),
-                            Textarea {
-                                class: Some("min-h-[4.5rem] flex-1 resize-none md:text-sm".into()),
-                                placeholder: Some(
-                                    "Try: \"create webhook http flow\" or paste workflow JSON".into(),
-                                ),
-                                value: text(),
-                                disabled: busy() || thread().is_none(),
-                                oninput: move |e: FormEvent| text.set(e.value()),
-                                onkeydown: move |e: KeyboardEvent| {
-                                    if e.key() == Key::Enter && !e.modifiers().shift() {
-                                        e.prevent_default();
-                                        let Some(t) = thread() else { return };
-                                        let tid = json_id(&t);
-                                        let content = text().trim().to_string();
-                                        if content.is_empty() || busy() {
-                                            return;
+                            if let Some(att) = pending_attachment() {
+                                Attachment { class: Some("w-full".into()),
+                                    AttachmentMedia { FileText {} }
+                                    AttachmentContent {
+                                        AttachmentTitle { "workflow.json" }
+                                        AttachmentDescription {
+                                            "{att.chars().take(48).collect::<String>()}…"
                                         }
-                                        at_bottom.set(true);
-                                        busy.set(true);
-                                        let cb = on_workflow_changed;
-                                        spawn(async move {
-                                            let path = format!("/api/threads/{tid}/messages");
-                                            match crate::api::post_json(
-                                                &path,
-                                                serde_json::json!({ "content": content }),
-                                            )
-                                            .await
-                                            {
-                                                Ok(v) => {
-                                                    if let Some(updated) = v.get("thread") {
-                                                        thread.set(Some(updated.clone()));
-                                                    }
-                                                    text.set(String::new());
-                                                    err.set(None);
-                                                    if let Some(h) = cb.as_ref() {
-                                                        h.call(());
-                                                    }
-                                                    if let Ok(hist) =
-                                                        crate::api::get_json("/api/threads").await
-                                                    {
-                                                        history.set(
-                                                            hist.get("threads")
-                                                                .and_then(|x| x.as_array())
-                                                                .cloned()
-                                                                .unwrap_or_default(),
-                                                        );
-                                                    }
-                                                }
-                                                Err(e) => err.set(Some(e)),
-                                            }
-                                            busy.set(false);
-                                        });
                                     }
-                                },
+                                    AttachmentActions {
+                                        AttachmentAction {
+                                            title: Some("Remove".into()),
+                                            onclick: move |_| pending_attachment.set(None),
+                                            X {}
+                                        }
+                                    }
+                                }
                             }
-                            Button {
-                                class: Some("shrink-0 w-full".into()),
-                                disabled: busy() || thread().is_none() || text().trim().is_empty(),
-                                onclick: move |_| {
-                                    let Some(t) = thread() else { return };
-                                    let tid = json_id(&t);
-                                    let content = text().trim().to_string();
-                                    if content.is_empty() || busy() {
-                                        return;
-                                    }
-                                    at_bottom.set(true);
-                                    busy.set(true);
-                                    let cb = on_workflow_changed;
-                                    spawn(async move {
-                                        let path = format!("/api/threads/{tid}/messages");
-                                        match crate::api::post_json(
-                                            &path,
-                                            serde_json::json!({ "content": content }),
-                                        )
-                                        .await
-                                        {
-                                            Ok(v) => {
-                                                if let Some(updated) = v.get("thread") {
-                                                    thread.set(Some(updated.clone()));
+                            InputPrompt {
+                                InputPromptTextarea {
+                                    value: text,
+                                    placeholder: Some(
+                                        "Try: \"create webhook http flow\" or paste workflow JSON".into(),
+                                    ),
+                                    disabled: busy() || thread().is_none(),
+                                    on_submit: move |_| send_on_submit.call(()),
+                                }
+                                InputPromptFooter {
+                                    InputPromptTools {
+                                        InputGroupButton {
+                                            size: InputGroupButtonSize::IconXs,
+                                            title: Some("Attach workflow JSON from clipboard/text".into()),
+                                            disabled: busy() || thread().is_none(),
+                                            onclick: move |_| {
+                                                let t = text().trim().to_string();
+                                                if looks_like_workflow_json(&t) {
+                                                    pending_attachment.set(Some(t.clone()));
+                                                    text.set(String::new());
+                                                } else if !t.is_empty() {
+                                                    pending_attachment.set(Some(t));
+                                                    text.set(String::new());
+                                                } else {
+                                                    err.set(Some(
+                                                        "Paste workflow JSON in the box, then click the paperclip.".into(),
+                                                    ));
                                                 }
-                                                text.set(String::new());
-                                                err.set(None);
-                                                if let Some(h) = cb.as_ref() {
-                                                    h.call(());
-                                                }
-                                                if let Ok(hist) =
-                                                    crate::api::get_json("/api/threads").await
-                                                {
-                                                    history.set(
-                                                        hist.get("threads")
-                                                            .and_then(|x| x.as_array())
-                                                            .cloned()
-                                                            .unwrap_or_default(),
-                                                    );
-                                                }
-                                            }
-                                            Err(e) => err.set(Some(e)),
+                                            },
+                                            Paperclip {}
                                         }
-                                        busy.set(false);
-                                    });
-                                },
-                                if busy() { "Working…" } else { "Send" }
+                                    }
+                                    InputPromptSubmit {
+                                        disabled: is_submit_disabled,
+                                        onclick: move |_| send_on_click.call(()),
+                                        ArrowUp {}
+                                    }
+                                }
                             }
                         }
                     }

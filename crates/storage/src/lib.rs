@@ -13,9 +13,11 @@ use tracing::info;
 mod audit;
 mod platform_auth;
 mod principals;
+mod threads;
 pub use audit::*;
 pub use platform_auth::*;
 pub use principals::*;
+pub use threads::*;
 
 #[derive(Clone)]
 pub struct Db {
@@ -26,6 +28,7 @@ pub struct Db {
     pub audit_events: Collection<Document>,
     pub jobs: Collection<Document>,
     pub workers: Collection<Document>,
+    pub threads: Collection<Document>,
 }
 
 impl Db {
@@ -42,6 +45,7 @@ impl Db {
             audit_events: db.collection("audit_events"),
             jobs: db.collection("jobs"),
             workers: db.collection("workers"),
+            threads: db.collection("threads"),
         };
         this.ensure_indexes().await?;
         info!(db = %db.name(), "mongodb ready");
@@ -52,6 +56,22 @@ impl Db {
         self.workflows
             .create_index(IndexModel::builder().keys(doc! { "name": 1 }).build())
             .await?;
+        let _ = self
+            .threads
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! { "updatedAt": -1 })
+                    .build(),
+            )
+            .await;
+        let _ = self
+            .threads
+            .create_index(
+                IndexModel::builder()
+                    .keys(doc! { "workflowId": 1, "updatedAt": -1 })
+                    .build(),
+            )
+            .await;
         self.runs
             .create_index(
                 IndexModel::builder()
@@ -187,7 +207,7 @@ impl Db {
     }
 }
 
-fn to_doc<T: Serialize>(value: &T) -> Result<Document> {
+pub(crate) fn to_doc<T: Serialize>(value: &T) -> Result<Document> {
     let bson = mongodb::bson::to_bson(value)?;
     match bson {
         Bson::Document(d) => Ok(d),
@@ -195,7 +215,7 @@ fn to_doc<T: Serialize>(value: &T) -> Result<Document> {
     }
 }
 
-fn from_doc<T: DeserializeOwned>(doc: Document) -> Result<T> {
+pub(crate) fn from_doc<T: DeserializeOwned>(doc: Document) -> Result<T> {
     Ok(mongodb::bson::from_document(doc)?)
 }
 
@@ -210,7 +230,7 @@ fn bson_to_rfc3339(b: &Bson) -> Option<String> {
     }
 }
 
-fn normalize_dt_field(doc: &mut Document, key: &str) {
+pub(crate) fn normalize_dt_field(doc: &mut Document, key: &str) {
     if let Some(b) = doc.get(key).cloned() {
         if let Some(s) = bson_to_rfc3339(&b) {
             doc.insert(key, s);
@@ -277,7 +297,7 @@ fn parse_run_doc(doc: Document) -> Result<RunDoc> {
 
 /// Match `_id` whether Mongo stored a real ObjectId or a 24-hex string
 /// (reimport/`mongoApi` historically inserted `String(new ObjectId())`).
-fn id_filter(id: &str) -> Document {
+pub(crate) fn id_filter(id: &str) -> Document {
     if let Ok(oid) = ObjectId::parse_str(id) {
         doc! { "$or": [ { "_id": oid }, { "_id": id } ] }
     } else {
@@ -1485,6 +1505,53 @@ pub async fn save_authentication_settings(
         .upsert(true)
         .await?;
     Ok(merged)
+}
+
+// --- Agent / Assistant LLM settings (UI-configured provider) ---
+
+const AGENT_SETTINGS_DOC_ID: &str = "agent";
+
+pub fn default_agent_settings() -> serde_json::Value {
+    serde_json::json!({
+        "provider": "microsoft_copilot",
+        "model": "gpt-4o",
+        "baseUrl": "",
+        "apiKeyEncrypted": null,
+    })
+}
+
+pub async fn get_agent_settings_raw(db: &Db) -> Result<serde_json::Value> {
+    let doc = instance_settings_coll(db)
+        .find_one(doc! { "_id": AGENT_SETTINGS_DOC_ID })
+        .await?;
+    let Some(doc) = doc else {
+        return Ok(default_agent_settings());
+    };
+    let mut stored = document_to_json(doc)?;
+    if let Some(obj) = stored.as_object_mut() {
+        obj.remove("_id");
+        obj.remove("updatedAt");
+    }
+    let mut defaults = default_agent_settings();
+    if let (Some(base), Some(over)) = (defaults.as_object_mut(), stored.as_object()) {
+        for (k, v) in over {
+            base.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(defaults)
+}
+
+pub async fn save_agent_settings_raw(db: &Db, next: serde_json::Value) -> Result<serde_json::Value> {
+    let mut set = mongodb::bson::to_document(&next)?;
+    set.insert("updatedAt", Utc::now().to_rfc3339());
+    instance_settings_coll(db)
+        .update_one(
+            doc! { "_id": AGENT_SETTINGS_DOC_ID },
+            doc! { "$set": &set },
+        )
+        .upsert(true)
+        .await?;
+    Ok(next)
 }
 
 // --- Instance API keys (API Integration settings) ---
