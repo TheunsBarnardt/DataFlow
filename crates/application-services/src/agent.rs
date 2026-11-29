@@ -18,7 +18,12 @@ enum AgentProvider {
     Claude,
     /// Cursor app has no public API; treated like OpenRouter for model access.
     Cursor,
+    /// Agnes AI Platform (OpenAI-compatible apihub).
+    Agnes,
     OpenRouter,
+    /// Official OpenAI API.
+    OpenAi,
+    /// Any other OpenAI-compatible gateway (custom base URL).
     OpenAiCompatible,
 }
 
@@ -29,7 +34,9 @@ impl AgentProvider {
             | "foundry" => Self::MicrosoftCopilot,
             "claude" | "anthropic" => Self::Claude,
             "cursor" => Self::Cursor,
+            "agnes" | "agnes_ai" | "agnes-ai" => Self::Agnes,
             "openrouter" => Self::OpenRouter,
+            "openai" => Self::OpenAi,
             _ => Self::OpenAiCompatible,
         }
     }
@@ -39,7 +46,9 @@ impl AgentProvider {
             Self::MicrosoftCopilot => "microsoft_copilot",
             Self::Claude => "claude",
             Self::Cursor => "cursor",
+            Self::Agnes => "agnes",
             Self::OpenRouter => "openrouter",
+            Self::OpenAi => "openai",
             Self::OpenAiCompatible => "openai_compatible",
         }
     }
@@ -48,7 +57,8 @@ impl AgentProvider {
         match self {
             Self::MicrosoftCopilot => "gpt-4o",
             Self::Claude | Self::Cursor | Self::OpenRouter => "anthropic/claude-sonnet-4",
-            Self::OpenAiCompatible => "gpt-4o-mini",
+            Self::Agnes => "agnes-2.5-flash",
+            Self::OpenAi | Self::OpenAiCompatible => "gpt-4o-mini",
         }
     }
 
@@ -57,7 +67,8 @@ impl AgentProvider {
             Self::MicrosoftCopilot => "",
             // Claude/Cursor apps are not APIs — default traffic through OpenRouter.
             Self::Claude | Self::Cursor | Self::OpenRouter => "https://openrouter.ai/api/v1",
-            Self::OpenAiCompatible => "https://api.openai.com/v1",
+            Self::Agnes => "https://apihub.agnes-ai.com/v1",
+            Self::OpenAi | Self::OpenAiCompatible => "https://api.openai.com/v1",
         }
     }
 
@@ -67,6 +78,11 @@ impl AgentProvider {
 
     fn uses_openrouter_headers(self) -> bool {
         matches!(self, Self::OpenRouter | Self::Claude | Self::Cursor)
+    }
+
+    /// Providers that expose OpenAI-style `GET /models`.
+    fn supports_model_list(self) -> bool {
+        !matches!(self, Self::MicrosoftCopilot)
     }
 }
 
@@ -79,15 +95,32 @@ struct AgentLlmConfig {
 }
 
 fn agent_missing_key_help() -> String {
-    "No AI API access is configured yet. Apps (Microsoft Copilot, Claude, Cursor) are not API keys.\n\
-     • Microsoft Copilot → ask IT for Azure OpenAI / Foundry endpoint + key\n\
-     • Claude or Cursor → easiest is OpenRouter (Settings → Assistant → OpenRouter)\n\
+    "No AI API key is configured yet.\n\
+     • Agnes AI → paste your Agnes Platform API key (Settings → Assistant → Agnes AI)\n\
+     • OpenAI / OpenRouter / custom → paste the provider API key\n\
+     • Microsoft Copilot → Azure OpenAI / Foundry endpoint + key from IT\n\
+     • Claude or Cursor apps → use OpenRouter (or Agnes) with a key\n\
      Or paste workflow JSON to apply offline."
         .into()
 }
 
 fn normalize_chat_base(base: &str) -> String {
     base.trim().trim_end_matches('/').to_string()
+}
+
+/// Include TLS/connect causes (e.g. UnknownIssuer) so settings errors are actionable.
+fn http_send_err(prefix: &str, err: reqwest::Error) -> anyhow::Error {
+    let mut detail = err.to_string();
+    let mut src = std::error::Error::source(&err);
+    while let Some(s) = src {
+        let msg = s.to_string();
+        if !detail.contains(&msg) {
+            detail.push_str(": ");
+            detail.push_str(&msg);
+        }
+        src = s.source();
+    }
+    anyhow!("{prefix}: {detail}")
 }
 
 fn tool_defs() -> Value {
@@ -427,7 +460,7 @@ impl AppState {
             .json(&body)
             .send()
             .await
-            .map_err(|e| anyhow!("connection failed: {e}"))?;
+            .map_err(|e| http_send_err("connection failed", e))?;
         let status = resp.status();
         let v: Value = resp.json().await.unwrap_or_else(|_| json!({}));
         if !status.is_success() {
@@ -442,6 +475,110 @@ impl AppState {
             "provider": cfg.provider.as_str(),
             "model": cfg.model,
             "message": format!("Connected to {} ({})", cfg.provider.as_str(), cfg.model),
+        }))
+    }
+
+    /// List models via OpenAI-compatible `GET {base}/models`.
+    /// Body may override provider / baseUrl / apiKey (so the UI can load before Save).
+    pub async fn list_agent_models(&self, override_cfg: Value) -> Result<Value> {
+        let saved = self.resolve_agent_llm().await?;
+        let provider = override_cfg
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .map(AgentProvider::parse)
+            .unwrap_or(saved.provider);
+
+        if !provider.supports_model_list() {
+            return Err(anyhow!(
+                "This provider does not expose a model list. Enter the Azure deployment name manually."
+            ));
+        }
+
+        let mut base_url = override_cfg
+            .get("baseUrl")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if base_url.is_empty() {
+            base_url = if provider == saved.provider && !saved.base_url.is_empty() {
+                saved.base_url.clone()
+            } else {
+                provider.default_base().into()
+            };
+        }
+        base_url = normalize_chat_base(&base_url);
+        if base_url.is_empty() {
+            return Err(anyhow!("Set an API base URL first."));
+        }
+
+        let mut api_key = override_cfg
+            .get("apiKey")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if api_key.is_empty() {
+            api_key = saved.api_key;
+        }
+        if api_key.is_empty() {
+            return Err(anyhow!(
+                "Paste an API key (or Save one first), then Load models."
+            ));
+        }
+
+        let client = reqwest::Client::new();
+        let url = format!("{base_url}/models");
+        let mut req = client.get(&url);
+        req = if provider.uses_azure_api_key_header() {
+            req.header("api-key", &api_key)
+        } else {
+            req.bearer_auth(&api_key)
+        };
+        if provider.uses_openrouter_headers() {
+            req = req
+                .header("HTTP-Referer", "https://botflow.local")
+                .header("X-Title", "BotFlow Agent");
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| http_send_err("failed to list models", e))?;
+        let status = resp.status();
+        let v: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        if !status.is_success() {
+            let err = v
+                .pointer("/error/message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("provider rejected the models request");
+            return Err(anyhow!("{err}"));
+        }
+
+        let mut models: Vec<String> = v
+            .get("data")
+            .and_then(|d| d.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.get("id").and_then(|id| id.as_str()).map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        models.sort();
+        models.dedup();
+        // Keep the UI usable when a gateway returns a huge catalog (e.g. OpenRouter).
+        const MAX_MODELS: usize = 800;
+        if models.len() > MAX_MODELS {
+            models.truncate(MAX_MODELS);
+        }
+        let count = models.len();
+
+        Ok(json!({
+            "ok": true,
+            "provider": provider.as_str(),
+            "baseUrl": base_url,
+            "models": models,
+            "count": count,
         }))
     }
 
@@ -671,7 +808,7 @@ impl AppState {
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| anyhow!("llm request failed: {e}"))?;
+                .map_err(|e| http_send_err("llm request failed", e))?;
             let status = resp.status();
             let v: Value = resp
                 .json()

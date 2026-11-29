@@ -200,6 +200,7 @@ pub fn ChatPanel(
     let mut busy = use_signal(|| false);
     let mut err = use_signal(|| None::<String>);
     let mut pending_attachment = use_signal(|| None::<String>);
+    let mut confirm_clear_history = use_signal(|| false);
 
     let wf_id = workflow_id.clone().unwrap_or_default();
 
@@ -497,6 +498,22 @@ pub fn ChatPanel(
                             } else {
                                 "flex h-full min-h-0 flex-col rounded-l-md border border-r-0 bg-background/80"
                             },
+                            div { class: "flex h-full min-h-0 flex-col",
+                            if !history_groups.is_empty() {
+                                div { class: "flex shrink-0 items-center justify-between gap-2 border-b px-2 py-1.5",
+                                    span { class: "text-[11px] font-medium text-muted-foreground", "Chats" }
+                                    button {
+                                        r#type: "button",
+                                        class: "inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] text-destructive hover:bg-destructive/10",
+                                        title: "Clear all chat history",
+                                        onclick: move |_| {
+                                            confirm_clear_history.set(true);
+                                        },
+                                        Trash2 { class: Some("h-3 w-3".into()) }
+                                        "Clear all"
+                                    }
+                                }
+                            }
                             div { class: "min-h-0 flex-1 overflow-y-auto px-2 py-2",
                             if history_groups.is_empty() {
                                 p { class: "px-2 py-3 text-xs text-muted-foreground", "No chats yet" }
@@ -526,9 +543,9 @@ pub fn ChatPanel(
                                                         div {
                                                             key: "{item_id}",
                                                             class: if active {
-                                                                "group flex w-full items-center gap-1 rounded-md bg-muted px-1.5 py-1 text-[13px] text-foreground transition-colors"
+                                                                "flex w-full items-center gap-1 rounded-md bg-muted px-1.5 py-1 text-[13px] text-foreground transition-colors"
                                                             } else {
-                                                                "group flex w-full items-center gap-1 rounded-md px-1.5 py-1 text-[13px] text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+                                                                "flex w-full items-center gap-1 rounded-md px-1.5 py-1 text-[13px] text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
                                                             },
                                                             button {
                                                                 r#type: "button",
@@ -560,13 +577,13 @@ pub fn ChatPanel(
                                                             }
                                                             if !rel.is_empty() {
                                                                 span {
-                                                                    class: "shrink-0 text-[11px] text-muted-foreground group-hover:hidden",
+                                                                    class: "shrink-0 text-[11px] text-muted-foreground",
                                                                     "{rel}"
                                                                 }
                                                             }
                                                             button {
                                                                 r#type: "button",
-                                                                class: "hidden h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/15 hover:text-destructive group-hover:inline-flex",
+                                                                class: "inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/10 hover:text-destructive",
                                                                 title: "Delete chat",
                                                                 onclick: move |e| {
                                                                     e.stop_propagation();
@@ -642,6 +659,7 @@ pub fn ChatPanel(
                                         }
                                     }
                                 }
+                            }
                             }
                             }
                         }
@@ -849,6 +867,81 @@ pub fn ChatPanel(
                                         onclick: move |_| send_on_click.call(()),
                                         ArrowUp {}
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if confirm_clear_history() {
+            {
+                let wf_clear = wf_id.clone();
+                rsx! {
+                    div {
+                        class: "fixed inset-0 z-[200] flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]",
+                        onclick: move |_| confirm_clear_history.set(false),
+                        div {
+                            class: "w-full max-w-sm rounded-xl border bg-card p-5 shadow-2xl",
+                            onclick: move |e| e.stop_propagation(),
+                            h3 { class: "text-sm font-semibold text-foreground", "Clear all chat history?" }
+                            p { class: "mt-2 text-sm text-muted-foreground",
+                                "This permanently deletes every Agent chat. This cannot be undone."
+                            }
+                            div { class: "mt-4 flex justify-end gap-2",
+                                Button {
+                                    variant: ButtonVariant::Outline,
+                                    size: ButtonSize::Sm,
+                                    onclick: move |_| confirm_clear_history.set(false),
+                                    "Cancel"
+                                }
+                                Button {
+                                    variant: ButtonVariant::Destructive,
+                                    size: ButtonSize::Sm,
+                                    onclick: move |_| {
+                                        confirm_clear_history.set(false);
+                                        let wf = wf_clear.clone();
+                                        let ids: Vec<String> = history()
+                                            .iter()
+                                            .map(json_id)
+                                            .filter(|id| !id.is_empty())
+                                            .collect();
+                                        spawn(async move {
+                                            for id in ids {
+                                                let _ = crate::api::delete_json(&format!("/api/threads/{id}")).await;
+                                            }
+                                            err.set(None);
+                                            history.set(Vec::new());
+                                            let body = if wf.is_empty() {
+                                                serde_json::json!({})
+                                            } else {
+                                                serde_json::json!({ "workflowId": wf })
+                                            };
+                                            match crate::api::post_json("/api/threads", body).await {
+                                                Ok(created) => {
+                                                    if let Some(t) = created.get("thread") {
+                                                        thread.set(Some(t.clone()));
+                                                    }
+                                                    text.set(String::new());
+                                                    pending_attachment.set(None);
+                                                    if let Ok(h) = crate::api::get_json("/api/threads").await {
+                                                        history.set(
+                                                            h.get("threads")
+                                                                .and_then(|x| x.as_array())
+                                                                .cloned()
+                                                                .unwrap_or_default(),
+                                                        );
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    thread.set(None);
+                                                    err.set(Some(e));
+                                                }
+                                            }
+                                        });
+                                    },
+                                    "Clear all"
                                 }
                             }
                         }

@@ -20,7 +20,7 @@ members = [
 default-members = ["crates/desktop", "crates/app"]
 
 [workspace.package]
-version = "1.0.11"
+version = "1.0.12"
 edition = "2021"
 license = "UNLICENSED"
 authors = ["BotFlow"]
@@ -38,7 +38,7 @@ jsonwebtoken = "9"
 maud = { version = "0.26", features = ["axum"] }
 mongodb = "3"
 rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

@@ -2,6 +2,7 @@ use dioxus::prelude::*;
 
 use crate::components::ui::{
     Alert, AlertDescription, AlertVariant, Button, ButtonVariant, Card, CardContent, Input, Label,
+    Select, SelectOption,
 };
 
 #[derive(Clone, PartialEq)]
@@ -37,8 +38,35 @@ struct ProviderInfo {
     needs_key: bool,
 }
 
-fn providers() -> [ProviderInfo; 4] {
+fn providers() -> [ProviderInfo; 7] {
     [
+        ProviderInfo {
+            id: "agnes",
+            title: "Agnes AI",
+            badge: "Ready",
+            summary: "Agnes Platform models (Flash / Pro) via OpenAI-compatible API.",
+            howto: "Create an API key in the Agnes AI developer console and paste it below.",
+            reality: "Uses https://apihub.agnes-ai.com/v1 — billed against your Agnes account / plan.",
+            needs_key: true,
+        },
+        ProviderInfo {
+            id: "openrouter",
+            title: "OpenRouter",
+            badge: "Ready",
+            summary: "One API key for Claude, GPT, and more — works with BotFlow today.",
+            howto: "Create a key at openrouter.ai and paste it below.",
+            reality: "Best option when you have apps (Claude / Cursor) but no direct vendor API keys.",
+            needs_key: true,
+        },
+        ProviderInfo {
+            id: "openai",
+            title: "OpenAI",
+            badge: "Ready",
+            summary: "Official OpenAI API (GPT-4o, GPT-4o-mini, …).",
+            howto: "Create a key at platform.openai.com and paste it below.",
+            reality: "Direct OpenAI billing — not your ChatGPT Plus subscription.",
+            needs_key: true,
+        },
         ProviderInfo {
             id: "microsoft_copilot",
             title: "Microsoft Copilot",
@@ -53,8 +81,8 @@ fn providers() -> [ProviderInfo; 4] {
             title: "Claude",
             badge: "Anthropic",
             summary: "Claude models (Sonnet / Opus) for flow authoring.",
-            howto: "Claude Desktop / claude.ai is not an API. Use an Anthropic Console API key, or route Claude through OpenRouter.",
-            reality: "Easiest today: pick OpenRouter and model anthropic/claude-sonnet-4. Or paste an Anthropic/OpenRouter key here with OpenRouter as the base.",
+            howto: "Claude Desktop / claude.ai is not an API. Use OpenRouter (or Agnes) with a Claude-class model, or an Anthropic-compatible gateway.",
+            reality: "Easiest today: OpenRouter + anthropic/claude-sonnet-4, or Agnes with your Agnes key.",
             needs_key: true,
         },
         ProviderInfo {
@@ -62,17 +90,17 @@ fn providers() -> [ProviderInfo; 4] {
             title: "Cursor",
             badge: "App only",
             summary: "Same models you use in Cursor — but Cursor does not expose them to other apps.",
-            howto: "There is no Cursor API key for BotFlow. Use OpenRouter (or your company gateway) with the model you use in Cursor.",
+            howto: "There is no Cursor API key for BotFlow. Use OpenRouter, Agnes, or OpenAI with the model you use in Cursor.",
             reality: "Selecting Cursor switches you to OpenRouter-style setup so you can match Cursor’s models.",
             needs_key: true,
         },
         ProviderInfo {
-            id: "openrouter",
-            title: "OpenRouter",
-            badge: "Ready",
-            summary: "One API key for Claude, GPT, and more — works with BotFlow today.",
-            howto: "Create a key at openrouter.ai and paste it below.",
-            reality: "Best option when you have apps (Claude / Cursor) but no direct vendor API keys.",
+            id: "openai_compatible",
+            title: "Custom (OpenAI-compatible)",
+            badge: "Gateway",
+            summary: "Any OpenAI-compatible endpoint (company gateway, LiteLLM, local proxy, …).",
+            howto: "Paste the base URL (…/v1) and API key from your gateway.",
+            reality: "Works for anything that speaks /v1/chat/completions with a Bearer key.",
             needs_key: true,
         },
     ]
@@ -84,13 +112,15 @@ fn info_for(id: &str) -> ProviderInfo {
             return p;
         }
     }
-    providers()[3]
+    providers()[0]
 }
 
 fn default_model_for(provider: &str) -> &'static str {
     match provider {
         "microsoft_copilot" => "gpt-4o",
         "claude" | "cursor" | "openrouter" => "anthropic/claude-sonnet-4",
+        "agnes" => "agnes-2.5-flash",
+        "openai" | "openai_compatible" => "gpt-4o-mini",
         _ => "gpt-4o-mini",
     }
 }
@@ -99,14 +129,24 @@ fn default_base_hint(provider: &str) -> &'static str {
     match provider {
         "microsoft_copilot" => "https://YOUR-RESOURCE.openai.azure.com/openai/v1",
         "claude" | "cursor" | "openrouter" => "https://openrouter.ai/api/v1",
+        "agnes" => "https://apihub.agnes-ai.com/v1",
+        "openai" => "https://api.openai.com/v1",
+        "openai_compatible" => "https://your-gateway.example/v1",
         _ => "https://api.openai.com/v1",
     }
 }
 
 fn show_endpoint(provider: &str) -> bool {
-    matches!(provider, "microsoft_copilot" | "openai_compatible")
-        || provider == "claude"
-        || provider == "cursor"
+    matches!(
+        provider,
+        "microsoft_copilot"
+            | "openai_compatible"
+            | "claude"
+            | "cursor"
+            | "agnes"
+            | "openai"
+            | "openrouter"
+    )
 }
 
 fn key_label(provider: &str) -> &'static str {
@@ -114,17 +154,81 @@ fn key_label(provider: &str) -> &'static str {
         "microsoft_copilot" => "Azure OpenAI API key",
         "claude" => "Anthropic or OpenRouter API key",
         "cursor" => "OpenRouter (or gateway) API key",
+        "agnes" => "Agnes AI API key",
         "openrouter" => "OpenRouter API key",
+        "openai" => "OpenAI API key",
+        "openai_compatible" => "Gateway API key",
         _ => "API key",
     }
+}
+
+fn supports_model_list(provider: &str) -> bool {
+    provider != "microsoft_copilot"
+}
+
+fn apply_saved_settings(form: &mut AgentForm, root: &serde_json::Value) {
+    form.has_api_key = root
+        .get("hasApiKey")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(form.has_api_key);
+    form.api_key.clear();
+    if let Some(m) = root.get("model").and_then(|x| x.as_str()) {
+        form.model = m.to_string();
+    }
+    if let Some(b) = root.get("baseUrl").and_then(|x| x.as_str()) {
+        form.base_url = b.to_string();
+    }
+    if let Some(p) = root.get("provider").and_then(|x| x.as_str()) {
+        form.provider = p.to_string();
+    }
+}
+
+/// Persist current Assistant form to `/api/settings/agent` (provider, model, base URL, optional key).
+fn persist_agent_settings(
+    mut form: Signal<AgentForm>,
+    mut saving: Signal<bool>,
+    mut err: Signal<Option<String>>,
+    mut ok_msg: Signal<Option<String>>,
+    success_msg: String,
+) {
+    let body = {
+        let f = form();
+        let mut v = serde_json::json!({
+            "provider": f.provider,
+            "model": f.model,
+            "baseUrl": f.base_url,
+        });
+        if !f.api_key.trim().is_empty() {
+            v["apiKey"] = serde_json::json!(f.api_key.trim());
+        }
+        v
+    };
+    saving.set(true);
+    ok_msg.set(None);
+    err.set(None);
+    spawn(async move {
+        match crate::api::patch_json("/api/settings/agent", body).await {
+            Ok(v) => {
+                let root = v.get("settings").cloned().unwrap_or(v);
+                let mut next = form();
+                apply_saved_settings(&mut next, &root);
+                form.set(next);
+                ok_msg.set(Some(success_msg));
+            }
+            Err(e) => err.set(Some(e)),
+        }
+        saving.set(false);
+    });
 }
 
 #[component]
 pub fn AssistantPanel() -> Element {
     let mut form = use_signal(AgentForm::default);
     let mut loading = use_signal(|| true);
-    let mut saving = use_signal(|| false);
+    let saving = use_signal(|| false);
     let mut testing = use_signal(|| false);
+    let mut loading_models = use_signal(|| false);
+    let mut available_models = use_signal(Vec::<String>::new);
     let mut err = use_signal(|| None::<String>);
     let mut ok_msg = use_signal(|| None::<String>);
 
@@ -177,7 +281,7 @@ pub fn AssistantPanel() -> Element {
             div { class: "border-b px-8 py-5",
                 h1 { class: "text-[1.75rem] font-normal leading-[1.25]", "Assistant" }
                 p { class: "mt-1 max-w-2xl text-sm leading-[1.35] text-muted-foreground",
-                    "Choose how the workflow Agent uses AI. Apps (Copilot, Claude, Cursor) are licenses for those products — BotFlow needs an API path underneath. OpenRouter is the simplest bridge when you only have apps."
+                    "Choose an API-backed provider for the workflow Agent. Agnes AI, OpenAI, and OpenRouter work with a pasted key. Copilot / Claude / Cursor apps still need an API path underneath."
                 }
             }
 
@@ -201,7 +305,7 @@ pub fn AssistantPanel() -> Element {
                         CardContent { class: Some("space-y-2 p-4 text-sm".into()),
                             p { class: "font-medium text-foreground", "Apps vs API" }
                             p { class: "text-muted-foreground",
-                                "Having Microsoft Copilot, Claude, or Cursor installed means you can use those products — it does not automatically give BotFlow a key. IT can share Azure OpenAI for Copilot, or you can use OpenRouter for Claude/Cursor-class models."
+                                "BotFlow uses API keys only. If you have an Agnes AI subscription, create a Platform API key and pick Agnes AI below. Copilot / Claude / Cursor apps do not supply a BotFlow key — use Azure, OpenRouter, Agnes, or OpenAI instead."
                             }
                         }
                     }
@@ -223,17 +327,23 @@ pub fn AssistantPanel() -> Element {
                                                 "rounded-xl border bg-card p-4 text-left transition-colors hover:bg-muted/40"
                                             },
                                             onclick: move |_| {
+                                                if form().provider == id {
+                                                    return;
+                                                }
                                                 let mut next = form();
                                                 next.provider = id.to_string();
                                                 next.model = default_model_for(id).into();
-                                                // Cursor/Claude default through OpenRouter base (blank = server default)
-                                                next.base_url = if id == "microsoft_copilot" {
-                                                    String::new()
-                                                } else {
-                                                    String::new()
-                                                };
+                                                // Blank base = server uses provider default (Agnes/OpenAI/OpenRouter/…).
+                                                next.base_url = String::new();
                                                 form.set(next);
-                                                ok_msg.set(None);
+                                                available_models.set(Vec::new());
+                                                persist_agent_settings(
+                                                    form,
+                                                    saving,
+                                                    err,
+                                                    ok_msg,
+                                                    format!("Saved provider: {}", info_for(id).title),
+                                                );
                                             },
                                             div { class: "flex items-center justify-between gap-2",
                                                 span { class: "text-sm font-medium", "{p.title}" }
@@ -265,9 +375,14 @@ pub fn AssistantPanel() -> Element {
                                         next.model = "anthropic/claude-sonnet-4".into();
                                         next.base_url.clear();
                                         form.set(next);
-                                        ok_msg.set(Some(
-                                            "Switched to OpenRouter — paste an OpenRouter key to use Claude/GPT like in Cursor.".into(),
-                                        ));
+                                        available_models.set(Vec::new());
+                                        persist_agent_settings(
+                                            form,
+                                            saving,
+                                            err,
+                                            ok_msg,
+                                            "Saved OpenRouter — paste an OpenRouter key and Save.".into(),
+                                        );
                                     },
                                     "Use OpenRouter instead (recommended)"
                                 }
@@ -283,9 +398,14 @@ pub fn AssistantPanel() -> Element {
                                         next.model = "anthropic/claude-sonnet-4".into();
                                         next.base_url.clear();
                                         form.set(next);
-                                        ok_msg.set(Some(
-                                            "Switched to OpenRouter for Claude — paste your OpenRouter key and Save.".into(),
-                                        ));
+                                        available_models.set(Vec::new());
+                                        persist_agent_settings(
+                                            form,
+                                            saving,
+                                            err,
+                                            ok_msg,
+                                            "Saved OpenRouter for Claude — paste your key and Save.".into(),
+                                        );
                                     },
                                     "Use Claude via OpenRouter (recommended)"
                                 }
@@ -309,23 +429,16 @@ pub fn AssistantPanel() -> Element {
                                             next.base_url = e.value();
                                             form.set(next);
                                         },
+                                        onblur: move |_| {
+                                            persist_agent_settings(
+                                                form,
+                                                saving,
+                                                err,
+                                                ok_msg,
+                                                "Saved endpoint.".into(),
+                                            );
+                                        },
                                     }
-                                }
-                            }
-
-                            div { class: "space-y-2",
-                                Label { r#for: Some("agent-model".into()),
-                                    if f.provider == "microsoft_copilot" { "Deployment name" } else { "Model" }
-                                }
-                                Input {
-                                    id: Some("agent-model".into()),
-                                    value: f.model.clone(),
-                                    placeholder: Some(default_model_for(&f.provider).into()),
-                                    oninput: move |e: FormEvent| {
-                                        let mut next = form();
-                                        next.model = e.value();
-                                        form.set(next);
-                                    },
                                 }
                             }
 
@@ -347,6 +460,171 @@ pub fn AssistantPanel() -> Element {
                                             next.api_key = e.value();
                                             form.set(next);
                                         },
+                                        onblur: move |_| {
+                                            if form().api_key.trim().is_empty() {
+                                                return;
+                                            }
+                                            persist_agent_settings(
+                                                form,
+                                                saving,
+                                                err,
+                                                ok_msg,
+                                                "Saved API key.".into(),
+                                            );
+                                        },
+                                    }
+                                }
+                            }
+
+                            div { class: "space-y-2",
+                                div { class: "flex flex-wrap items-center justify-between gap-2",
+                                    Label {
+                                        r#for: Some(if supports_model_list(&f.provider) {
+                                            "agent-model-pick".into()
+                                        } else {
+                                            "agent-model".into()
+                                        }),
+                                        if f.provider == "microsoft_copilot" { "Deployment name" } else { "Model" }
+                                    }
+                                    if supports_model_list(&f.provider) {
+                                        Button {
+                                            variant: ButtonVariant::Outline,
+                                            class: Some("h-8 px-3 text-xs".into()),
+                                            disabled: loading_models() || saving() || testing(),
+                                            onclick: move |_| {
+                                                let body = {
+                                                    let f = form();
+                                                    let mut v = serde_json::json!({
+                                                        "provider": f.provider,
+                                                        "baseUrl": f.base_url,
+                                                    });
+                                                    if !f.api_key.trim().is_empty() {
+                                                        v["apiKey"] = serde_json::json!(f.api_key.trim());
+                                                    }
+                                                    v
+                                                };
+                                                loading_models.set(true);
+                                                ok_msg.set(None);
+                                                err.set(None);
+                                                spawn(async move {
+                                                    match crate::api::post_json(
+                                                        "/api/settings/agent/models",
+                                                        body,
+                                                    )
+                                                    .await
+                                                    {
+                                                        Ok(v) => {
+                                                            let list = v
+                                                                .get("models")
+                                                                .and_then(|m| m.as_array())
+                                                                .map(|arr| {
+                                                                    arr.iter()
+                                                                        .filter_map(|x| {
+                                                                            x.as_str().map(|s| s.to_string())
+                                                                        })
+                                                                        .collect::<Vec<_>>()
+                                                                })
+                                                                .unwrap_or_default();
+                                                            let count = list.len();
+                                                            available_models.set(list);
+                                                            if count == 0 {
+                                                                err.set(Some(
+                                                                    "No models returned. Check base URL and key."
+                                                                        .into(),
+                                                                ));
+                                                            } else {
+                                                                ok_msg.set(Some(format!(
+                                                                    "Loaded {count} models."
+                                                                )));
+                                                            }
+                                                        }
+                                                        Err(e) => err.set(Some(e)),
+                                                    }
+                                                    loading_models.set(false);
+                                                });
+                                            },
+                                            if loading_models() { "Loading models…" } else { "Load models" }
+                                        }
+                                    }
+                                }
+                                if supports_model_list(&f.provider) {
+                                    {
+                                        let mut models = available_models();
+                                        let current = f.model.clone();
+                                        if !current.is_empty()
+                                            && !models.iter().any(|m| m == &current)
+                                        {
+                                            models.insert(0, current.clone());
+                                        }
+                                        if models.is_empty() {
+                                            models.push(default_model_for(&f.provider).to_string());
+                                        }
+                                        let select_key =
+                                            format!("{}:{}:{}", current, models.len(), available_models().len());
+                                        rsx! {
+                                            Select {
+                                                id: Some("agent-model-pick".into()),
+                                                key: "{select_key}",
+                                                value: f.model.clone(),
+                                                onchange: move |e: FormEvent| {
+                                                    let chosen = e.value();
+                                                    if chosen.trim().is_empty() {
+                                                        return;
+                                                    }
+                                                    let mut next = form();
+                                                    next.model = chosen.clone();
+                                                    form.set(next);
+                                                    persist_agent_settings(
+                                                        form,
+                                                        saving,
+                                                        err,
+                                                        ok_msg,
+                                                        format!("Saved model: {chosen}"),
+                                                    );
+                                                },
+                                                SelectOption {
+                                                    value: String::new(),
+                                                    selected: f.model.is_empty(),
+                                                    disabled: true,
+                                                    "Select a model…"
+                                                }
+                                                for m in models {
+                                                    SelectOption {
+                                                        key: "{m}",
+                                                        value: m.clone(),
+                                                        selected: f.model == m,
+                                                        "{m}"
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    p { class: "text-xs text-muted-foreground",
+                                        "Paste your key, then Load models. Choosing a model saves it to Assistant setup. Use Save for the API key / endpoint."
+                                    }
+                                } else {
+                                    Input {
+                                        id: Some("agent-model".into()),
+                                        value: f.model.clone(),
+                                        placeholder: Some(default_model_for(&f.provider).into()),
+                                        oninput: move |e: FormEvent| {
+                                            let mut next = form();
+                                            next.model = e.value();
+                                            form.set(next);
+                                        },
+                                        onblur: move |_| {
+                                            let model = form().model.trim().to_string();
+                                            if model.is_empty() {
+                                                return;
+                                            }
+                                            persist_agent_settings(
+                                                form,
+                                                saving,
+                                                err,
+                                                ok_msg,
+                                                format!("Saved model: {model}"),
+                                            );
+                                        },
                                     }
                                 }
                             }
@@ -357,47 +635,13 @@ pub fn AssistantPanel() -> Element {
                         Button {
                             disabled: saving() || testing(),
                             onclick: move |_| {
-                                let body = {
-                                    let f = form();
-                                    let mut v = serde_json::json!({
-                                        "provider": f.provider,
-                                        "model": f.model,
-                                        "baseUrl": f.base_url,
-                                    });
-                                    if !f.api_key.trim().is_empty() {
-                                        v["apiKey"] = serde_json::json!(f.api_key.trim());
-                                    }
-                                    v
-                                };
-                                saving.set(true);
-                                ok_msg.set(None);
-                                err.set(None);
-                                spawn(async move {
-                                    match crate::api::patch_json("/api/settings/agent", body).await {
-                                        Ok(v) => {
-                                            let root = v.get("settings").cloned().unwrap_or(v);
-                                            let mut next = form();
-                                            next.has_api_key = root
-                                                .get("hasApiKey")
-                                                .and_then(|x| x.as_bool())
-                                                .unwrap_or(next.has_api_key);
-                                            next.api_key.clear();
-                                            if let Some(m) = root.get("model").and_then(|x| x.as_str()) {
-                                                next.model = m.to_string();
-                                            }
-                                            if let Some(b) = root.get("baseUrl").and_then(|x| x.as_str()) {
-                                                next.base_url = b.to_string();
-                                            }
-                                            if let Some(p) = root.get("provider").and_then(|x| x.as_str()) {
-                                                next.provider = p.to_string();
-                                            }
-                                            form.set(next);
-                                            ok_msg.set(Some("Saved.".into()));
-                                        }
-                                        Err(e) => err.set(Some(e)),
-                                    }
-                                    saving.set(false);
-                                });
+                                persist_agent_settings(
+                                    form,
+                                    saving,
+                                    err,
+                                    ok_msg,
+                                    "Saved.".into(),
+                                );
                             },
                             if saving() { "Saving…" } else { "Save" }
                         }
