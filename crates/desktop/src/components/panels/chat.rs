@@ -2,7 +2,7 @@ use dioxus::prelude::*;
 
 use crate::components::icons::{
     ArrowUp, Bot, ChevronDown, ChevronLeft, FileText, History, PanelRight, Paperclip, Pencil,
-    Wrench, X,
+    Trash2, Wrench, X,
 };
 use crate::components::panels::{json_id, json_string};
 use crate::components::ui::{
@@ -519,40 +519,121 @@ pub fn ChatPanel(
                                                         .unwrap_or_default();
                                                     let rel = relative_time(&time_iso);
                                                     let active = active_thread_id == item_id;
+                                                    let del_id = item_id.clone();
+                                                    let was_active = active;
+                                                    let wf_for_del = wf_id.clone();
                                                     rsx! {
-                                                        button {
+                                                        div {
                                                             key: "{item_id}",
                                                             class: if active {
-                                                                "flex w-full items-center gap-2 rounded-md bg-muted px-2 py-1.5 text-left text-[13px] text-foreground transition-colors"
+                                                                "group flex w-full items-center gap-1 rounded-md bg-muted px-1.5 py-1 text-[13px] text-foreground transition-colors"
                                                             } else {
-                                                                "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[13px] text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+                                                                "group flex w-full items-center gap-1 rounded-md px-1.5 py-1 text-[13px] text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
                                                             },
-                                                            onclick: move |_| {
-                                                                let id = item_id.clone();
-                                                                spawn(async move {
-                                                                    match crate::api::get_json(&format!("/api/threads/{id}")).await {
-                                                                        Ok(v) => {
-                                                                            if let Some(t) = v.get("thread") {
-                                                                                thread.set(Some(t.clone()));
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "flex min-w-0 flex-1 items-center gap-2 rounded-md px-0.5 py-0.5 text-left",
+                                                                onclick: move |_| {
+                                                                    let id = item_id.clone();
+                                                                    spawn(async move {
+                                                                        match crate::api::get_json(&format!("/api/threads/{id}")).await {
+                                                                            Ok(v) => {
+                                                                                if let Some(t) = v.get("thread") {
+                                                                                    thread.set(Some(t.clone()));
+                                                                                }
+                                                                                text.set(String::new());
+                                                                                pending_attachment.set(None);
+                                                                                err.set(None);
                                                                             }
-                                                                            text.set(String::new());
-                                                                            pending_attachment.set(None);
-                                                                            err.set(None);
+                                                                            Err(e) => err.set(Some(e)),
                                                                         }
-                                                                        Err(e) => err.set(Some(e)),
-                                                                    }
-                                                                });
-                                                            },
-                                                            span {
-                                                                class: if active {
-                                                                    "h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400"
-                                                                } else {
-                                                                    "h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground/50"
+                                                                    });
                                                                 },
+                                                                span {
+                                                                    class: if active {
+                                                                        "h-1.5 w-1.5 shrink-0 rounded-full bg-sky-400"
+                                                                    } else {
+                                                                        "h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground/50"
+                                                                    },
+                                                                }
+                                                                span { class: "min-w-0 flex-1 truncate", "{title}" }
                                                             }
-                                                            span { class: "min-w-0 flex-1 truncate", "{title}" }
                                                             if !rel.is_empty() {
-                                                                span { class: "shrink-0 text-[11px] text-muted-foreground", "{rel}" }
+                                                                span {
+                                                                    class: "shrink-0 text-[11px] text-muted-foreground group-hover:hidden",
+                                                                    "{rel}"
+                                                                }
+                                                            }
+                                                            button {
+                                                                r#type: "button",
+                                                                class: "hidden h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-destructive/15 hover:text-destructive group-hover:inline-flex",
+                                                                title: "Delete chat",
+                                                                onclick: move |e| {
+                                                                    e.stop_propagation();
+                                                                    let id = del_id.clone();
+                                                                    let wf = wf_for_del.clone();
+                                                                    spawn(async move {
+                                                                        match crate::api::delete_json(&format!("/api/threads/{id}")).await {
+                                                                            Ok(_) => {
+                                                                                err.set(None);
+                                                                                match crate::api::get_json("/api/threads").await {
+                                                                                    Ok(hist) => {
+                                                                                        let list = hist
+                                                                                            .get("threads")
+                                                                                            .and_then(|x| x.as_array())
+                                                                                            .cloned()
+                                                                                            .unwrap_or_default();
+                                                                                        history.set(list.clone());
+                                                                                        if was_active {
+                                                                                            if let Some(next) = list.first() {
+                                                                                                let next_id = json_id(next);
+                                                                                                if !next_id.is_empty() {
+                                                                                                    match crate::api::get_json(&format!("/api/threads/{next_id}")).await {
+                                                                                                        Ok(v) => {
+                                                                                                            if let Some(t) = v.get("thread") {
+                                                                                                                thread.set(Some(t.clone()));
+                                                                                                            }
+                                                                                                            text.set(String::new());
+                                                                                                            pending_attachment.set(None);
+                                                                                                        }
+                                                                                                        Err(e) => err.set(Some(e)),
+                                                                                                    }
+                                                                                                    return;
+                                                                                                }
+                                                                                            }
+                                                                                            let body = if wf.is_empty() {
+                                                                                                serde_json::json!({})
+                                                                                            } else {
+                                                                                                serde_json::json!({ "workflowId": wf })
+                                                                                            };
+                                                                                            match crate::api::post_json("/api/threads", body).await {
+                                                                                                Ok(created) => {
+                                                                                                    if let Some(t) = created.get("thread") {
+                                                                                                        thread.set(Some(t.clone()));
+                                                                                                    }
+                                                                                                    text.set(String::new());
+                                                                                                    pending_attachment.set(None);
+                                                                                                    if let Ok(h) = crate::api::get_json("/api/threads").await {
+                                                                                                        history.set(
+                                                                                                            h.get("threads")
+                                                                                                                .and_then(|x| x.as_array())
+                                                                                                                .cloned()
+                                                                                                                .unwrap_or_default(),
+                                                                                                        );
+                                                                                                    }
+                                                                                                }
+                                                                                                Err(e) => err.set(Some(e)),
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                    Err(e) => err.set(Some(e)),
+                                                                                }
+                                                                            }
+                                                                            Err(e) => err.set(Some(e)),
+                                                                        }
+                                                                    });
+                                                                },
+                                                                Trash2 { class: Some("h-3.5 w-3.5".into()) }
                                                             }
                                                         }
                                                     }
@@ -564,8 +645,8 @@ pub fn ChatPanel(
                             }
                             }
                         }
-                        ResizableHandle { handle_index: 0, container_px: 720.0 }
                     }
+                    ResizableHandle { handle_index: 0, with_handle: true }
                 }
 
                 ResizablePanel {

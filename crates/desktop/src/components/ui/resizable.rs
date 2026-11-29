@@ -323,8 +323,8 @@ pub fn ResizableHandle(
 
     let (track, grip) = match orient {
         ResizableOrientation::Horizontal => (
-            "group relative z-20 flex w-2 shrink-0 cursor-col-resize items-center justify-center bg-border/60 hover:bg-[var(--brand)]/50 active:bg-[var(--brand)]/70",
-            "h-8 w-1 rounded-full bg-muted-foreground/50 group-hover:bg-[var(--brand)]",
+            "group relative z-20 flex w-2.5 shrink-0 cursor-col-resize items-center justify-center bg-border/70 hover:bg-[var(--brand)]/50 active:bg-[var(--brand)]/70",
+            "h-10 w-1 rounded-full bg-muted-foreground/60 group-hover:bg-[var(--brand)]",
         ),
         ResizableOrientation::Vertical => (
             "group relative z-30 -my-0.5 flex h-3 shrink-0 cursor-row-resize items-center justify-center bg-border hover:bg-[var(--brand)]/50 active:bg-[var(--brand)]/70",

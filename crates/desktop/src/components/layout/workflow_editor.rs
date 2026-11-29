@@ -822,6 +822,63 @@ fn editor_main(
     }
 }
 
+#[component]
+fn AgentDrawer(
+    workflow_id: String,
+    #[props(default)] on_reload: Option<EventHandler<()>>,
+    on_close: EventHandler<()>,
+) -> Element {
+    let mut width_px = use_signal(|| 576.0_f64);
+    let mut drag = use_signal(|| None::<(f64, f64)>);
+
+    rsx! {
+        aside {
+            class: "absolute inset-y-0 right-0 z-20 flex flex-col border-l bg-card shadow-xl",
+            style: "width: {width_px().clamp(280.0, 960.0)}px; max-width: 100%;",
+            div {
+                class: "group absolute inset-y-0 -left-1 z-30 flex w-2 cursor-col-resize items-center justify-center",
+                title: "Drag to resize",
+                role: "separator",
+                "aria-orientation": "vertical",
+                onmousedown: move |e| {
+                    e.prevent_default();
+                    e.stop_propagation();
+                    drag.set(Some((e.client_coordinates().x, width_px())));
+                },
+                div {
+                    class: "h-full w-0.5 bg-border group-hover:bg-[var(--brand)]/70 group-active:bg-[var(--brand)]"
+                }
+            }
+            ChatPanel {
+                compact: true,
+                workflow_id: Some(workflow_id.clone()),
+                on_workflow_changed: on_reload,
+                on_close,
+            }
+        }
+        if drag().is_some() {
+            div {
+                class: "fixed inset-0 z-[400] cursor-col-resize",
+                style: "touch-action:none;",
+                onmousemove: move |e| {
+                    let Some((start_x, start_w)) = drag() else { return };
+                    // Left edge: drag left → wider, drag right → narrower.
+                    let next = (start_w + (start_x - e.client_coordinates().x)).clamp(280.0, 960.0);
+                    width_px.set(next);
+                },
+                onmouseup: move |_| drag.set(None),
+                onpointerup: move |_| drag.set(None),
+                onpointercancel: move |_| drag.set(None),
+                onkeydown: move |e| {
+                    if e.key() == Key::Escape {
+                        drag.set(None);
+                    }
+                },
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn editor_canvas_stack(
     mut agent_open: Signal<bool>,
@@ -870,13 +927,10 @@ fn editor_canvas_stack(
             }
 
             if agent_open() {
-                aside { class: "absolute inset-y-0 right-0 z-20 flex w-[min(100%,36rem)] flex-col border-l bg-card shadow-xl",
-                    ChatPanel {
-                        compact: true,
-                        workflow_id: Some(workflow_id.clone()),
-                        on_workflow_changed: on_reload,
-                        on_close: move |_| agent_open.set(false),
-                    }
+                AgentDrawer {
+                    workflow_id: workflow_id.clone(),
+                    on_reload,
+                    on_close: move |_| agent_open.set(false),
                 }
             }
 

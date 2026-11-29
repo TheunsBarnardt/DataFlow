@@ -123,6 +123,11 @@ pub async fn replace_thread(db: &Db, id: &str, mut thread: ThreadDoc) -> Result<
     Ok(res.map(|_| thread))
 }
 
+pub async fn delete_thread(db: &Db, id: &str) -> Result<bool> {
+    let res = db.threads.delete_one(id_filter(id)).await?;
+    Ok(res.deleted_count > 0)
+}
+
 pub fn new_message(role: impl Into<String>, content: impl Into<String>) -> ThreadMessage {
     ThreadMessage {
         id: uuid::Uuid::new_v4().to_string(),

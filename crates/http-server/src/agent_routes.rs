@@ -15,8 +15,8 @@ pub fn router() -> Router<HttpState> {
     Router::new()
         .route("/api/threads", get(list_threads).post(create_thread))
         .route("/api/v1/threads", get(list_threads).post(create_thread))
-        .route("/api/threads/{id}", get(get_thread))
-        .route("/api/v1/threads/{id}", get(get_thread))
+        .route("/api/threads/{id}", get(get_thread).delete(delete_thread))
+        .route("/api/v1/threads/{id}", get(get_thread).delete(delete_thread))
         .route("/api/threads/{id}/messages", post(post_message))
         .route("/api/v1/threads/{id}/messages", post(post_message))
 }
@@ -79,6 +79,22 @@ async fn get_thread(
     match state.app.get_thread(&id).await {
         Ok(Some(thread)) => Json(json!({ "thread": thread_json(&thread) })).into_response(),
         Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "not found" })),
+        )
+            .into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+async fn delete_thread(
+    State(state): State<HttpState>,
+    _user: AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    match state.app.delete_thread(&id).await {
+        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(false) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "not found" })),
         )

@@ -456,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-app"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "anyhow",
  "botflow-application-services",
@@ -475,7 +475,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-application-services"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "anyhow",
  "botflow-events",
@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-desktop"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "anyhow",
  "arboard",
@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-events"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "botflow-workflow-model",
  "chrono",
@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-http-server"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "anyhow",
  "axum",
@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-integrations"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -585,7 +585,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-node-api"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-nodes-core"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "async-trait",
  "botflow-node-api",
@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-runtime-core"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "botflow-events",
  "botflow-node-api",
@@ -635,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-runtime-scheduler"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "anyhow",
  "botflow-events",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-security"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-storage"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "anyhow",
  "botflow-workflow-model",
@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-worker"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "anyhow",
  "botflow-application-services",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-workflow-model"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "chrono",
  "serde",
@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-workflow-validation"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "botflow-node-api",
  "botflow-workflow-model",

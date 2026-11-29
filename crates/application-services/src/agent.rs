@@ -514,6 +514,10 @@ impl AppState {
         storage::insert_thread(&self.db, thread).await
     }
 
+    pub async fn delete_thread(&self, id: &str) -> Result<bool> {
+        storage::delete_thread(&self.db, id).await
+    }
+
     pub async fn post_thread_message(
         &self,
         thread_id: &str,
