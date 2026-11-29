@@ -173,25 +173,37 @@ fn apply_local_overlay(mut user: Value) -> Value {
 
 const LOCAL_USER_ID: &str = "local";
 
+/// Keep legacy `role` in sync with `instanceRoleIds[0]` for UI consumers.
+fn normalize_me_user(mut u: Value) -> Value {
+    let primary = botflow_storage::principal_instance_role_ids(&u)
+        .into_iter()
+        .next();
+    if let Some(role) = primary {
+        u["role"] = json!(role);
+    }
+    u
+}
+
 async fn resolve_me_user(state: &HttpState, user: &AuthUser) -> Value {
     if state.auth_disabled {
         if let Ok(Some(u)) = botflow_storage::find_user_by_id(&state.app.db, LOCAL_USER_ID).await {
-            return apply_local_overlay(u);
+            return apply_local_overlay(normalize_me_user(u));
         }
-        return apply_local_overlay(default_local_user());
+        return apply_local_overlay(normalize_me_user(default_local_user()));
     }
     if let Ok(Some(u)) = botflow_storage::find_user_by_identity(&state.app.db, &user.sub).await {
-        return u;
+        return normalize_me_user(u);
     }
-    json!({
+    normalize_me_user(json!({
         "id": user.sub,
         "name": user.sub,
         "email": format!("{}@botflow", user.sub),
         "username": user.sub,
         "role": user.role,
+        "instanceRoleIds": [user.role],
         "companyName": "",
         "status": "active",
-    })
+    }))
 }
 
 async fn me(State(state): State<HttpState>, user: AuthUser) -> Response {
@@ -814,7 +826,11 @@ async fn issue_user_session(
         .get("role")
         .and_then(|v| v.as_str())
         .unwrap_or(role);
-    let token = match state.jwt.issue(principal_id, primary_role) {
+    let sub = auth
+        .get("sub")
+        .and_then(|v| v.as_str())
+        .unwrap_or(principal_id);
+    let token = match state.jwt.issue(sub, primary_role) {
         Ok(t) => t,
         Err(e) => {
             return (
@@ -826,7 +842,7 @@ async fn issue_user_session(
     };
     let refresh = botflow_storage::new_refresh_token();
     let exp = chrono::Utc::now() + chrono::Duration::days(30);
-    let _ = botflow_storage::store_refresh_token(&state.app.db, principal_id, &refresh, exp).await;
+    let _ = botflow_storage::store_refresh_token(&state.app.db, sub, &refresh, exp).await;
     Json(json!({
         "token": token,
         "accessToken": token,
@@ -858,12 +874,20 @@ async fn login(State(state): State<HttpState>, Json(body): Json<LoginReq>) -> Re
             let stored = raw.get_str("password").unwrap_or("");
             let expected = botflow_storage::hash_local_password(&body.password);
             if stored == expected {
-                let role = u.get("role").and_then(|v| v.as_str()).unwrap_or("editor");
+                let role = botflow_storage::principal_instance_role_ids(&u)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| {
+                        u.get("role")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("editor")
+                            .to_string()
+                    });
                 let sub = u
                     .get("id")
                     .and_then(|v| v.as_str())
                     .unwrap_or(body.username.trim());
-                return issue_user_session(&state, sub, role, for_studio).await;
+                return issue_user_session(&state, sub, &role, for_studio).await;
             }
         }
     }
@@ -876,6 +900,26 @@ async fn login(State(state): State<HttpState>, Json(body): Json<LoginReq>) -> Re
             Json(json!({ "error": "invalid credentials" })),
         )
             .into_response();
+    }
+    // Env bootstrap: if a matching user already exists, use their document id/role
+    // so JWT sub + sidebar role match /api/me (not a synthetic "editor").
+    if let Ok(Some(u)) =
+        botflow_storage::find_user_by_identity(&state.app.db, body.username.trim()).await
+    {
+        let role = botflow_storage::principal_instance_role_ids(&u)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| {
+                u.get("role")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("admin")
+                    .to_string()
+            });
+        let sub = u
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(body.username.trim());
+        return issue_user_session(&state, sub, &role, for_studio).await;
     }
     issue_user_session(&state, &body.username, "admin", for_studio).await
 }
@@ -894,13 +938,34 @@ async fn refresh_token(State(state): State<HttpState>, Json(body): Json<RefreshR
         )
             .into_response();
     };
-    let role = botflow_storage::find_user_by_id(&state.app.db, &principal_id)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|u| u.get("role").and_then(|v| v.as_str()).map(str::to_string))
-        .unwrap_or_else(|| "editor".into());
-    issue_user_session(&state, &principal_id, &role, for_studio).await
+    // Resolve by id, then username/email (legacy env-bootstrap tokens used username as sub).
+    let user = match botflow_storage::find_user_by_id(&state.app.db, &principal_id).await {
+        Ok(Some(u)) => Some(u),
+        _ => botflow_storage::find_user_by_identity(&state.app.db, &principal_id)
+            .await
+            .ok()
+            .flatten(),
+    };
+    let (sub, role) = if let Some(u) = user {
+        let role = botflow_storage::principal_instance_role_ids(&u)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| {
+                u.get("role")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("editor")
+                    .to_string()
+            });
+        let sub = u
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or(principal_id.as_str())
+            .to_string();
+        (sub, role)
+    } else {
+        (principal_id.clone(), "editor".into())
+    };
+    issue_user_session(&state, &sub, &role, for_studio).await
 }
 
 async fn list_project_access_types() -> Json<Value> {

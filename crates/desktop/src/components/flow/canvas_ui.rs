@@ -506,10 +506,10 @@ pub fn FlowCanvas(
                 "settings": doc.get("settings"),
             }
         });
-        let text = payload.to_string().replace('`', "\\`").replace('\\', "\\\\");
-        let _ = document::eval(&format!(
-            "navigator.clipboard.writeText(`{text}`).catch(()=>{{}})"
-        ));
+        let text = payload.to_string();
+        if !crate::clipboard::copy_text(&text) {
+            return;
+        }
         if let Some(cb) = &on_toast {
             cb.call("Node copied".into());
         }

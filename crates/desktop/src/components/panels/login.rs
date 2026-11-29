@@ -67,6 +67,7 @@ pub fn LoginPage(on_logged_in: EventHandler<(String, String)>) -> Element {
                                     }
                                     let role = res
                                         .get("role")
+                                        .or_else(|| res.pointer("/auth/role"))
                                         .and_then(|v| v.as_str())
                                         .unwrap_or("admin")
                                         .to_string();

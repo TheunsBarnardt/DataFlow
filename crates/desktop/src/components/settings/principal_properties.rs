@@ -8,17 +8,6 @@ use crate::components::ui::{
     DataTableHead, DataTableHeader, DataTableRow, Input, Label, Select, SelectOption, Switch,
 };
 
-fn escape_js_template(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('`', "\\`").replace('$', "\\$")
-}
-
-fn copy_to_clipboard(text: &str) {
-    let escaped = escape_js_template(text);
-    let _ = document::eval(&format!(
-        "navigator.clipboard.writeText(`{escaped}`).catch(()=>{{}})"
-    ));
-}
-
 /// Seconds for API client expiry presets (never = empty / omit).
 pub const EXPIRES_WEEK_SECS: &str = "604800"; // 7 days
 pub const EXPIRES_MONTH_SECS: &str = "2592000"; // 30 days
@@ -43,7 +32,9 @@ fn CopyableValue(label: String, value: String) -> Element {
                     class: Some("h-8 w-8 shrink-0".into()),
                     title: Some("Copy".into()),
                     onclick: move |_| {
-                        copy_to_clipboard(&value);
+                        if !crate::clipboard::copy_text(&value) {
+                            return;
+                        }
                         copied.set(true);
                         spawn(async move {
                             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
@@ -179,6 +170,34 @@ const ACCESS_TYPES: &[(&str, &str)] = &[
     ("owner", "Full invoke plus manage project settings"),
 ];
 
+/// Hierarchy rank: higher fully includes lower (owner > writer > reader > public).
+fn access_type_rank(id: &str) -> Option<u8> {
+    match id {
+        "public" => Some(0),
+        "reader" => Some(1),
+        "writer" => Some(2),
+        "owner" => Some(3),
+        _ => None,
+    }
+}
+
+/// Access types fully covered by a higher type currently selected.
+fn implied_access_types(selected: &[String]) -> std::collections::HashSet<String> {
+    let mut implied = std::collections::HashSet::new();
+    for (tid, _) in ACCESS_TYPES {
+        let Some(rank) = access_type_rank(tid) else {
+            continue;
+        };
+        let covered_by_higher = selected.iter().any(|s| {
+            access_type_rank(s).is_some_and(|sr| sr > rank)
+        });
+        if covered_by_higher {
+            implied.insert((*tid).to_string());
+        }
+    }
+    implied
+}
+
 #[component]
 pub fn PropertiesSidebar(
     page: PropertiesPage,
@@ -215,7 +234,7 @@ pub fn MappingPage(
     projects: Vec<ProjectRow>,
     endpoints: Vec<EndpointRow>,
     flows: Vec<FlowRow>,
-    mappings: Signal<Vec<ProjectMappingDraft>>,
+    mut mappings: Signal<Vec<ProjectMappingDraft>>,
 ) -> Element {
     let mut selected = use_signal(|| {
         projects
@@ -362,48 +381,68 @@ pub fn MappingPage(
                 Label { class: Some("mb-2 block text-xs font-medium".into()),
                     "Access type membership for: {selected_label}"
                 }
-                div { class: "grid max-h-36 grid-cols-2 gap-1 overflow-y-auto sm:grid-cols-4",
-                    for (tid, desc) in ACCESS_TYPES {
-                        {
-                            let tid_s = (*tid).to_string();
-                            let desc_s = (*desc).to_string();
-                            let checked = access.iter().any(|t| t == &tid_s);
-                            let disabled = !is_mapped || selected_id.is_empty();
-                            let sid = selected_id.clone();
-                            let tid_handler = tid_s.clone();
-                            rsx! {
-                                label { class: if disabled {
-                                    "flex cursor-not-allowed items-start gap-2 rounded px-1 py-1 opacity-50"
-                                } else {
-                                    "flex cursor-pointer items-start gap-2 rounded px-1 py-1 hover:bg-muted/40"
-                                },
-                                    Checkbox {
-                                        checked,
-                                        disabled: disabled,
-                                        aria_label: tid_s.clone(),
-                                        on_checked_change: move |next| {
-                                            if disabled { return; }
-                                            let id = sid.clone();
-                                            let t = tid_handler.clone();
-                                            mappings.with_mut(|list| {
-                                                if let Some(m) = list.iter_mut().find(|m| m.project_id == id) {
-                                                    if next {
-                                                        if !m.access_types.iter().any(|x| x == &t) {
-                                                            m.access_types.push(t);
+                p { class: "mb-2 text-[11px] text-muted-foreground",
+                    "Higher types include lower ones (owner ⊃ writer ⊃ reader ⊃ public)."
+                }
+                {
+                    let implied = implied_access_types(&access);
+                    rsx! {
+                        div { class: "grid max-h-36 grid-cols-2 gap-1 overflow-y-auto sm:grid-cols-4",
+                            for (tid, desc) in ACCESS_TYPES {
+                                {
+                                    let tid_s = (*tid).to_string();
+                                    let desc_s = (*desc).to_string();
+                                    let is_implied = implied.contains(&tid_s);
+                                    let checked = access.iter().any(|t| t == &tid_s) || is_implied;
+                                    let base_disabled = !is_mapped || selected_id.is_empty();
+                                    let disabled = base_disabled || is_implied;
+                                    let sid = selected_id.clone();
+                                    let tid_handler = tid_s.clone();
+                                    rsx! {
+                                        label { class: if disabled {
+                                            "flex cursor-not-allowed items-start gap-2 rounded px-1 py-1 opacity-50"
+                                        } else {
+                                            "flex cursor-pointer items-start gap-2 rounded px-1 py-1 hover:bg-muted/40"
+                                        },
+                                            Checkbox {
+                                                checked,
+                                                disabled: disabled,
+                                                aria_label: tid_s.clone(),
+                                                title: if is_implied {
+                                                    Some("Included by a higher access type".into())
+                                                } else {
+                                                    None
+                                                },
+                                                on_checked_change: move |next| {
+                                                    if disabled { return; }
+                                                    let id = sid.clone();
+                                                    let t = tid_handler.clone();
+                                                    mappings.with_mut(|list| {
+                                                        if let Some(m) = list.iter_mut().find(|m| m.project_id == id) {
+                                                            if next {
+                                                                if !m.access_types.iter().any(|x| x == &t) {
+                                                                    m.access_types.push(t);
+                                                                }
+                                                            } else {
+                                                                m.access_types.retain(|x| x != &t);
+                                                                if !m.access_types.iter().any(|x| x == "public") {
+                                                                    m.access_types.insert(0, "public".into());
+                                                                }
+                                                            }
                                                         }
-                                                    } else {
-                                                        m.access_types.retain(|x| x != &t);
-                                                        if !m.access_types.iter().any(|x| x == "public") {
-                                                            m.access_types.insert(0, "public".into());
-                                                        }
+                                                    });
+                                                },
+                                            }
+                                            span { class: "text-sm",
+                                                span { class: "block font-medium", "{tid_s}" }
+                                                span { class: "block text-[11px] text-muted-foreground", "{desc_s}" }
+                                                if is_implied {
+                                                    span { class: "block text-[11px] text-muted-foreground italic",
+                                                        "Included by a higher type"
                                                     }
                                                 }
-                                            });
-                                        },
-                                    }
-                                    span { class: "text-sm",
-                                        span { class: "block font-medium", "{tid_s}" }
-                                        span { class: "block text-[11px] text-muted-foreground", "{desc_s}" }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -430,11 +469,11 @@ pub fn MappingPage(
                                 let all_ids: Vec<String> =
                                     eps_for_sel.iter().map(|e| e.id.clone()).collect();
                                 rsx! {
-                                    label { class: "sticky top-0 z-10 -mx-2 mb-0.5 flex items-center gap-2 border-b bg-background px-3 py-1.5 text-sm",
+                                    label { class: "sticky top-0 z-10 mb-0.5 flex items-center gap-2 border-b bg-background px-1 py-1.5 text-sm",
                                         Checkbox {
                                             checked: all_eps_checked,
                                             disabled: disabled,
-                                            aria_label: "Check all API calls".into(),
+                                            aria_label: "Check all API calls".to_string(),
                                             on_checked_change: move |next| {
                                                 if disabled { return; }
                                                 let id = sid.clone();
@@ -510,11 +549,11 @@ pub fn MappingPage(
                                 let all_ids: Vec<String> =
                                     flows_for_sel.iter().map(|f| f.id.clone()).collect();
                                 rsx! {
-                                    label { class: "sticky top-0 z-10 -mx-2 mb-0.5 flex items-center gap-2 border-b bg-background px-3 py-1.5 text-sm",
+                                    label { class: "sticky top-0 z-10 mb-0.5 flex items-center gap-2 border-b bg-background px-1 py-1.5 text-sm",
                                         Checkbox {
                                             checked: all_flows_checked,
                                             disabled: disabled,
-                                            aria_label: "Check all flows".into(),
+                                            aria_label: "Check all flows".to_string(),
                                             on_checked_change: move |next| {
                                                 if disabled { return; }
                                                 let id = sid.clone();
@@ -578,15 +617,66 @@ pub fn MappingPage(
     }
 }
 
+/// Permissions listed on a role document from the catalog.
+fn role_permissions(role: &serde_json::Value) -> std::collections::HashSet<String> {
+    role.get("permissions")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| p.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// True when `higher` already includes every permission of `lower` (strict cover).
+fn role_covers(
+    higher: &std::collections::HashSet<String>,
+    lower: &std::collections::HashSet<String>,
+) -> bool {
+    !lower.is_empty() && lower.is_subset(higher) && higher.len() > lower.len()
+}
+
+/// Role ids whose permissions are fully covered by at least one currently selected role.
+fn implied_role_ids(
+    catalog: &[serde_json::Value],
+    selected: &[String],
+) -> std::collections::HashSet<String> {
+    let perms: Vec<(String, std::collections::HashSet<String>)> = catalog
+        .iter()
+        .filter_map(|r| {
+            let id = r.get("id")?.as_str()?.to_string();
+            Some((id, role_permissions(r)))
+        })
+        .collect();
+
+    let mut implied = std::collections::HashSet::new();
+    for (oid, op) in &perms {
+        let covered_by_other = selected.iter().any(|sid| {
+            sid != oid
+                && perms
+                    .iter()
+                    .find(|(id, _)| id == sid)
+                    .is_some_and(|(_, sp)| role_covers(sp, op))
+        });
+        if covered_by_other {
+            implied.insert(oid.clone());
+        }
+    }
+    implied
+}
+
 #[component]
 pub fn InstanceRolesPage(
     catalog: Vec<serde_json::Value>,
-    selected: Signal<Vec<String>>,
+    mut selected: Signal<Vec<String>>,
 ) -> Element {
+    let implied = implied_role_ids(&catalog, &selected());
+
     rsx! {
         div { class: "space-y-2 p-4",
             p { class: "text-sm text-muted-foreground",
-                "Instance role is used to grant studio-wide privileges (like SQL Server roles)."
+                "Instance role is used to grant studio-wide privileges (like SQL Server roles). Higher roles auto-include lower ones."
             }
             div { class: "max-h-80 space-y-1 overflow-y-auto rounded-md border p-2",
                 for role in catalog {
@@ -594,14 +684,29 @@ pub fn InstanceRolesPage(
                         let id = role.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                         let name = role.get("name").and_then(|v| v.as_str()).unwrap_or(&id).to_string();
                         let desc = role.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let checked = selected().iter().any(|x| x == &id);
+                        let is_implied = implied.contains(&id);
+                        let checked = selected().iter().any(|x| x == &id) || is_implied;
                         let id_t = id.clone();
+                        let label_class = if is_implied {
+                            "flex cursor-default items-start gap-2 rounded px-2 py-2 opacity-60"
+                        } else {
+                            "flex cursor-pointer items-start gap-2 rounded px-2 py-2 hover:bg-muted/40"
+                        };
                         rsx! {
-                            label { class: "flex cursor-pointer items-start gap-2 rounded px-2 py-2 hover:bg-muted/40",
+                            label { class: "{label_class}",
                                 Checkbox {
                                     checked,
+                                    disabled: is_implied,
                                     aria_label: name.clone(),
+                                    title: if is_implied {
+                                        Some("Included by a higher role you already selected".into())
+                                    } else {
+                                        None
+                                    },
                                     on_checked_change: move |next| {
+                                        if is_implied {
+                                            return;
+                                        }
                                         selected.with_mut(|ids| {
                                             if next {
                                                 if !ids.iter().any(|x| x == &id_t) {
@@ -618,6 +723,11 @@ pub fn InstanceRolesPage(
                                     code { class: "text-[11px] text-muted-foreground", "{id}" }
                                     if !desc.is_empty() {
                                         span { class: "mt-0.5 block text-xs text-muted-foreground", "{desc}" }
+                                    }
+                                    if is_implied {
+                                        span { class: "mt-0.5 block text-[11px] text-muted-foreground italic",
+                                            "Included by a higher role"
+                                        }
                                     }
                                 }
                             }

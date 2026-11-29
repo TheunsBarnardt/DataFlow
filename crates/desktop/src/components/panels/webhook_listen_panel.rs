@@ -67,10 +67,6 @@ fn sample_preview_json(sample: &WebhookSample) -> String {
     serde_json::to_string_pretty(&v).unwrap_or_default()
 }
 
-fn escape_js_template(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('`', "\\`")
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UrlMode {
     Test,
@@ -181,10 +177,9 @@ pub fn WebhookListenPanel(
                             if url_copy.is_empty() {
                                 return;
                             }
-                            let escaped = escape_js_template(&url_copy);
-                            let _ = document::eval(&format!(
-                                "navigator.clipboard.writeText(`{escaped}`).catch(()=>{{}})"
-                            ));
+                            if !crate::clipboard::copy_text(&url_copy) {
+                                return;
+                            }
                             copied.set(true);
                             if let Some(t) = toast {
                                 t.call("URL copied".into());

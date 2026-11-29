@@ -96,15 +96,23 @@ pub fn App() -> Element {
                     role: "admin".into(),
                 }));
             } else if let Ok(me) = crate::api::get_json("/api/me").await {
-                let name = me
+                // /api/me returns { user: { username, role, ... } }
+                let u = me.get("user").unwrap_or(&me);
+                let name = u
                     .get("username")
-                    .or_else(|| me.get("name"))
+                    .or_else(|| u.get("name"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("user")
                     .to_string();
-                let role = me
+                let role = u
                     .get("role")
                     .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        u.get("instanceRoleIds")
+                            .and_then(|v| v.as_array())
+                            .and_then(|a| a.first())
+                            .and_then(|v| v.as_str())
+                    })
                     .unwrap_or("user")
                     .to_string();
                 session.set(Some(SessionUser { name, role }));

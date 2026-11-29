@@ -8,8 +8,8 @@ use mongodb::bson::{doc, Document};
 use serde_json::{json, Value};
 
 use crate::{
-    botflow_db, document_to_json, find_user_by_id, get_role, list_api_projects, list_roles,
-    permissions_for_role, update_user_by_id, users_coll, Db,
+    botflow_db, document_to_json, find_user_by_id, find_user_by_identity, get_role,
+    list_api_projects, list_roles, permissions_for_role, update_user_by_id, users_coll, Db,
 };
 
 const MIGRATION_FLAG: &str = "principals_v1";
@@ -505,20 +505,42 @@ async fn patch_builtin_role_permissions(db: &Db) -> Result<()> {
 }
 
 /// Build auth context for any principal (user id or loaded doc).
+///
+/// Resolves by id first, then by username/email so JWT `sub` values that are
+/// usernames (env bootstrap) still match the stored user document.
+/// When no principal exists, returns empty roles so `build_auth_context` can
+/// apply the JWT role claim (e.g. env admin → admin, not a synthetic editor).
 pub async fn build_principal_auth_context(db: &Db, principal_id: &str) -> Result<Value> {
-    let user = find_user_by_id(db, principal_id).await?;
-    let principal = match &user {
-        Some(u) => u.clone(),
-        None => json!({
-            "id": principal_id,
+    let user = match find_user_by_id(db, principal_id).await? {
+        Some(u) => Some(u),
+        None => find_user_by_identity(db, principal_id).await?,
+    };
+    let Some(principal) = user else {
+        let links = crate::list_linked_identities(db, Some(principal_id)).await?;
+        return Ok(json!({
+            "sub": principal_id,
             "kind": "user",
-            "role": "editor",
-            "instanceRoleIds": ["editor"],
+            "role": "",
+            "instanceRoleIds": [],
+            "permissions": [],
+            "projectMappings": [],
+            "apiAccess": {},
             "status": "active",
             "connect": "grant",
-            "projectMappings": [],
-        }),
+            "companyId": "",
+            "companyIds": [],
+            "companyName": "",
+            "linkedIdentities": links,
+            "studioAccess": false,
+            "auditViewAll": false,
+        }));
     };
+    // Prefer stable document id as sub when lookup was by username/email.
+    let sub = principal
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or(principal_id)
+        .to_string();
     let role_ids = principal_instance_role_ids(&principal);
     let primary_role = role_ids.first().cloned().unwrap_or_else(|| "editor".into());
     let permissions = permissions_for_principal(db, &principal).await?;
@@ -528,9 +550,9 @@ pub async fn build_principal_auth_context(db: &Db, principal_id: &str) -> Result
     } else {
         project_mappings_to_api_access(&mappings)
     };
-    let links = crate::list_linked_identities(db, Some(principal_id)).await?;
+    let links = crate::list_linked_identities(db, Some(&sub)).await?;
     Ok(json!({
-        "sub": principal_id,
+        "sub": sub,
         "kind": principal.get("kind").and_then(|v| v.as_str()).unwrap_or("user"),
         "role": primary_role,
         "instanceRoleIds": role_ids,

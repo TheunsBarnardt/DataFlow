@@ -318,6 +318,8 @@ pub fn DataFlowApiPanel() -> Element {
                             )
                             .await;
                         }
+                        // First OK after create: show General so one-time credentials are visible.
+                        page.set(PropertiesPage::General);
                         // Stay open so the user can copy one-time credentials.
                     } else {
                         editor_open.set(false);
