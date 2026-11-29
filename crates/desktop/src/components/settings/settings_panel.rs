@@ -3,8 +3,10 @@ use dioxus::prelude::*;
 use super::assistant_panel::AssistantPanel;
 use super::authentication_panel::AuthenticationPanel;
 use super::companies_panel::CompaniesPanel;
+use super::context_panel::ContextPanel;
 use super::cutover_panel::CutoverPanel;
 use super::dataflow_api_panel::DataFlowApiPanel;
+use super::mcp_panel::McpPanel;
 use super::profile_panel::ProfilePanel;
 use super::roles_panel::RolesPanel;
 use super::settings_nav::SettingsPageId;
@@ -48,20 +50,14 @@ pub fn SettingsPanel(
             } else if page == SettingsPageId::Cutover && is_admin {
                 CutoverPanel {}
             } else if page == SettingsPageId::Mcp {
-                StubPage {
-                    title: "Instance-level MCP",
-                    description: "Expose BotFlow tools over MCP for agents and IDE clients.",
-                }
+                McpPanel {}
             } else if page == SettingsPageId::Assistant
                 || page == SettingsPageId::Agents
                 || page == SettingsPageId::Chat
             {
                 AssistantPanel {}
             } else if page == SettingsPageId::Context {
-                StubPage {
-                    title: "Context",
-                    description: "Preview controls for shared agent context.",
-                }
+                ContextPanel {}
             } else if page == SettingsPageId::Api {
                 DataFlowApiPanel {}
             } else if page == SettingsPageId::Policies {

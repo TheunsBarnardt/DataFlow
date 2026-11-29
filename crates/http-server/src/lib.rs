@@ -1,6 +1,8 @@
 mod agent_routes;
 mod auth;
+mod context_routes;
 mod insights;
+mod mcp_routes;
 mod platform_auth_routes;
 mod public_apis;
 mod routes;
@@ -44,6 +46,8 @@ pub fn build_router(state: AppState, cfg: &HttpConfig) -> Router {
                 header::CONTENT_TYPE,
                 header::ACCEPT,
                 header::HeaderName::from_static("x-api-key"),
+                header::HeaderName::from_static("mcp-session-id"),
+                header::HeaderName::from_static("mcp-protocol-version"),
             ])
     } else {
         let origins: Vec<HeaderValue> = cfg
@@ -66,6 +70,8 @@ pub fn build_router(state: AppState, cfg: &HttpConfig) -> Router {
                 header::CONTENT_TYPE,
                 header::ACCEPT,
                 header::HeaderName::from_static("x-api-key"),
+                header::HeaderName::from_static("mcp-session-id"),
+                header::HeaderName::from_static("mcp-protocol-version"),
             ])
             .allow_credentials(true)
     };

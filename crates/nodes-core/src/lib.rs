@@ -8,6 +8,7 @@ mod files_extra;
 mod http;
 mod logic;
 mod microsoft;
+mod runtime_ready;
 mod triggers;
 mod triggers_extra;
 mod wait;
@@ -15,6 +16,7 @@ mod wait;
 use botflow_node_api::NodeRegistry;
 
 pub use catalog::{register_all_nodes, ALL_NODE_SPECS};
+pub use runtime_ready::{is_ai_node, is_runtime_ready, AI_NODE_TYPES, RUNTIME_READY_TYPES};
 pub use http::HttpRequestNode;
 pub use logic::{IfNode, MergeNode, SetNode};
 pub use triggers::{ManualTrigger, ScheduleTrigger, WebhookTrigger};

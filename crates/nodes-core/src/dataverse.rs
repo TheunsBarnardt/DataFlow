@@ -20,6 +20,7 @@ fn meta() -> NodeMetadata {
         description: "Query or update Dataverse / Dynamics 365 records".into(),
         version: 1,
         is_trigger: false,
+        runtime_ready: true,
         inputs: vec![PortDef {
             id: "main".into(),
             name: "Main".into(),

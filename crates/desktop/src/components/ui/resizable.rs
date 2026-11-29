@@ -112,11 +112,20 @@ pub fn ResizablePanelGroup(
     } else {
         vec![100.0 / count as f64; count]
     };
-    let sizes = use_signal(|| default_sizes);
-    let mins = use_signal(|| vec![10.0; count]);
-    let maxs = use_signal(|| vec![90.0; count]);
-    let drag = use_signal(|| None::<DragState>);
+    let mut sizes = use_signal(|| default_sizes.clone());
+    let mut mins = use_signal(|| vec![10.0; count]);
+    let mut maxs = use_signal(|| vec![90.0; count]);
+    let mut drag = use_signal(|| None::<DragState>);
     let group_id = use_hook(|| format!("bf-resize-{}", Uuid::new_v4()));
+
+    // Keep size vector in sync when panel_count changes (e.g. chat History open/close).
+    // Do this before children read sizes; length mismatch left panels at wrong flex %.
+    if sizes.peek().len() != count {
+        sizes.set(default_sizes);
+        mins.with_mut(|m| m.resize(count, 10.0));
+        maxs.with_mut(|x| x.resize(count, 90.0));
+        drag.set(None);
+    }
 
     let ctx = PanelGroupCtx {
         orientation,
@@ -194,6 +203,8 @@ pub fn ResizablePanelGroup(
             },
             {children}
             if dragging {
+                // Full-screen capture while dragging. Must never stick: clear on any
+                // pointer-up / cancel / Escape (see race fix in ResizableHandle).
                 div {
                     class: "fixed inset-0 z-[400] {cursor(orientation)}",
                     style: "touch-action:none;",
@@ -237,6 +248,22 @@ pub fn ResizablePanelGroup(
                         let mut ctx = ctx.clone();
                         move |_| ctx.drag.set(None)
                     },
+                    onpointerup: {
+                        let mut ctx = ctx.clone();
+                        move |_| ctx.drag.set(None)
+                    },
+                    onpointercancel: {
+                        let mut ctx = ctx.clone();
+                        move |_| ctx.drag.set(None)
+                    },
+                    onkeydown: {
+                        let mut ctx = ctx.clone();
+                        move |e| {
+                            if e.key() == Key::Escape {
+                                ctx.drag.set(None);
+                            }
+                        }
+                    },
                 }
             }
         }
@@ -254,17 +281,16 @@ pub fn ResizablePanel(
     let mut ctx = use_context::<PanelGroupCtx>();
     let idx = panel_index;
 
-    use_hook(move || {
-        ctx.mins.with_mut(|m| {
-            if idx < m.len() {
-                m[idx] = min_pct;
-            }
-        });
-        ctx.maxs.with_mut(|x| {
-            if idx < x.len() {
-                x[idx] = max_pct;
-            }
-        });
+    // Re-apply every render so mins/maxs survive panel_count resizes (History toggle).
+    ctx.mins.with_mut(|m| {
+        if idx < m.len() {
+            m[idx] = min_pct;
+        }
+    });
+    ctx.maxs.with_mut(|x| {
+        if idx < x.len() {
+            x[idx] = max_pct;
+        }
     });
 
     let pct = (ctx.sizes)().get(idx).copied().unwrap_or(50.0);
@@ -289,7 +315,7 @@ pub fn ResizableHandle(
     #[props(default = 640.0)]
     container_px: f64,
 ) -> Element {
-    let ctx = use_context::<PanelGroupCtx>();
+    let mut ctx = use_context::<PanelGroupCtx>();
     let idx = handle_index;
     let orient = ctx.orientation;
     let group_id = ctx.group_id.clone();
@@ -327,17 +353,30 @@ pub fn ResizableHandle(
                         (50.0, 50.0)
                     }
                 });
+                // Start drag synchronously. Previously we awaited measure first; if
+                // mouseup fired during that gap, drag was set afterward with no
+                // matching mouseup → stuck z-[400] overlay blocked the whole UI
+                // (including Agent chat input).
+                ctx.drag.set(Some(DragState {
+                    handle: idx,
+                    start_pos: pos,
+                    start_sizes: [a, b],
+                    container_px: 960.0,
+                }));
                 let group_id = group_id.clone();
                 let mut ctx = ctx.clone();
                 spawn(async move {
                     let measured = measure_group_px(&group_id, orient).await;
-                    let px = if measured > 1.0 { measured } else { 960.0 };
-                    ctx.drag.set(Some(DragState {
-                        handle: idx,
-                        start_pos: pos,
-                        start_sizes: [a, b],
-                        container_px: px,
-                    }));
+                    if measured <= 1.0 {
+                        return;
+                    }
+                    ctx.drag.with_mut(|d| {
+                        if let Some(st) = d.as_mut() {
+                            if st.handle == idx {
+                                st.container_px = measured;
+                            }
+                        }
+                    });
                 });
             },
             if with_handle {

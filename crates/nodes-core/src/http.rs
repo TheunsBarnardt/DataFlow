@@ -39,6 +39,7 @@ impl NodeExecutor for HttpRequestNode {
             description: "Call REST services".into(),
             version: 1,
             is_trigger: false,
+            runtime_ready: true,
             inputs: vec![PortDef {
                 id: "main".into(),
                 name: "Main".into(),

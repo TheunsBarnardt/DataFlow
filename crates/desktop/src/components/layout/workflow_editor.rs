@@ -106,6 +106,8 @@ pub fn WorkflowEditor(
     let mut history_loading = use_signal(|| false);
     let mut workflow_enabled = use_signal(|| false);
     let mut workflow_version = use_signal(|| "1".to_string());
+    let mut runtime_ai_label = use_signal(|| "No AI at runtime".to_string());
+    let mut readiness_ok = use_signal(|| true);
 
     let show_details = details_open && details.is_some() && !agent_open();
     let wf_id_meta = workflow_id.clone();
@@ -149,6 +151,15 @@ pub fn WorkflowEditor(
                 let wf = v.get("workflow").cloned().unwrap_or(v);
                 workflow_enabled.set(json_bool(&wf, "enabled", false));
                 workflow_version.set(wf.get("version").map(json_string).unwrap_or_else(|| "1".into()));
+            }
+            if let Ok(r) = crate::api::get_json(&format!("/api/workflows/{id}/readiness")).await {
+                let ready = r.get("readiness").cloned().unwrap_or(r);
+                readiness_ok.set(ready.get("ok").and_then(|v| v.as_bool()).unwrap_or(true));
+                let label = ready
+                    .get("runtimeAiLabel")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("No AI at runtime");
+                runtime_ai_label.set(label.to_string());
             }
         });
     });
@@ -268,6 +279,23 @@ pub fn WorkflowEditor(
                         }
                     }
                 }
+                span {
+                    class: if readiness_ok() {
+                        "hidden sm:inline-flex max-w-[14rem] truncate rounded-md border border-border/60 bg-muted/40 px-2 py-0.5 text-[11px] text-muted-foreground"
+                    } else {
+                        "hidden sm:inline-flex max-w-[14rem] truncate rounded-md border border-destructive/40 bg-destructive/10 px-2 py-0.5 text-[11px] text-destructive"
+                    },
+                    title: if readiness_ok() {
+                        "Durable flow readiness"
+                    } else {
+                        "Not activatable — replace stub nodes"
+                    },
+                    if readiness_ok() {
+                        "{runtime_ai_label()}"
+                    } else {
+                        "Not activatable"
+                    }
+                }
                 div { class: "relative ml-auto flex flex-1 items-center justify-end gap-2",
                     Button {
                         size: ButtonSize::Sm,
@@ -302,17 +330,49 @@ pub fn WorkflowEditor(
                                 r#type: "button",
                                 class: "flex w-full items-center justify-between gap-4 rounded-sm px-2 py-1.5 hover:bg-accent",
                                 onclick: {
+                                    let toast_cb = on_toast.clone();
                                     move |_| {
-                                    let id = wf_id_menu_active.clone();
-                                    let next = !workflow_enabled();
-                                        workflow_enabled.set(next);
-                                        spawn(async move {
-                                            let _ = crate::api::put_json(
-                                                &format!("/api/workflows/{id}"),
-                                                serde_json::json!({ "enabled": next }),
-                                            )
-                                            .await;
-                                        });
+                                        let id = wf_id_menu_active.clone();
+                                        let next = !workflow_enabled();
+                                        if next {
+                                            // Activate: readiness + schedule bind
+                                            spawn(async move {
+                                                match crate::api::post_json(
+                                                    &format!("/api/workflows/{id}/activate"),
+                                                    serde_json::json!({}),
+                                                )
+                                                .await
+                                                {
+                                                    Ok(v) => {
+                                                        workflow_enabled.set(true);
+                                                        if let Some(r) = v.get("readiness") {
+                                                            readiness_ok.set(
+                                                                r.get("ok").and_then(|x| x.as_bool()).unwrap_or(true),
+                                                            );
+                                                            if let Some(l) =
+                                                                r.get("runtimeAiLabel").and_then(|x| x.as_str())
+                                                            {
+                                                                runtime_ai_label.set(l.to_string());
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        if let Some(cb) = toast_cb {
+                                                            cb.call(format!("Activate failed: {e}"));
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        } else {
+                                            workflow_enabled.set(false);
+                                            spawn(async move {
+                                                let _ = crate::api::patch_json(
+                                                    &format!("/api/workflows/{id}"),
+                                                    serde_json::json!({ "enabled": false }),
+                                                )
+                                                .await;
+                                            });
+                                        }
                                     }
                                 },
                                 span {
@@ -815,6 +875,7 @@ fn editor_canvas_stack(
                         compact: true,
                         workflow_id: Some(workflow_id.clone()),
                         on_workflow_changed: on_reload,
+                        on_close: move |_| agent_open.set(false),
                     }
                 }
             }

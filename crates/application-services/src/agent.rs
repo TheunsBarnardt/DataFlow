@@ -108,7 +108,7 @@ fn tool_defs() -> Value {
             "type": "function",
             "function": {
                 "name": "update_workflow",
-                "description": "Replace the open workflow with a full WorkflowDoc (name, nodes, edges, etc). Must be valid.",
+                "description": "Replace the open workflow with a full WorkflowDoc (name, nodes, edges, etc). Must be valid. Returns readiness (runtime AI usage, stub nodes).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -126,7 +126,7 @@ fn tool_defs() -> Value {
             "type": "function",
             "function": {
                 "name": "validate_workflow",
-                "description": "Validate a WorkflowDoc without saving.",
+                "description": "Validate a WorkflowDoc without saving (includes readiness).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -141,10 +141,15 @@ fn tool_defs() -> Value {
             "type": "function",
             "function": {
                 "name": "list_node_types",
-                "description": "List available node types from the registry.",
+                "description": "List runtime-ready node types (default). Pass includeStubs=true for the full catalog.",
                 "parameters": {
                     "type": "object",
-                    "properties": {},
+                    "properties": {
+                        "includeStubs": {
+                            "type": "boolean",
+                            "description": "If true, include PassThrough / non-ready types"
+                        }
+                    },
                     "additionalProperties": false
                 }
             }
@@ -166,24 +171,89 @@ fn tool_defs() -> Value {
                     "additionalProperties": false
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "set_schedule",
+                "description": "Upsert a cron schedule for the open workflow (activates scheduled runs).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "cron": {
+                            "type": "string",
+                            "description": "5-field cron (e.g. 0 8 * * *) or every:N minutes"
+                        },
+                        "enabled": { "type": "boolean" }
+                    },
+                    "required": ["cron"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "bind_credential",
+                "description": "Set parameters.credentialId on a node in the open workflow.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "nodeId": { "type": "string" },
+                        "credentialId": { "type": "string" }
+                    },
+                    "required": ["nodeId", "credentialId"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "test_run",
+                "description": "Start one run of the open workflow (does not require activate).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "input": { "type": "object" }
+                    },
+                    "additionalProperties": false
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "activate_workflow",
+                "description": "Enable the open workflow after readiness checks; upserts schedule if a schedule trigger exists.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "cron": { "type": "string" }
+                    },
+                    "additionalProperties": false
+                }
+            }
         }
     ])
 }
 
 fn system_prompt(workflow_id: &str) -> String {
     format!(
-        r#"You are the BotFlow studio Agent. Your job is to create and edit workflows (flows) for the user, similar to how a coding agent edits files.
+        r#"You are the BotFlow studio Agent. You design durable workflows (flows). AI is for design-time; published runs should not use AI unless the task itself needs generative judgment.
 
 Rules:
 - The open workflow id is `{workflow_id}`. Always edit that workflow unless the user asks otherwise.
 - Use tools to inspect and update the workflow. Prefer get_workflow before changing.
 - Workflow JSON uses camelCase. Each node needs: id, type, name, position {{x,y}}, parameters.
-- Edges need: id, source, target (node ids).
-- Prefer a single trigger (webhook, manual, schedule, apiEndpoint, …). Graph must be acyclic.
-- Use real registry types (webhook, httpRequest, set, if, merge, …). Call list_node_types / get_node_schema when unsure.
-- When the user asks for "create webhook http flow", build webhook → httpRequest with sensible defaults (POST webhook path, HTTP POST to https://httpbin.org/post forwarding the item body).
+- Edges need: id, source, target (node ids). Graph must be acyclic. Prefer a single trigger.
+- Use ONLY runtime-ready types from list_node_types (default). Never invent types or rely on stubs (outlookTrigger, mcpCall, ftp, …).
+- Minimal runtime AI: do NOT add llm / aiTransform unless the user needs summarization, free-text classification, or drafting. Prefer set / if / filter / httpRequest / outlook / sendEmail for structured work.
+- Hero pattern "summarize my mail": schedule → outlook (listMessages, unreadOnly) → llm (prompt over subjects/bodies) → sendEmail.
+- Contrast "forward/filter mail": schedule → outlook → if → httpRequest or sendEmail — NO llm node.
 - When the user pastes workflow JSON, parse it and call update_workflow (preserve _id / id as the open workflow).
-- After updating, briefly confirm what you changed in plain language.
+- After updating, mention readiness: whether runtime AI is used, and any non-ready nodes.
+- To make a flow run on a schedule without further chat: set_schedule + activate_workflow (after credentials are bound).
 - Never invent node types that are not in the registry."#
     )
 }
@@ -536,6 +606,7 @@ impl AppState {
             .await?
             .ok_or_else(|| anyhow!("workflow not found: {workflow_id}"))?;
         let wf = merge_workflow_update(&existing, raw)?;
+        let readiness = crate::assess_workflow_readiness(&wf);
         let saved = self
             .update_workflow_as(workflow_id, wf, actor_id, actor)
             .await?
@@ -546,6 +617,7 @@ impl AppState {
             "name": saved.name,
             "nodeCount": saved.nodes.len(),
             "edgeCount": saved.edges.len(),
+            "readiness": readiness.to_json(),
         })
         .to_string())
     }
@@ -559,9 +631,11 @@ impl AppState {
         actor: &str,
     ) -> Result<()> {
         let client = reqwest::Client::new();
+        let mut system = system_prompt(workflow_id);
+        system.push_str(&self.preference_instruction_block().await.unwrap_or_default());
         let mut messages = vec![json!({
             "role": "system",
-            "content": system_prompt(workflow_id),
+            "content": system,
         })];
 
         for m in &thread.messages {
@@ -708,21 +782,31 @@ impl AppState {
                 Ok(serde_json::to_value(wf)?)
             }
             "list_node_types" => {
+                let include_stubs = args
+                    .get("includeStubs")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let nodes: Vec<Value> = self
                     .registry
                     .list_metadata()
                     .into_iter()
+                    .filter(|m| {
+                        include_stubs || botflow_nodes_core::is_runtime_ready(&m.type_name)
+                    })
                     .map(|m| {
+                        let ready = botflow_nodes_core::is_runtime_ready(&m.type_name);
                         json!({
                             "type": m.type_name,
                             "label": m.display_name,
                             "category": m.category,
                             "description": m.description,
                             "isTrigger": m.is_trigger,
+                            "runtimeReady": ready,
+                            "isAi": botflow_nodes_core::is_ai_node(&m.type_name),
                         })
                     })
                     .collect();
-                Ok(json!({ "nodes": nodes }))
+                Ok(json!({ "nodes": nodes, "readyOnly": !include_stubs }))
             }
             "get_node_schema" => {
                 let ty = args
@@ -751,9 +835,11 @@ impl AppState {
                     .ok_or_else(|| anyhow!("workflow not found"))?;
                 let wf = merge_workflow_update(&existing, raw)?;
                 let issues = validate_workflow(&wf, Some(&self.registry));
+                let readiness = crate::assess_workflow_readiness(&wf);
                 Ok(json!({
                     "ok": issues.ok(),
                     "issues": issues.issues,
+                    "readiness": readiness.to_json(),
                 }))
             }
             "update_workflow" => {
@@ -765,6 +851,76 @@ impl AppState {
                     .apply_workflow_json(workflow_id, raw, actor_id, actor)
                     .await?;
                 Ok(serde_json::from_str(&summary).unwrap_or(json!({ "ok": true })))
+            }
+            "set_schedule" => {
+                let cron = args
+                    .get("cron")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("cron required"))?
+                    .to_string();
+                let enabled = args
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let next = crate::compute_next_run(&cron);
+                let doc = storage::ScheduleDoc {
+                    id: None,
+                    workflow_id: workflow_id.to_string(),
+                    cron: cron.clone(),
+                    enabled,
+                    next_run_at: Some(next),
+                };
+                let s = storage::upsert_schedule(&self.db, doc).await?;
+                Ok(json!({ "ok": true, "schedule": s }))
+            }
+            "bind_credential" => {
+                let node_id = args
+                    .get("nodeId")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("nodeId required"))?;
+                let credential_id = args
+                    .get("credentialId")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("credentialId required"))?;
+                let mut wf = self
+                    .get_workflow(workflow_id)
+                    .await?
+                    .ok_or_else(|| anyhow!("workflow not found"))?;
+                let Some(node) = wf.nodes.iter_mut().find(|n| n.id == node_id) else {
+                    return Err(anyhow!("node not found: {node_id}"));
+                };
+                if let Some(obj) = node.parameters.as_object_mut() {
+                    obj.insert("credentialId".into(), json!(credential_id));
+                } else {
+                    node.parameters = json!({ "credentialId": credential_id });
+                }
+                let saved = self
+                    .update_workflow_as(workflow_id, wf, actor_id, actor)
+                    .await?
+                    .ok_or_else(|| anyhow!("workflow not found"))?;
+                Ok(json!({
+                    "ok": true,
+                    "nodeId": node_id,
+                    "credentialId": credential_id,
+                    "nodeCount": saved.nodes.len(),
+                }))
+            }
+            "test_run" => {
+                let input = args.get("input").cloned().unwrap_or(json!({ "trigger": "test_run" }));
+                let run = self.run_workflow(workflow_id, input).await?;
+                Ok(json!({
+                    "ok": true,
+                    "runId": run.id,
+                    "status": run.status,
+                }))
+            }
+            "activate_workflow" => {
+                let cron = args
+                    .get("cron")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                self.activate_workflow(workflow_id, cron, actor_id, actor)
+                    .await
             }
             other => {
                 warn!(tool = other, "unknown agent tool");

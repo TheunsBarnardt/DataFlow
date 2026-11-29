@@ -132,9 +132,10 @@ impl NodeExecutor for PassThroughNode {
             type_name: self.spec.type_name.into(),
             display_name: self.spec.display_name.into(),
             category: self.spec.category.into(),
-            description: format!("{} (Rust)", self.spec.display_name),
+            description: format!("{} (Rust stub — not activatable)", self.spec.display_name),
             version: 1,
             is_trigger: self.spec.is_trigger,
+            runtime_ready: false,
             inputs: if self.spec.is_trigger {
                 vec![]
             } else {

@@ -1,4 +1,13 @@
 mod agent;
+mod context;
+mod mcp;
+mod readiness;
+mod schedule_poller;
+
+pub use readiness::{assess_workflow_readiness, WorkflowReadiness};
+pub use schedule_poller::{
+    compute_next_run, cron_from_workflow, next_run_after, spawn_schedule_poller,
+};
 
 use anyhow::{anyhow, Result};
 use botflow_events::EventBus;
@@ -134,6 +143,97 @@ impl AppState {
             self.sync_api_endpoint_registry(wf).await;
         }
         Ok(saved)
+    }
+
+    pub fn workflow_readiness(&self, wf: &WorkflowDoc) -> WorkflowReadiness {
+        assess_workflow_readiness(wf)
+    }
+
+    /// Enable a workflow after readiness checks; optionally upsert schedule from schedule node.
+    pub async fn activate_workflow(
+        &self,
+        id: &str,
+        cron: Option<String>,
+        actor_id: &str,
+        actor: &str,
+    ) -> Result<Value> {
+        let mut wf = self
+            .get_workflow(id)
+            .await?
+            .ok_or_else(|| anyhow!("workflow not found"))?;
+        let readiness = assess_workflow_readiness(&wf);
+        if !readiness.ok {
+            return Err(anyhow!(
+                "cannot activate: non-ready nodes {}",
+                readiness.not_ready_types.join(", ")
+            ));
+        }
+        wf.enabled = true;
+        let saved = self
+            .update_workflow_as(id, wf.clone(), actor_id, actor)
+            .await?
+            .ok_or_else(|| anyhow!("workflow not found"))?;
+
+        let mut schedule_json = Value::Null;
+        let has_schedule = saved.nodes.iter().any(|n| n.node_type == "schedule");
+        if has_schedule {
+            let cron_expr = cron.unwrap_or_else(|| cron_from_workflow(&saved, "0 8 * * *"));
+            let next = compute_next_run(&cron_expr);
+            let doc = storage::ScheduleDoc {
+                id: None,
+                workflow_id: id.to_string(),
+                cron: cron_expr,
+                enabled: true,
+                next_run_at: Some(next),
+            };
+            let s = storage::upsert_schedule(&self.db, doc).await?;
+            schedule_json = serde_json::to_value(s)?;
+        }
+
+        Ok(json!({
+            "workflow": saved,
+            "readiness": readiness.to_json(),
+            "schedule": schedule_json,
+        }))
+    }
+
+    /// Merge a partial workflow patch (e.g. `{enabled:true}`) onto the stored document.
+    pub async fn patch_workflow_as(
+        &self,
+        id: &str,
+        patch: Value,
+        actor_id: &str,
+        actor: &str,
+    ) -> Result<Option<WorkflowDoc>> {
+        let existing = match self.get_workflow(id).await? {
+            Some(w) => w,
+            None => return Ok(None),
+        };
+        let mut base = serde_json::to_value(&existing)?;
+        if let Some(obj) = patch.as_object() {
+            for (k, v) in obj {
+                if k == "_id" || k == "id" {
+                    continue;
+                }
+                base[k] = v.clone();
+            }
+        }
+        if let Some(wid) = &existing.id {
+            base["_id"] = json!(wid);
+        }
+        let mut wf: WorkflowDoc = serde_json::from_value(base)?;
+        wf.id = existing.id.clone();
+        // Enabling via patch requires readiness (stubs cannot be activated)
+        if wf.enabled && !existing.enabled {
+            let readiness = assess_workflow_readiness(&wf);
+            if !readiness.ok {
+                return Err(anyhow!(
+                    "cannot activate: non-ready nodes {}",
+                    readiness.not_ready_types.join(", ")
+                ));
+            }
+        }
+        self.update_workflow_as(id, wf, actor_id, actor).await
     }
 
     pub async fn delete_workflow(&self, id: &str) -> Result<bool> {

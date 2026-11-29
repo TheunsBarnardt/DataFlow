@@ -12,10 +12,12 @@ use tracing::info;
 
 mod audit;
 mod platform_auth;
+mod preferences;
 mod principals;
 mod threads;
 pub use audit::*;
 pub use platform_auth::*;
+pub use preferences::*;
 pub use principals::*;
 pub use threads::*;
 
@@ -1505,6 +1507,97 @@ pub async fn save_authentication_settings(
         .upsert(true)
         .await?;
     Ok(merged)
+}
+
+// --- Context / AI preferences settings ---
+
+const CONTEXT_SETTINGS_DOC_ID: &str = "context";
+
+pub fn default_context_settings() -> serde_json::Value {
+    serde_json::json!({
+        "enabled": false,
+    })
+}
+
+pub async fn get_context_settings_raw(db: &Db) -> Result<serde_json::Value> {
+    let doc = instance_settings_coll(db)
+        .find_one(doc! { "_id": CONTEXT_SETTINGS_DOC_ID })
+        .await?;
+    let Some(doc) = doc else {
+        return Ok(default_context_settings());
+    };
+    let mut stored = document_to_json(doc)?;
+    if let Some(obj) = stored.as_object_mut() {
+        obj.remove("_id");
+        obj.remove("updatedAt");
+    }
+    let mut defaults = default_context_settings();
+    if let (Some(base), Some(over)) = (defaults.as_object_mut(), stored.as_object()) {
+        for (k, v) in over {
+            base.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(defaults)
+}
+
+pub async fn save_context_settings_raw(
+    db: &Db,
+    next: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let mut set = mongodb::bson::to_document(&next)?;
+    set.insert("updatedAt", Utc::now().to_rfc3339());
+    instance_settings_coll(db)
+        .update_one(
+            doc! { "_id": CONTEXT_SETTINGS_DOC_ID },
+            doc! { "$set": &set },
+        )
+        .upsert(true)
+        .await?;
+    Ok(next)
+}
+
+// --- Instance-level MCP settings ---
+
+const MCP_SETTINGS_DOC_ID: &str = "mcp";
+
+pub fn default_mcp_settings() -> serde_json::Value {
+    serde_json::json!({
+        "enabled": false,
+    })
+}
+
+pub async fn get_mcp_settings_raw(db: &Db) -> Result<serde_json::Value> {
+    let doc = instance_settings_coll(db)
+        .find_one(doc! { "_id": MCP_SETTINGS_DOC_ID })
+        .await?;
+    let Some(doc) = doc else {
+        return Ok(default_mcp_settings());
+    };
+    let mut stored = document_to_json(doc)?;
+    if let Some(obj) = stored.as_object_mut() {
+        obj.remove("_id");
+        obj.remove("updatedAt");
+    }
+    let mut defaults = default_mcp_settings();
+    if let (Some(base), Some(over)) = (defaults.as_object_mut(), stored.as_object()) {
+        for (k, v) in over {
+            base.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(defaults)
+}
+
+pub async fn save_mcp_settings_raw(db: &Db, next: serde_json::Value) -> Result<serde_json::Value> {
+    let mut set = mongodb::bson::to_document(&next)?;
+    set.insert("updatedAt", Utc::now().to_rfc3339());
+    instance_settings_coll(db)
+        .update_one(
+            doc! { "_id": MCP_SETTINGS_DOC_ID },
+            doc! { "$set": &set },
+        )
+        .upsert(true)
+        .await?;
+    Ok(next)
 }
 
 // --- Agent / Assistant LLM settings (UI-configured provider) ---

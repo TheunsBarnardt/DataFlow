@@ -8,3 +8,9 @@ title = "BotFlow"
 [bundle]
 identifier = "com.botflow.app"
 publisher = "BotFlow"
+
+# Fixed upgrade code — do not regenerate across releases or Windows treats
+# updates as a different product.
+[windows.wix]
+language = [["en-US", null]]
+upgrade_code = "E59A55AE-14F6-4F86-8F53-DBC25DFEF2AE"

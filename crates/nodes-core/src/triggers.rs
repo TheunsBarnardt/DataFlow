@@ -15,6 +15,7 @@ impl NodeExecutor for ManualTrigger {
             description: "Start a workflow from the UI or API".into(),
             version: 1,
             is_trigger: true,
+            runtime_ready: true,
             inputs: vec![],
             outputs: vec![PortDef {
                 id: "main".into(),
@@ -40,6 +41,7 @@ impl NodeExecutor for WebhookTrigger {
             description: "Start from an inbound HTTP webhook".into(),
             version: 1,
             is_trigger: true,
+            runtime_ready: true,
             inputs: vec![],
             outputs: vec![PortDef {
                 id: "main".into(),
@@ -65,6 +67,7 @@ impl NodeExecutor for ScheduleTrigger {
             description: "Periodic trigger".into(),
             version: 1,
             is_trigger: true,
+            runtime_ready: true,
             inputs: vec![],
             outputs: vec![PortDef {
                 id: "main".into(),

@@ -29,6 +29,7 @@ fn meta(ty: &str, name: &str, cat: &str, description: &str) -> NodeMetadata {
         description: description.into(),
         version: 1,
         is_trigger: false,
+        runtime_ready: true,
         inputs,
         outputs,
     }

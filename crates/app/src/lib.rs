@@ -8,7 +8,63 @@ use botflow_runtime_core::RuntimeLimits;
 use botflow_security::{JwtAuth, SecretBox};
 use botflow_storage::Db;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use tokio::task::JoinHandle;
+
+/// Load `%ProgramData%\BotFlow\server.env` (Windows) when present.
+/// Only sets variables that are not already in the process environment.
+/// Safe no-op on non-Windows or when the file is missing.
+pub fn load_programdata_server_env() {
+    let path = programdata_server_env_path();
+    let Some(path) = path else { return };
+    if !path.is_file() {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        tracing::warn!(path = %path.display(), "failed to read server.env");
+        return;
+    };
+    let mut loaded = 0usize;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        if std::env::var_os(key).is_some() {
+            continue;
+        }
+        let value = value.trim().trim_matches('"').trim_matches('\'');
+        // SAFETY: single-threaded boot before Tokio workers share env; only fill unset keys.
+        unsafe { std::env::set_var(key, value) };
+        loaded += 1;
+    }
+    if loaded > 0 {
+        tracing::info!(
+            path = %path.display(),
+            loaded,
+            "loaded server.env from ProgramData"
+        );
+    }
+}
+
+fn programdata_server_env_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("ProgramData")?;
+        Some(PathBuf::from(base).join("BotFlow").join("server.env"))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
 
 pub struct BootConfig {
     pub host: String,
@@ -87,10 +143,16 @@ async fn build_state(boot: &BootConfig) -> Result<(AppState, HttpConfig, usize)>
     Ok((state, cfg, node_count))
 }
 
+fn start_background_jobs(state: &AppState) {
+    botflow_application_services::spawn_schedule_poller(std::sync::Arc::new(state.clone()));
+}
+
 /// Headless API/server process (no desktop window).
 pub async fn run_server() -> Result<()> {
+    load_programdata_server_env();
     let boot = BootConfig::from_env();
     let (state, cfg, node_count) = build_state(&boot).await?;
+    start_background_jobs(&state);
     tracing::info!(
         nodes = node_count,
         auth_disabled = boot.auth_disabled,
@@ -103,6 +165,7 @@ pub async fn run_server() -> Result<()> {
 pub async fn spawn_server() -> Result<(SocketAddr, JoinHandle<Result<()>>)> {
     let boot = BootConfig::from_env();
     let (state, cfg, node_count) = build_state(&boot).await?;
+    start_background_jobs(&state);
     tracing::info!(
         nodes = node_count,
         auth_disabled = boot.auth_disabled,
@@ -117,6 +180,7 @@ pub async fn spawn_server() -> Result<(SocketAddr, JoinHandle<Result<()>>)> {
 pub async fn boot_desktop_engine() -> Result<(AppState, usize, SocketAddr, JoinHandle<Result<()>>)> {
     let boot = BootConfig::from_env();
     let (state, cfg, node_count) = build_state(&boot).await?;
+    start_background_jobs(&state);
     tracing::info!(
         nodes = node_count,
         auth_disabled = boot.auth_disabled,

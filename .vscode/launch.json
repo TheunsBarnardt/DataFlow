@@ -108,6 +108,63 @@
         "MONGODB_URI": "mongodb://127.0.0.1:27017/botflow",
         "RUST_LOG": "info,botflow=debug"
       }
+    },
+    {
+      "name": "Build Production MSI — Desktop",
+      "type": "node",
+      "request": "launch",
+      "runtimeExecutable": "powershell",
+      "runtimeArgs": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/build-msi-desktop.ps1"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "internalConsoleOptions": "neverOpen",
+      "env": {
+        "CARGO_HTTP_CHECK_REVOKE": "false"
+      }
+    },
+    {
+      "name": "Build Production MSI — Server",
+      "type": "node",
+      "request": "launch",
+      "runtimeExecutable": "powershell",
+      "runtimeArgs": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/build-msi-server.ps1"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "internalConsoleOptions": "neverOpen",
+      "env": {
+        "CARGO_HTTP_CHECK_REVOKE": "false"
+      }
+    },
+    {
+      "name": "Build Production MSI — All",
+      "type": "node",
+      "request": "launch",
+      "runtimeExecutable": "powershell",
+      "runtimeArgs": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/build-msi.ps1"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "internalConsoleOptions": "neverOpen",
+      "env": {
+        "CARGO_HTTP_CHECK_REVOKE": "false"
+      }
     }
   ],
   "compounds": [

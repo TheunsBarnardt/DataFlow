@@ -16,8 +16,10 @@ uuid = { workspace = true }
 botflow-workflow-model = { workspace = true }
 botflow-workflow-validation = { workspace = true }
 botflow-node-api = { workspace = true }
+botflow-nodes-core = { workspace = true }
 botflow-runtime-core = { workspace = true }
 botflow-runtime-scheduler = { workspace = true }
 botflow-events = { workspace = true }
 botflow-storage = { workspace = true }
 botflow-security = { workspace = true }
+cron = { workspace = true }

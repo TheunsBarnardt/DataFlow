@@ -8,6 +8,10 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+fn default_runtime_ready() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeMetadata {
@@ -17,6 +21,9 @@ pub struct NodeMetadata {
     pub description: String,
     pub version: u32,
     pub is_trigger: bool,
+    /// False for PassThrough stubs and execute-noop triggers that are not activatable.
+    #[serde(default = "default_runtime_ready")]
+    pub runtime_ready: bool,
     #[serde(default)]
     pub inputs: Vec<PortDef>,
     #[serde(default)]

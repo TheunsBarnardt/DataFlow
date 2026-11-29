@@ -23,3 +23,4 @@ botflow-security = { workspace = true }
 botflow-workflow-model = { workspace = true }
 botflow-storage = { workspace = true }
 botflow-integrations = { workspace = true }
+botflow-nodes-core = { workspace = true }

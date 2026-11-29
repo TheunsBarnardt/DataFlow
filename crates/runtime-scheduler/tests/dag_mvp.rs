@@ -87,6 +87,7 @@ async fn manual_set_parallel_merge_if() {
         time_saved_minutes: None,
         kind: None,
         api_project_id: None,
+        available_in_mcp: None,
         created_by: None,
         updated_by: None,
         owner_id: None,

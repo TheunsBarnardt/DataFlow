@@ -312,6 +312,23 @@ pub fn MessageSquare(#[props(default)] class: Option<String>) -> Element {
     }
 }
 
+/// Right sidebar panel glyph (close / collapse agent drawer).
+#[component]
+pub fn PanelRight(#[props(default)] class: Option<String>) -> Element {
+    rsx! {
+        svg {
+            xmlns: "http://www.w3.org/2000/svg",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "1.75",
+            class: class.clone().unwrap_or_else(|| "h-4 w-4".into()),
+            rect { width: "18", height: "18", x: "3", y: "3", rx: "2" }
+            path { d: "M15 3v18" }
+        }
+    }
+}
+
 #[component]
 pub fn Bot(#[props(default)] class: Option<String>) -> Element {
     rsx! {

@@ -193,6 +193,9 @@ pub struct WorkflowDoc {
     /// Parent API project when kind === "apiEndpoint".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_project_id: Option<String>,
+    /// When true, instance-level MCP clients can read details and execute this workflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_in_mcp: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,7 +1,8 @@
 use dioxus::prelude::*;
 
 use crate::components::icons::{
-    ArrowUp, Bot, ChevronDown, ChevronLeft, FileText, History, Paperclip, Pencil, Wrench, X,
+    ArrowUp, Bot, ChevronDown, ChevronLeft, FileText, History, PanelRight, Paperclip, Pencil,
+    Wrench, X,
 };
 use crate::components::panels::{json_id, json_string};
 use crate::components::ui::{
@@ -11,7 +12,8 @@ use crate::components::ui::{
     ButtonVariant, InputGroupButton, InputGroupButtonSize, InputPrompt, InputPromptFooter,
     InputPromptSubmit, InputPromptTextarea, InputPromptTools, Marker, MarkerContent, MarkerIcon,
     MarkerVariant, Message, MessageAlign, MessageAvatar, MessageContent, MessageHeader,
-    ResizableHandle, ResizableOrientation, ResizablePanel, ResizablePanelGroup, Spinner,
+    ResizableHandle, ResizableOrientation, ResizablePanel, ResizablePanelGroup, Separator,
+    SeparatorOrientation, Spinner,
 };
 
 #[derive(Clone, Debug)]
@@ -188,6 +190,8 @@ pub fn ChatPanel(
     #[props(default)] compact: bool,
     #[props(default)] workflow_id: Option<String>,
     on_workflow_changed: Option<EventHandler<()>>,
+    /// Collapse / close the Agent drawer (parent controls visibility).
+    on_close: Option<EventHandler<()>>,
 ) -> Element {
     let mut thread = use_signal(|| None::<serde_json::Value>);
     let mut history = use_signal(Vec::<serde_json::Value>::new);
@@ -364,9 +368,9 @@ pub fn ChatPanel(
             },
             div {
                 class: if compact {
-                    "flex items-center justify-between gap-2 px-3 pt-1"
+                    "flex items-center justify-between gap-2 px-3 pt-1 pb-2"
                 } else {
-                    "flex items-center justify-between gap-2"
+                    "flex items-center justify-between gap-2 pb-1"
                 },
                 div { class: "min-w-0",
                     h2 { class: "text-sm font-semibold", "Agent" }
@@ -393,6 +397,10 @@ pub fn ChatPanel(
                             History { class: Some("h-4 w-4".into()) }
                         }
                         "History"
+                    }
+                    Separator {
+                        orientation: SeparatorOrientation::Vertical,
+                        class: Some("mx-0.5 h-4".into()),
                     }
                     Button {
                         size: ButtonSize::Sm,
@@ -429,7 +437,28 @@ pub fn ChatPanel(
                         Pencil { class: Some("h-4 w-4".into()) }
                         "New chat"
                     }
+                    if let Some(close) = on_close {
+                        Separator {
+                            orientation: SeparatorOrientation::Vertical,
+                            class: Some("mx-0.5 h-4".into()),
+                        }
+                        Button {
+                            size: ButtonSize::IconSm,
+                            variant: ButtonVariant::Ghost,
+                            class: Some("h-8 w-8 text-muted-foreground hover:text-foreground".into()),
+                            title: Some("Close Agent".into()),
+                            onclick: move |_| close.call(()),
+                            PanelRight { class: Some("h-4 w-4".into()) }
+                        }
+                    }
                 }
+            }
+            Separator {
+                class: Some(if compact {
+                    "mx-3".into()
+                } else {
+                    String::new()
+                }),
             }
 
             if let Some(message) = err() {
@@ -711,10 +740,15 @@ pub fn ChatPanel(
                             InputPrompt {
                                 InputPromptTextarea {
                                     value: text,
-                                    placeholder: Some(
-                                        "Try: \"create webhook http flow\" or paste workflow JSON".into(),
-                                    ),
-                                    disabled: busy() || thread().is_none(),
+                                    placeholder: Some(if thread().is_none() {
+                                        "Starting chat…".into()
+                                    } else {
+                                        "Try: \"create webhook http flow\" or paste workflow JSON".into()
+                                    }),
+                                    // Keep typing enabled while a reply is in flight; only block
+                                    // when there is no thread yet. A stuck resize overlay used to
+                                    // also make this look dead — that race is fixed in resizable.
+                                    disabled: thread().is_none(),
                                     on_submit: move |_| send_on_submit.call(()),
                                 }
                                 InputPromptFooter {
@@ -722,7 +756,7 @@ pub fn ChatPanel(
                                         InputGroupButton {
                                             size: InputGroupButtonSize::IconXs,
                                             title: Some("Attach workflow JSON from clipboard/text".into()),
-                                            disabled: busy() || thread().is_none(),
+                                            disabled: thread().is_none(),
                                             onclick: move |_| {
                                                 let t = text().trim().to_string();
                                                 if looks_like_workflow_json(&t) {

@@ -32,6 +32,7 @@ impl NodeExecutor for ReadFileNode {
             description: "Read a file from disk".into(),
             version: 1,
             is_trigger: false,
+            runtime_ready: true,
             inputs: vec![PortDef {
                 id: "main".into(),
                 name: "Main".into(),
@@ -70,6 +71,7 @@ impl NodeExecutor for WriteFileNode {
             description: "Write a file to disk".into(),
             version: 1,
             is_trigger: false,
+            runtime_ready: true,
             inputs: vec![PortDef {
                 id: "main".into(),
                 name: "Main".into(),

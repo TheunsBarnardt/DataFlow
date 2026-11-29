@@ -127,6 +127,45 @@
       "dependsOrder": "parallel",
       "group": "none",
       "problemMatcher": []
+    },
+    {
+      "label": "msi: desktop",
+      "type": "shell",
+      "command": ".\\scripts\\build-msi-desktop.ps1",
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "CARGO_HTTP_CHECK_REVOKE": "false"
+        }
+      },
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "msi: server",
+      "type": "shell",
+      "command": ".\\scripts\\build-msi-server.ps1",
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "CARGO_HTTP_CHECK_REVOKE": "false"
+        }
+      },
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "msi: all",
+      "type": "shell",
+      "command": ".\\scripts\\build-msi.ps1",
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "CARGO_HTTP_CHECK_REVOKE": "false"
+        }
+      },
+      "group": "build",
+      "problemMatcher": []
     }
   ]
 }

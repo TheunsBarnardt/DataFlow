@@ -50,13 +50,30 @@ pub fn router(app: AppState, cfg: crate::HttpConfig) -> Router {
         .route("/api/workflows", get(list_workflows).post(create_workflow))
         .route(
             "/api/v1/workflows/{id}",
-            get(get_workflow).put(update_workflow).delete(delete_workflow),
+            get(get_workflow)
+                .put(update_workflow)
+                .patch(patch_workflow)
+                .delete(delete_workflow),
         )
         .route(
             "/api/workflows/{id}",
-            get(get_workflow).put(update_workflow).delete(delete_workflow),
+            get(get_workflow)
+                .put(update_workflow)
+                .patch(patch_workflow)
+                .delete(delete_workflow),
         )
         .route("/api/v1/workflows/{id}/validate", post(validate_workflow))
+        .route("/api/workflows/{id}/validate", post(validate_workflow))
+        .route(
+            "/api/v1/workflows/{id}/readiness",
+            get(workflow_readiness),
+        )
+        .route("/api/workflows/{id}/readiness", get(workflow_readiness))
+        .route(
+            "/api/v1/workflows/{id}/activate",
+            post(activate_workflow),
+        )
+        .route("/api/workflows/{id}/activate", post(activate_workflow))
         .route("/api/v1/workflows/{id}/run", post(run_workflow))
         .route("/api/workflows/{id}/run", post(run_workflow))
         .route(
@@ -140,6 +157,8 @@ pub fn router(app: AppState, cfg: crate::HttpConfig) -> Router {
         )
         .merge(crate::platform_auth_routes::platform_auth_router())
         .merge(crate::agent_routes::router())
+        .merge(crate::mcp_routes::router())
+        .merge(crate::context_routes::router())
         .with_state(state)
 }
 
@@ -1402,6 +1421,7 @@ async fn list_nodes(State(state): State<HttpState>, _user: AuthUser) -> Json<Val
         .list_metadata()
         .into_iter()
         .map(|m| {
+            let ready = botflow_nodes_core::is_runtime_ready(&m.type_name);
             json!({
                 "type": m.type_name,
                 "label": m.display_name,
@@ -1409,6 +1429,8 @@ async fn list_nodes(State(state): State<HttpState>, _user: AuthUser) -> Json<Val
                 "description": m.description,
                 "isTrigger": m.is_trigger,
                 "version": m.version,
+                "runtimeReady": ready,
+                "isAi": botflow_nodes_core::is_ai_node(&m.type_name),
             })
         })
         .collect();
@@ -1460,6 +1482,58 @@ async fn update_workflow(
     }
 }
 
+async fn patch_workflow(
+    State(state): State<HttpState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    Json(patch): Json<Value>,
+) -> Response {
+    let (aid, alabel) = audit_actor(&user);
+    match state.app.patch_workflow_as(&id, patch, aid, alabel).await {
+        Ok(Some(wf)) => {
+            let readiness = state.app.workflow_readiness(&wf);
+            Json(json!({ "workflow": wf, "readiness": readiness.to_json() })).into_response()
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+async fn workflow_readiness(
+    State(state): State<HttpState>,
+    _user: AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    match state.app.get_workflow(&id).await {
+        Ok(Some(wf)) => {
+            let readiness = state.app.workflow_readiness(&wf);
+            Json(json!({ "readiness": readiness.to_json() })).into_response()
+        }
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActivateBody {
+    cron: Option<String>,
+}
+
+async fn activate_workflow(
+    State(state): State<HttpState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    body: Option<Json<ActivateBody>>,
+) -> Response {
+    let (aid, alabel) = audit_actor(&user);
+    let cron = body.and_then(|b| b.0.cron);
+    match state.app.activate_workflow(&id, cron, aid, alabel).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
 async fn delete_workflow(
     State(state): State<HttpState>,
     user: AuthUser,
@@ -1481,7 +1555,13 @@ async fn validate_workflow(
     match state.app.get_workflow(&id).await {
         Ok(Some(wf)) => {
             let result = state.app.validate(&wf).await;
-            Json(json!({ "ok": result.ok(), "issues": result.issues })).into_response()
+            let readiness = state.app.workflow_readiness(&wf);
+            Json(json!({
+                "ok": result.ok(),
+                "issues": result.issues,
+                "readiness": readiness.to_json(),
+            }))
+            .into_response()
         }
         Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
         Err(e) => error_response(e),
@@ -2064,12 +2144,13 @@ async fn upsert_schedule(
         .find(|s| s.workflow_id == body.workflow_id)
         .and_then(|s| serde_json::to_value(s).ok());
     let verb = if before.is_some() { "update" } else { "create" };
+    let next = botflow_application_services::compute_next_run(&body.cron);
     let doc = botflow_storage::ScheduleDoc {
         id: None,
         workflow_id: body.workflow_id.clone(),
         cron: body.cron,
         enabled: body.enabled,
-        next_run_at: None,
+        next_run_at: Some(next),
     };
     match botflow_storage::upsert_schedule(&state.app.db, doc).await {
         Ok(s) => {
@@ -2632,6 +2713,7 @@ async fn create_api_endpoint(
         time_saved_minutes: None,
         kind: Some("apiEndpoint".into()),
         api_project_id: Some(id.clone()),
+        available_in_mcp: None,
         created_by: Some(user.sub.clone()),
         updated_by: Some(user.sub.clone()),
         owner_id: None,

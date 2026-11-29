@@ -16,6 +16,7 @@ impl NodeExecutor for SetNode {
             description: "Create or reshape JSON fields".into(),
             version: 1,
             is_trigger: false,
+            runtime_ready: true,
             inputs: vec![PortDef {
                 id: "main".into(),
                 name: "Main".into(),
@@ -78,6 +79,7 @@ impl NodeExecutor for IfNode {
             description: "Branch on a condition".into(),
             version: 1,
             is_trigger: false,
+            runtime_ready: true,
             inputs: vec![PortDef {
                 id: "main".into(),
                 name: "Main".into(),
@@ -184,6 +186,7 @@ impl NodeExecutor for MergeNode {
             description: "Combine branch outputs".into(),
             version: 1,
             is_trigger: false,
+            runtime_ready: true,
             inputs: vec![PortDef {
                 id: "main".into(),
                 name: "Main".into(),

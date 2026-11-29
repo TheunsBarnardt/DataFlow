@@ -17,6 +17,7 @@ macro_rules! trigger {
                     description: $desc.into(),
                     version: 1,
                     is_trigger: true,
+                    runtime_ready: false,
                     inputs: vec![],
                     outputs: vec![PortDef {
                         id: "main".into(),

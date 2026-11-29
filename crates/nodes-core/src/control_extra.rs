@@ -13,6 +13,7 @@ fn meta(ty: &str, name: &str, description: &str, outs: Vec<PortDef>) -> NodeMeta
         description: description.into(),
         version: 1,
         is_trigger: false,
+        runtime_ready: true,
         inputs: vec![PortDef {
             id: "main".into(),
             name: "Main".into(),

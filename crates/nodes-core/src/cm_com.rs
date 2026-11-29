@@ -36,6 +36,7 @@ impl NodeExecutor for CmComNode {
                 .into(),
             version: 1,
             is_trigger: false,
+            runtime_ready: true,
             inputs: vec![PortDef {
                 id: "main".into(),
                 name: "Main".into(),

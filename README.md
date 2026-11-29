@@ -20,6 +20,14 @@ Headless API server:
 .\scripts\run-rust-server.ps1
 ```
 
+## Production MSI (Windows)
+
+```powershell
+.\scripts\build-msi.ps1
+```
+
+Artifacts land in `dist\msi\`. See [docs/architecture/production.md](docs/architecture/production.md) for Desktop vs Server (Windows Service) details. In the IDE: Run and Debug → **Build Production MSI — All**.
+
 ## Docs
 
 - [docs/architecture/ui.md](docs/architecture/ui.md)

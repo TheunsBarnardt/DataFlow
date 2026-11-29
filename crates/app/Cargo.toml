@@ -24,3 +24,6 @@ botflow-integrations = { workspace = true }
 botflow-runtime-core = { workspace = true }
 botflow-storage = { workspace = true }
 botflow-security = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.7"
