@@ -573,19 +573,15 @@ pub fn ChatPanel(
                     min_pct: 40.0,
                     max_pct: 100.0,
                     class: Some("min-h-0 min-w-0".into()),
-                    ResizablePanelGroup {
-                        orientation: ResizableOrientation::Vertical,
-                        initial_sizes: vec![72.0, 28.0],
-                        class: Some(format!(
-                            "h-full min-h-0 min-w-0 {}",
-                            if compact { "px-3 pb-3" } else { "pt-0" }
-                        )),
-                        ResizablePanel {
-                            panel_index: 0,
-                            min_pct: 35.0,
-                            max_pct: 82.0,
-                            class: Some("relative min-h-0".into()),
-                            div { class: "relative h-full min-h-0",
+                    // WhatsApp-style: messages fill remaining height; composer stays pinned
+                    // to the bottom (no vertical resize split that left the bar floating).
+                    div {
+                        class: if compact {
+                            "flex h-full min-h-0 min-w-0 flex-col px-3 pb-3"
+                        } else {
+                            "flex h-full min-h-0 min-w-0 flex-col"
+                        },
+                        div { class: "relative min-h-0 flex-1",
                             div {
                                 id: "{scroll_viewport_id()}",
                                 class: "h-full min-h-0 overflow-y-auto bg-card {message_border}",
@@ -596,87 +592,89 @@ pub fn ChatPanel(
                                     at_bottom.set(bottom);
                                 },
                                 div { class: "flex flex-col gap-4 p-3",
-                            if turns.is_empty() && !busy() {
-                                Message {
-                                    MessageAvatar {
-                                        Avatar { size: AvatarSize::Default,
-                                            AvatarFallback { Bot { class: Some("h-4 w-4".into()) } }
-                                        }
-                                    }
-                                    MessageContent {
-                                        MessageHeader { "Agent" }
-                                        Bubble { variant: BubbleVariant::Muted,
-                                            BubbleContent {
-                                                "Try: \"create webhook http flow\" or paste workflow JSON."
+                                    if turns.is_empty() && !busy() {
+                                        Message {
+                                            MessageAvatar {
+                                                Avatar { size: AvatarSize::Default,
+                                                    AvatarFallback { Bot { class: Some("h-4 w-4".into()) } }
+                                                }
                                             }
-                                        }
-                                    }
-                                }
-                            }
-
-                            for turn in turns {
-                                match turn {
-                                    Turn::User { message } => {
-                                        let is_json = looks_like_workflow_json(&message.content);
-                                        rsx! {
-                                            Message {
-                                                key: "{message.id}",
-                                                align: MessageAlign::End,
-                                                MessageContent {
-                                                    if is_json {
-                                                        Attachment { class: Some("w-full max-w-[85%] self-end".into()),
-                                                            AttachmentMedia {
-                                                                FileText {}
-                                                            }
-                                                            AttachmentContent {
-                                                                AttachmentTitle { "workflow.json" }
-                                                                AttachmentDescription { "Workflow JSON" }
-                                                            }
-                                                        }
-                                                    }
-                                                    Bubble {
-                                                        BubbleContent { "{message.content}" }
+                                            MessageContent {
+                                                MessageHeader { "Agent" }
+                                                Bubble { variant: BubbleVariant::Muted,
+                                                    BubbleContent {
+                                                        "Try: \"create webhook http flow\" or paste workflow JSON."
                                                     }
                                                 }
                                             }
                                         }
-                                    },
-                                    Turn::Assistant { tools, message } => {
-                                        let key = message
-                                            .as_ref()
-                                            .map(|m| m.id.clone())
-                                            .unwrap_or_else(|| {
-                                                tools.iter().map(|t| t.id.as_str()).collect::<Vec<_>>().join("-")
-                                            });
-                                        rsx! {
-                                            div { key: "{key}", class: "flex flex-col gap-2",
-                                                for tool in tools {
-                                                    details { key: "{tool.id}", class: "w-full min-w-0",
-                                                        summary { class: "list-none marker:content-none",
-                                                            Marker {
-                                                                MarkerIcon { Wrench {} }
-                                                                MarkerContent {
-                                                                    "{format_tool_title(tool.tool_name.as_deref())}"
+                                    }
+
+                                    for turn in turns {
+                                        match turn {
+                                            Turn::User { message } => {
+                                                let is_json = looks_like_workflow_json(&message.content);
+                                                rsx! {
+                                                    Message {
+                                                        key: "{message.id}",
+                                                        align: MessageAlign::End,
+                                                        MessageContent {
+                                                            if is_json {
+                                                                Attachment { class: Some("w-full max-w-[85%] self-end".into()),
+                                                                    AttachmentMedia {
+                                                                        FileText {}
+                                                                    }
+                                                                    AttachmentContent {
+                                                                        AttachmentTitle { "workflow.json" }
+                                                                        AttachmentDescription { "Workflow JSON" }
+                                                                    }
+                                                                }
+                                                            }
+                                                            Bubble {
+                                                                BubbleContent { "{message.content}" }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                            Turn::Assistant { tools, message } => {
+                                                let key = message
+                                                    .as_ref()
+                                                    .map(|m| m.id.clone())
+                                                    .unwrap_or_else(|| {
+                                                        tools.iter().map(|t| t.id.as_str()).collect::<Vec<_>>().join("-")
+                                                    });
+                                                rsx! {
+                                                    div { key: "{key}", class: "flex flex-col gap-2",
+                                                        for tool in tools {
+                                                            details { key: "{tool.id}", class: "w-full min-w-0",
+                                                                summary { class: "list-none marker:content-none",
+                                                                    Marker {
+                                                                        MarkerIcon { Wrench {} }
+                                                                        MarkerContent {
+                                                                            "{format_tool_title(tool.tool_name.as_deref())}"
+                                                                        }
+                                                                    }
+                                                                }
+                                                                pre {
+                                                                    class: "mb-1 ml-6 overflow-x-auto border-l py-2 pr-2 pl-3 whitespace-pre-wrap text-xs text-foreground",
+                                                                    "{format_tool_result(&tool.content)}"
                                                                 }
                                                             }
                                                         }
-                                                        pre {
-                                                            class: "mb-1 ml-6 overflow-x-auto border-l py-2 pr-2 pl-3 whitespace-pre-wrap text-xs text-foreground",
-                                                            "{format_tool_result(&tool.content)}"
-                                                        }
-                                                    }
-                                                }
-                                                if let Some(msg) = message {
-                                                    Message {
-                                                        MessageAvatar {
-                                                            Avatar {
-                                                                AvatarFallback { Bot { class: Some("h-4 w-4".into()) } }
-                                                            }
-                                                        }
-                                                        MessageContent {
-                                                            MessageHeader { "Agent" }
-                                                            Bubble { variant: BubbleVariant::Muted,
-                                                                BubbleContent { "{msg.content}" }
+                                                        if let Some(msg) = message {
+                                                            Message {
+                                                                MessageAvatar {
+                                                                    Avatar {
+                                                                        AvatarFallback { Bot { class: Some("h-4 w-4".into()) } }
+                                                                    }
+                                                                }
+                                                                MessageContent {
+                                                                    MessageHeader { "Agent" }
+                                                                    Bubble { variant: BubbleVariant::Muted,
+                                                                        BubbleContent { "{msg.content}" }
+                                                                    }
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -684,17 +682,15 @@ pub fn ChatPanel(
                                             }
                                         }
                                     }
-                                }
-                            }
 
-                            if busy() {
-                                Marker {
-                                    role: Some("status".into()),
-                                    MarkerIcon { Spinner {} }
-                                    MarkerContent { class: Some("shimmer".into()), "Thinking..." }
+                                    if busy() {
+                                        Marker {
+                                            role: Some("status".into()),
+                                            MarkerIcon { Spinner {} }
+                                            MarkerContent { class: Some("shimmer".into()), "Thinking..." }
+                                        }
+                                    }
                                 }
-                            }
-                            }
                             }
                             if !at_bottom() {
                                 Button {
@@ -711,14 +707,8 @@ pub fn ChatPanel(
                                     ChevronDown { class: Some("h-4 w-4".into()) }
                                 }
                             }
-                            }
                         }
-                        ResizableHandle { handle_index: 0, container_px: 360.0 }
-                        ResizablePanel {
-                            panel_index: 1,
-                            min_pct: 18.0,
-                            max_pct: 55.0,
-                            class: Some("flex min-h-0 flex-col gap-2 pt-2".into()),
+                        div { class: "flex shrink-0 flex-col gap-2 pt-2",
                             if let Some(att) = pending_attachment() {
                                 Attachment { class: Some("w-full".into()),
                                     AttachmentMedia { FileText {} }
@@ -745,10 +735,9 @@ pub fn ChatPanel(
                                     } else {
                                         "Try: \"create webhook http flow\" or paste workflow JSON".into()
                                     }),
-                                    // Keep typing enabled while a reply is in flight; only block
-                                    // when there is no thread yet. A stuck resize overlay used to
-                                    // also make this look dead — that race is fixed in resizable.
-                                    disabled: thread().is_none(),
+                                    // Never hard-disable the box for "no thread" — that made the
+                                    // composer look dead while the thread request was in flight.
+                                    disabled: false,
                                     on_submit: move |_| send_on_submit.call(()),
                                 }
                                 InputPromptFooter {

@@ -6,7 +6,9 @@ use crate::components::ui::{Button, ButtonSize, ButtonVariant};
 #[component]
 pub fn InputGroup(#[props(default)] class: Option<String>, children: Element) -> Element {
     let merged = tw_merge!(
-        "group/input-group border-input dark:bg-input/30 relative flex w-full items-center rounded-md border shadow-xs transition-[color,box-shadow] outline-none h-9 min-w-0 has-[>textarea]:h-auto has-[>[data-align=block-end]]:h-auto has-[>[data-align=block-end]]:flex-col has-[[data-slot=input-group-control]:focus-visible]:border-ring has-[[data-slot=input-group-control]:focus-visible]:ring-ring/50 has-[[data-slot=input-group-control]:focus-visible]:ring-[3px]",
+        "group/input-group border-input dark:bg-input/30 relative flex h-9 w-full min-w-0 \
+         items-center rounded-md border shadow-xs outline-none transition-[color,box-shadow] \
+         focus-within:border-ring focus-within:ring-ring/50 focus-within:ring-[3px]",
         class.as_deref().unwrap_or("")
     );
     rsx! {

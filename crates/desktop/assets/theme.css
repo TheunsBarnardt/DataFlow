@@ -137,3 +137,30 @@ select {
 .bf-cm-host .cm-scroller {
   overflow: auto;
 }
+
+/* Agent chat composer: keep textarea usable even when Tailwind has-* / arbitrary
+   height utilities are missing from the built assets/tailwind.css. */
+[data-slot="input-prompt"] {
+  display: flex;
+  flex-direction: column;
+  height: auto;
+  min-height: 0;
+  width: 100%;
+}
+[data-slot="input-prompt-control"] {
+  display: block;
+  width: 100%;
+  min-height: 64px;
+  max-height: 12rem;
+  resize: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+}
+[data-slot="input-prompt-footer"] {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem;
+}
