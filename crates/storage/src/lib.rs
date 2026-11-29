@@ -752,7 +752,36 @@ pub async fn list_schedules(db: &Db) -> Result<Vec<ScheduleDoc>> {
     let mut cursor = coll.find(doc! {}).await?;
     let mut out = Vec::new();
     while let Some(doc) = cursor.try_next().await? {
-        let mut s: ScheduleDoc = from_doc(doc.clone())?;
+        let mut normalized = doc.clone();
+        // chrono::DateTime serde expects RFC3339; BSON DateTime arrives as a map.
+        normalize_dt_field(&mut normalized, "nextRunAt");
+        // Legacy/bad rows may store cron as a document — coerce so one bad doc
+        // does not stall the entire schedule poller.
+        match normalized.get("cron") {
+            Some(Bson::String(_)) => {}
+            Some(other) => {
+                let s = match other {
+                    Bson::Document(d) => d
+                        .get("value")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| d.get("expr").and_then(|v| v.as_str()))
+                        .unwrap_or("0 * * * *")
+                        .to_string(),
+                    _ => other.to_string(),
+                };
+                normalized.insert("cron", s);
+            }
+            None => {
+                normalized.insert("cron", "0 * * * *");
+            }
+        }
+        let mut s: ScheduleDoc = match from_doc(normalized) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "skipping unreadable schedule document");
+                continue;
+            }
+        };
         if s.id.is_none() {
             if let Some(Bson::ObjectId(oid)) = doc.get("_id") {
                 s.id = Some(oid.to_hex());

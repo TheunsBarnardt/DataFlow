@@ -8,7 +8,7 @@ use crate::components::panels::{json_id, json_string};
 use crate::components::ui::{
     Alert, AlertDescription, AlertVariant, Attachment, AttachmentAction, AttachmentActions,
     AttachmentContent, AttachmentDescription, AttachmentMedia, AttachmentTitle, Avatar,
-    AvatarFallback, AvatarSize, Bubble, BubbleContent, BubbleVariant, Button, ButtonSize,
+    AvatarFallback, Bubble, BubbleContent, BubbleVariant, Button, ButtonSize,
     ButtonVariant, InputGroupButton, InputGroupButtonSize, InputPrompt, InputPromptFooter,
     InputPromptSubmit, InputPromptTextarea, InputPromptTools, Marker, MarkerContent, MarkerIcon,
     MarkerVariant, Message, MessageAlign, MessageAvatar, MessageContent, MessageHeader,

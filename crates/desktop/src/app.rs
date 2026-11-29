@@ -76,7 +76,8 @@ pub fn App() -> Element {
     let mut flow_nodes = use_signal(Vec::<Node<StudioNodeData>>::new);
     let mut flow_edges = use_signal(Vec::<Edge>::new);
     let mut creating = use_signal(|| false);
-    let mut workflow_loading = use_signal(|| false);
+    // Survives soft/hard workflow reloads so Agent stays open after send / canvas updates.
+    let mut agent_open = use_signal(|| false);
     let mut toast = use_signal(|| None::<String>);
     let mut details_open = use_signal(|| false);
     let mut run_logs = use_signal(Vec::<serde_json::Value>::new);
@@ -122,17 +123,27 @@ pub fn App() -> Element {
     });
 
     let mut reload_workflow = move |id: String| {
-        workflow_loading.set(true);
-        // Show the canvas when opening a workflow (e.g. API method row) —
-        // do not auto-open the first node's editor.
-        details_open.set(false);
-        workflow_doc.set(None);
-        flow_nodes.set(vec![]);
-        flow_edges.set(vec![]);
-        doc_nodes.set(vec![]);
-        doc_edges.set(vec![]);
-        run_logs.set(vec![]);
-        workflow_name.set("Loading…".into());
+        let loaded_id = workflow_doc().as_ref().and_then(|w| {
+            w.get("_id")
+                .or_else(|| w.get("id"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        });
+        // Same workflow already on canvas (agent send / update_workflow): refresh in place
+        // so WorkflowEditor + Agent drawer are not unmounted.
+        let soft = editor_open() && loaded_id.as_deref() == Some(id.as_str());
+        if !soft {
+            // Show the canvas when opening a workflow (e.g. API method row) —
+            // do not auto-open the first node's editor.
+            details_open.set(false);
+            workflow_doc.set(None);
+            flow_nodes.set(vec![]);
+            flow_edges.set(vec![]);
+            doc_nodes.set(vec![]);
+            doc_edges.set(vec![]);
+            run_logs.set(vec![]);
+            workflow_name.set("Loading…".into());
+        }
         spawn(async move {
             match crate::api::get_json(&format!("/api/workflows/{id}")).await {
                 Ok(v) => {
@@ -159,10 +170,8 @@ pub fn App() -> Element {
                     flow_nodes.set(fnodes);
                     flow_edges.set(fedges);
                     workflow_doc.set(Some(wf));
-                    workflow_loading.set(false);
                 }
                 Err(e) => {
-                    workflow_loading.set(false);
                     toast.set(Some(e));
                 }
             }
@@ -236,6 +245,7 @@ pub fn App() -> Element {
                     on_back: move |_| {
                         section.set(NavSection::Dashboard);
                         editor_open.set(false);
+                        agent_open.set(false);
                     },
                 }
             } else {
@@ -251,12 +261,15 @@ pub fn App() -> Element {
                             // Sidebar → list; keep selection only when Back from editor.
                             api_project_id.set(None);
                             editor_open.set(false);
+                            agent_open.set(false);
                         } else if s != NavSection::Workflows {
                             editor_open.set(false);
+                            agent_open.set(false);
                         }
                     },
                     on_new_workflow: move |_| {
                         creating.set(true);
+                        agent_open.set(false);
                         spawn(async move {
                             let body = serde_json::json!({ "name": "My workflow" });
                             match crate::api::post_json("/api/workflows", body).await {
@@ -303,7 +316,9 @@ pub fn App() -> Element {
 
             div { class: "flex min-h-0 min-w-0 flex-1 flex-col",
                 if show_editor {
-                    if workflow_loading() || workflow_doc().is_none() {
+                    // Only unmount when there is no doc yet. Soft reload (agent send /
+                    // canvas update) keeps workflow_doc so Agent stays mounted.
+                    if workflow_doc().is_none() {
                         PageLoader { label: "Loading workflow…" }
                     } else if let Some(id) = selected_id() {
                         WorkflowEditor {
@@ -311,6 +326,7 @@ pub fn App() -> Element {
                             workflow_name,
                             flow_nodes,
                             flow_edges,
+                            agent_open,
                             list_label: if section() == NavSection::Apis {
                                 "API Projects".to_string()
                             } else {
@@ -319,6 +335,7 @@ pub fn App() -> Element {
                             refresh_key: refresh_key(),
                             on_back: move |_| {
                                 editor_open.set(false);
+                                agent_open.set(false);
                                 if section() == NavSection::Apis {
                                     // Keep api_project_id so detail view restores.
                                 }
@@ -546,11 +563,12 @@ pub fn App() -> Element {
                             doc_edges,
                             on_toast: move |msg: String| toast.set(Some(msg)),
                             on_open_workflow: move |new_id: String| {
-                                selected_id.set(Some(new_id.clone()));
-                                editor_open.set(true);
-                                reload_workflow(new_id);
-                                refresh_key.with_mut(|k| *k += 1);
-                            },
+                            // Keep Agent open when the chat opens/creates another canvas.
+                            selected_id.set(Some(new_id.clone()));
+                            editor_open.set(true);
+                            reload_workflow(new_id);
+                            refresh_key.with_mut(|k| *k += 1);
+                        },
                             run_logs,
                             open_nodes_tick,
                             pending_add,
@@ -876,6 +894,7 @@ pub fn App() -> Element {
                     DashboardPanel {
                         refresh_key: refresh_key(),
                         on_open_workflow: move |id: String| {
+                            agent_open.set(false);
                             selected_id.set(Some(id.clone()));
                             section.set(NavSection::Workflows);
                             editor_open.set(true);
@@ -901,12 +920,14 @@ pub fn App() -> Element {
                         creating: creating(),
                         exclude_api: true,
                         on_open: move |id: String| {
+                            agent_open.set(false);
                             selected_id.set(Some(id.clone()));
                             editor_open.set(true);
                             reload_workflow(id);
                         },
                         on_create: move |_| {
                             creating.set(true);
+                            agent_open.set(false);
                             spawn(async move {
                                 let body = serde_json::json!({ "name": "My workflow" });
                                 match crate::api::post_json("/api/workflows", body).await {
@@ -947,6 +968,7 @@ pub fn App() -> Element {
                             api_project_id.set(id);
                         })),
                         on_open_workflow: move |id: String| {
+                            agent_open.set(false);
                             selected_id.set(Some(id.clone()));
                             section.set(NavSection::Apis);
                             editor_open.set(true);

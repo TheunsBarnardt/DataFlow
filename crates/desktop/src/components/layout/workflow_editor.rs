@@ -51,6 +51,8 @@ pub fn WorkflowEditor(
     workflow_name: Signal<String>,
     flow_nodes: Signal<Vec<Node<StudioNodeData>>>,
     flow_edges: Signal<Vec<Edge>>,
+    /// Owned by App so Agent stays open across send / canvas reload remounts.
+    mut agent_open: Signal<bool>,
     #[props(default = "Projects".to_string())] list_label: String,
     on_back: EventHandler<()>,
     on_save: EventHandler<()>,
@@ -73,7 +75,6 @@ pub fn WorkflowEditor(
     let mut tab = use_signal(|| EditorTab::Editor);
     let mut saving = use_signal(|| false);
     let mut running = use_signal(|| false);
-    let mut agent_open = use_signal(|| false);
     let mut nodes_open = use_signal(|| false);
     let mut triggers_only = use_signal(|| false);
     let mut renaming = use_signal(|| false);
@@ -326,13 +327,14 @@ pub fn WorkflowEditor(
                             class: "absolute right-0 top-full z-50 mt-1 min-w-[12rem] rounded-md border bg-card p-1 text-sm shadow-md",
                             onclick: move |e| e.stop_propagation(),
                             div { class: "px-2 py-1.5 text-xs font-medium text-muted-foreground", "Workflow" }
-                            button {
-                                r#type: "button",
-                                class: "flex w-full items-center justify-between gap-4 rounded-sm px-2 py-1.5 hover:bg-accent",
+                            div {
+                                class: "flex w-full items-center justify-between gap-4 rounded-sm px-2 py-1.5 hover:bg-accent cursor-pointer",
                                 onclick: {
                                     let toast_cb = on_toast.clone();
+                                    let id = wf_id_menu_active.clone();
                                     move |_| {
-                                        let id = wf_id_menu_active.clone();
+                                        let id = id.clone();
+                                        let toast_cb = toast_cb.clone();
                                         let next = !workflow_enabled();
                                         if next {
                                             // Activate: readiness + schedule bind
@@ -378,10 +380,60 @@ pub fn WorkflowEditor(
                                 span {
                                     if workflow_enabled() { "Active" } else { "Inactive" }
                                 }
-                                Switch {
-                                    checked: workflow_enabled(),
-                                    size: Some("sm".into()),
-                                    on_checked_change: |_| {},
+                                // Stop nested click so Switch + row don't double-toggle.
+                                div {
+                                    onclick: move |e| e.stop_propagation(),
+                                    Switch {
+                                        checked: workflow_enabled(),
+                                        size: Some("sm".into()),
+                                        on_checked_change: {
+                                            let toast_cb = on_toast.clone();
+                                            let id = wf_id_menu_active.clone();
+                                            move |next: bool| {
+                                                let id = id.clone();
+                                                let toast_cb = toast_cb.clone();
+                                                if next {
+                                                    spawn(async move {
+                                                        match crate::api::post_json(
+                                                            &format!("/api/workflows/{id}/activate"),
+                                                            serde_json::json!({}),
+                                                        )
+                                                        .await
+                                                        {
+                                                            Ok(v) => {
+                                                                workflow_enabled.set(true);
+                                                                if let Some(r) = v.get("readiness") {
+                                                                    readiness_ok.set(
+                                                                        r.get("ok").and_then(|x| x.as_bool()).unwrap_or(true),
+                                                                    );
+                                                                    if let Some(l) = r
+                                                                        .get("runtimeAiLabel")
+                                                                        .and_then(|x| x.as_str())
+                                                                    {
+                                                                        runtime_ai_label.set(l.to_string());
+                                                                    }
+                                                                }
+                                                            }
+                                                            Err(e) => {
+                                                                if let Some(cb) = toast_cb {
+                                                                    cb.call(format!("Activate failed: {e}"));
+                                                                }
+                                                            }
+                                                        }
+                                                    });
+                                                } else {
+                                                    workflow_enabled.set(false);
+                                                    spawn(async move {
+                                                        let _ = crate::api::patch_json(
+                                                            &format!("/api/workflows/{id}"),
+                                                            serde_json::json!({ "enabled": false }),
+                                                        )
+                                                        .await;
+                                                    });
+                                                }
+                                            }
+                                        },
+                                    }
                                 }
                             }
                             button {
