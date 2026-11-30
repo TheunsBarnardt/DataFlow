@@ -8,8 +8,9 @@ use crate::components::panels::{json_id, json_string};
 use crate::components::ui::{
     Alert, AlertDescription, AlertVariant, Attachment, AttachmentAction, AttachmentActions,
     AttachmentContent, AttachmentDescription, AttachmentMedia, AttachmentTitle, Avatar,
-    AvatarFallback, Bubble, BubbleContent, BubbleVariant, Button, ButtonSize,
-    ButtonVariant, InputGroupButton, InputGroupButtonSize, InputPrompt, InputPromptFooter,
+    AvatarFallback, Badge, BadgeVariant, Bubble, BubbleContent, BubbleVariant, Button, ButtonSize,
+    ButtonVariant, Card, CardContent, CardDescription, CardFooter, CardHeader, CardSize,
+    CardTitle, InputGroupButton, InputGroupButtonSize, InputPrompt, InputPromptFooter,
     InputPromptSubmit, InputPromptTextarea, InputPromptTools, Marker, MarkerContent, MarkerIcon,
     MarkerVariant, Message, MessageAlign, MessageAvatar, MessageContent, MessageHeader,
     ResizableHandle, ResizableOrientation, ResizablePanel, ResizablePanelGroup, Separator,
@@ -200,6 +201,134 @@ pub enum OpenTargetKind {
     ApiProject,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum ChatMode {
+    Plan,
+    #[default]
+    Agent,
+}
+
+impl ChatMode {
+    fn as_api(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PlanProposal {
+    title: String,
+    summary: String,
+    steps: Vec<String>,
+    nodes: Vec<(String, String)>,
+    create: String,
+    name: String,
+    credentials: Vec<String>,
+    risks: Vec<String>,
+    raw: String,
+}
+
+fn parse_plan_proposal(content: &str) -> Option<PlanProposal> {
+    let v: serde_json::Value = serde_json::from_str(content).ok()?;
+    let title = v
+        .get("title")
+        .map(json_string)
+        .filter(|s| !s.is_empty())?;
+    let steps: Vec<String> = v
+        .get("steps")
+        .and_then(|s| s.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(json_string)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if steps.is_empty() {
+        return None;
+    }
+    let nodes = v
+        .get("nodes")
+        .and_then(|n| n.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|n| {
+                    let ty = n.get("type").map(json_string).filter(|s| !s.is_empty())?;
+                    let purpose = n.get("purpose").map(json_string).unwrap_or_default();
+                    Some((ty, purpose))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let list = |key: &str| -> Vec<String> {
+        v.get(key)
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(json_string)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    Some(PlanProposal {
+        title,
+        summary: v.get("summary").map(json_string).unwrap_or_default(),
+        steps,
+        nodes,
+        create: v
+            .get("create")
+            .map(json_string)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "workflow".into()),
+        name: v.get("name").map(json_string).unwrap_or_default(),
+        credentials: list("credentials"),
+        risks: list("risks"),
+        raw: content.to_string(),
+    })
+}
+
+fn build_prompt_from_plan(plan: &PlanProposal) -> String {
+    let mut out = String::from(
+        "Build now. Implement this approved plan exactly. Do not ask for more confirmation.\n\n",
+    );
+    out.push_str(&format!("# {}\n", plan.title));
+    if !plan.summary.is_empty() {
+        out.push_str(&plan.summary);
+        out.push_str("\n\n");
+    }
+    out.push_str("Steps:\n");
+    for (i, step) in plan.steps.iter().enumerate() {
+        out.push_str(&format!("{}. {}\n", i + 1, step));
+    }
+    if !plan.nodes.is_empty() {
+        out.push_str("\nNodes:\n");
+        for (ty, purpose) in &plan.nodes {
+            if purpose.is_empty() {
+                out.push_str(&format!("- {ty}\n"));
+            } else {
+                out.push_str(&format!("- {ty}: {purpose}\n"));
+            }
+        }
+    }
+    if !plan.name.is_empty() {
+        out.push_str(&format!("\nName: {}\n", plan.name));
+    }
+    out.push_str(&format!("Create: {}\n", plan.create));
+    if !plan.credentials.is_empty() {
+        out.push_str("\nCredentials needed later:\n");
+        for c in &plan.credentials {
+            out.push_str(&format!("- {c}\n"));
+        }
+    }
+    out.push_str("\nApproved plan JSON:\n```json\n");
+    out.push_str(&plan.raw);
+    out.push_str("\n```\n");
+    out
+}
+
 fn open_target_from_tool_content(content: &str) -> Option<(OpenTargetKind, String)> {
     let v: serde_json::Value = serde_json::from_str(content).ok()?;
     let open = v.get("open");
@@ -272,6 +401,14 @@ pub fn ChatPanel(
     let mut err = use_signal(|| None::<String>);
     let mut pending_attachment = use_signal(|| None::<String>);
     let mut confirm_clear_history = use_signal(|| false);
+    /// Home defaults to Plan so users can design before creating; editor defaults to Agent.
+    let mut chat_mode = use_signal(|| {
+        if home_mode {
+            ChatMode::Plan
+        } else {
+            ChatMode::Agent
+        }
+    });
 
     let wf_id = workflow_id.clone().unwrap_or_default();
 
@@ -386,15 +523,19 @@ pub fn ChatPanel(
         busy() || thread().is_none() || (text().trim().is_empty() && pending_attachment().is_none());
 
     let wf_for_send = wf_id.clone();
-    let send_message = EventHandler::new(move |_| {
+    /// `None` = composer text; `Some(content)` = explicit send (e.g. Build).
+    let send_message = EventHandler::new(move |override_content: Option<String>| {
         let Some(t) = thread() else { return };
         let tid = json_id(&t);
-        let mut content = text().trim().to_string();
-        if let Some(att) = pending_attachment() {
-            if content.is_empty() {
-                content = att;
-            } else if !content.contains(&att) {
-                content = format!("{content}\n\n{att}");
+        let from_override = override_content.is_some();
+        let mut content = override_content.unwrap_or_else(|| text().trim().to_string());
+        if !from_override {
+            if let Some(att) = pending_attachment() {
+                if content.is_empty() {
+                    content = att;
+                } else if !content.contains(&att) {
+                    content = format!("{content}\n\n{att}");
+                }
             }
         }
         if content.is_empty() || busy() {
@@ -406,13 +547,14 @@ pub fn ChatPanel(
         let open_wf = on_open_workflow;
         let open_api = on_open_api_project;
         let home = home_mode;
+        let mode = chat_mode().as_api();
         let wf = wf_for_send.clone();
         spawn(async move {
             let path = format!("/api/threads/{tid}/messages");
             let body = if wf.is_empty() {
-                serde_json::json!({ "content": content })
+                serde_json::json!({ "content": content, "mode": mode })
             } else {
-                serde_json::json!({ "content": content, "workflowId": wf })
+                serde_json::json!({ "content": content, "workflowId": wf, "mode": mode })
             };
             match crate::api::post_json(&path, body).await {
                 Ok(v) => {
@@ -467,9 +609,11 @@ pub fn ChatPanel(
     let send_on_submit = send_message.clone();
     let send_on_click = send_message.clone();
     let send_starter = send_message.clone();
+    let send_build = send_message.clone();
     let wf_for_new = wf_id.clone();
     let heading = if home_mode { "Home" } else { "Agent" };
     let show_starters = home_mode && turns.is_empty() && !busy();
+    let is_plan = chat_mode() == ChatMode::Plan;
 
     rsx! {
         div {
@@ -821,7 +965,11 @@ pub fn ChatPanel(
                                             div { class: "space-y-1",
                                                 h3 { class: "text-base font-semibold tracking-tight", "What do you want to build?" }
                                                 p { class: "text-sm text-muted-foreground",
-                                                    "Start a conversation, or jump straight into a new flow or API project."
+                                                    if is_plan {
+                                                        "Plan mode — I'll propose a plan you can review, then press Build when you're happy."
+                                                    } else {
+                                                        "Agent mode — create flows and APIs, or jump in with a starter."
+                                                    }
                                                 }
                                             }
                                             div { class: "flex w-full flex-col gap-2 sm:flex-row sm:flex-wrap sm:justify-center",
@@ -830,11 +978,16 @@ pub fn ChatPanel(
                                                     size: ButtonSize::Sm,
                                                     class: Some("justify-start sm:justify-center".into()),
                                                     onclick: move |_| {
-                                                        if let Some(h) = on_create_workflow_quick.as_ref() {
+                                                        if is_plan {
+                                                            send_starter.call(Some(
+                                                                "Plan a new workflow for me and propose_plan when ready.".into(),
+                                                            ));
+                                                        } else if let Some(h) = on_create_workflow_quick.as_ref() {
                                                             h.call(());
                                                         } else {
-                                                            text.set("Create a new workflow for me".into());
-                                                            send_starter.call(());
+                                                            send_starter.call(Some(
+                                                                "Create a new workflow for me".into(),
+                                                            ));
                                                         }
                                                     },
                                                     Folder { class: Some("mr-1.5 h-4 w-4".into()) }
@@ -845,11 +998,16 @@ pub fn ChatPanel(
                                                     size: ButtonSize::Sm,
                                                     class: Some("justify-start sm:justify-center".into()),
                                                     onclick: move |_| {
-                                                        if let Some(h) = on_create_api_project_quick.as_ref() {
+                                                        if is_plan {
+                                                            send_starter.call(Some(
+                                                                "Plan a new API project for me and propose_plan when ready.".into(),
+                                                            ));
+                                                        } else if let Some(h) = on_create_api_project_quick.as_ref() {
                                                             h.call(());
                                                         } else {
-                                                            text.set("Create a new API project for me".into());
-                                                            send_starter.call(());
+                                                            send_starter.call(Some(
+                                                                "Create a new API project for me".into(),
+                                                            ));
                                                         }
                                                     },
                                                     Globe { class: Some("mr-1.5 h-4 w-4".into()) }
@@ -860,7 +1018,13 @@ pub fn ChatPanel(
                                                     size: ButtonSize::Sm,
                                                     class: Some("justify-start sm:justify-center".into()),
                                                     onclick: move |_| {
-                                                        text.set("Build a webhook → HTTP request flow".into());
+                                                        if is_plan {
+                                                            send_starter.call(Some(
+                                                                "Plan a webhook → HTTP request flow and propose_plan when ready.".into(),
+                                                            ));
+                                                        } else {
+                                                            text.set("Build a webhook → HTTP request flow".into());
+                                                        }
                                                     },
                                                     "Webhook → HTTP flow"
                                                 }
@@ -905,52 +1069,144 @@ pub fn ChatPanel(
                                                     div { key: "{key}", class: "flex flex-col gap-2",
                                                         for tool in tools {
                                                             {
-                                                                let tool_open =
-                                                                    open_target_from_tool_content(
-                                                                        &tool.content,
-                                                                    );
-                                                                let open_wf_btn = on_open_workflow;
-                                                                let open_api_btn = on_open_api_project;
-                                                                rsx! {
-                                                                    details { key: "{tool.id}", class: "w-full min-w-0",
-                                                                        summary { class: "list-none marker:content-none",
-                                                                            Marker {
-                                                                                MarkerIcon { Wrench {} }
-                                                                                MarkerContent {
-                                                                                    "{format_tool_title(tool.tool_name.as_deref())}"
+                                                                let plan = if tool.tool_name.as_deref()
+                                                                    == Some("propose_plan")
+                                                                {
+                                                                    parse_plan_proposal(&tool.content)
+                                                                } else {
+                                                                    None
+                                                                };
+                                                                if let Some(plan) = plan {
+                                                                    let build_prompt =
+                                                                        build_prompt_from_plan(&plan);
+                                                                    let send_build_btn = send_build.clone();
+                                                                    rsx! {
+                                                                        Card {
+                                                                            key: "{tool.id}",
+                                                                            size: CardSize::Sm,
+                                                                            class: Some("border-[var(--brand)]/30 bg-card".into()),
+                                                                            CardHeader { class: Some("border-b pb-3".into()),
+                                                                                div { class: "flex items-start justify-between gap-2",
+                                                                                    div { class: "min-w-0 space-y-1",
+                                                                                        Badge { variant: BadgeVariant::Secondary, "Plan" }
+                                                                                        CardTitle { class: Some("text-sm".into()), "{plan.title}" }
+                                                                                        if !plan.summary.is_empty() {
+                                                                                            CardDescription { "{plan.summary}" }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                            CardContent { class: Some("space-y-3 pt-3".into()),
+                                                                                ol { class: "list-decimal space-y-1.5 pl-4 text-sm text-foreground",
+                                                                                    for step in plan.steps.iter() {
+                                                                                        li { "{step}" }
+                                                                                    }
+                                                                                }
+                                                                                if !plan.nodes.is_empty() {
+                                                                                    div { class: "space-y-1",
+                                                                                        p { class: "text-[11px] font-medium uppercase tracking-wide text-muted-foreground", "Nodes" }
+                                                                                        ul { class: "space-y-1 text-sm",
+                                                                                            for (ty, purpose) in plan.nodes.iter() {
+                                                                                                li { class: "flex flex-wrap gap-x-2",
+                                                                                                    span { class: "font-medium", "{ty}" }
+                                                                                                    if !purpose.is_empty() {
+                                                                                                        span { class: "text-muted-foreground", "— {purpose}" }
+                                                                                                    }
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                                if !plan.credentials.is_empty() || !plan.risks.is_empty() {
+                                                                                    div { class: "grid gap-2 text-xs text-muted-foreground sm:grid-cols-2",
+                                                                                        if !plan.credentials.is_empty() {
+                                                                                            div {
+                                                                                                p { class: "font-medium text-foreground", "Credentials" }
+                                                                                                ul { class: "mt-1 list-disc pl-4",
+                                                                                                    for c in plan.credentials.iter() {
+                                                                                                        li { "{c}" }
+                                                                                                    }
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                        if !plan.risks.is_empty() {
+                                                                                            div {
+                                                                                                p { class: "font-medium text-foreground", "Risks" }
+                                                                                                ul { class: "mt-1 list-disc pl-4",
+                                                                                                    for r in plan.risks.iter() {
+                                                                                                        li { "{r}" }
+                                                                                                    }
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                            CardFooter { class: Some("justify-between gap-2 border-t pt-3".into()),
+                                                                                p { class: "text-[11px] text-muted-foreground",
+                                                                                    "Happy with this? Build switches to Agent and implements it."
+                                                                                }
+                                                                                Button {
+                                                                                    variant: ButtonVariant::Default,
+                                                                                    size: ButtonSize::Sm,
+                                                                                    disabled: busy(),
+                                                                                    onclick: move |_| {
+                                                                                        chat_mode.set(ChatMode::Agent);
+                                                                                        send_build_btn.call(Some(build_prompt.clone()));
+                                                                                    },
+                                                                                    "Build"
                                                                                 }
                                                                             }
                                                                         }
-                                                                        pre {
-                                                                            class: "mb-1 ml-6 overflow-x-auto border-l py-2 pr-2 pl-3 whitespace-pre-wrap text-xs text-foreground",
-                                                                            "{format_tool_result(&tool.content)}"
-                                                                        }
-                                                                        if home_mode {
-                                                                            if let Some((kind, id)) = tool_open {
-                                                                                {
-                                                                                    let id_btn = id.clone();
-                                                                                    rsx! {
-                                                                                        div { class: "mb-2 ml-6",
-                                                                                            Button {
-                                                                                                variant: ButtonVariant::Secondary,
-                                                                                                size: ButtonSize::Sm,
-                                                                                                onclick: move |_| {
+                                                                    }
+                                                                } else {
+                                                                    let tool_open =
+                                                                        open_target_from_tool_content(
+                                                                            &tool.content,
+                                                                        );
+                                                                    let open_wf_btn = on_open_workflow;
+                                                                    let open_api_btn = on_open_api_project;
+                                                                    rsx! {
+                                                                        details { key: "{tool.id}", class: "w-full min-w-0",
+                                                                            summary { class: "list-none marker:content-none",
+                                                                                Marker {
+                                                                                    MarkerIcon { Wrench {} }
+                                                                                    MarkerContent {
+                                                                                        "{format_tool_title(tool.tool_name.as_deref())}"
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                            pre {
+                                                                                class: "mb-1 ml-6 overflow-x-auto border-l py-2 pr-2 pl-3 whitespace-pre-wrap text-xs text-foreground",
+                                                                                "{format_tool_result(&tool.content)}"
+                                                                            }
+                                                                            if home_mode {
+                                                                                if let Some((kind, id)) = tool_open {
+                                                                                    {
+                                                                                        let id_btn = id.clone();
+                                                                                        rsx! {
+                                                                                            div { class: "mb-2 ml-6",
+                                                                                                Button {
+                                                                                                    variant: ButtonVariant::Secondary,
+                                                                                                    size: ButtonSize::Sm,
+                                                                                                    onclick: move |_| {
+                                                                                                        match kind {
+                                                                                                            OpenTargetKind::Workflow => {
+                                                                                                                if let Some(h) = open_wf_btn.as_ref() {
+                                                                                                                    h.call(id_btn.clone());
+                                                                                                                }
+                                                                                                            }
+                                                                                                            OpenTargetKind::ApiProject => {
+                                                                                                                if let Some(h) = open_api_btn.as_ref() {
+                                                                                                                    h.call(id_btn.clone());
+                                                                                                                }
+                                                                                                            }
+                                                                                                        }
+                                                                                                    },
                                                                                                     match kind {
-                                                                                                        OpenTargetKind::Workflow => {
-                                                                                                            if let Some(h) = open_wf_btn.as_ref() {
-                                                                                                                h.call(id_btn.clone());
-                                                                                                            }
-                                                                                                        }
-                                                                                                        OpenTargetKind::ApiProject => {
-                                                                                                            if let Some(h) = open_api_btn.as_ref() {
-                                                                                                                h.call(id_btn.clone());
-                                                                                                            }
-                                                                                                        }
+                                                                                                        OpenTargetKind::Workflow => "Open workflow",
+                                                                                                        OpenTargetKind::ApiProject => "Open API project",
                                                                                                     }
-                                                                                                },
-                                                                                                match kind {
-                                                                                                    OpenTargetKind::Workflow => "Open workflow",
-                                                                                                    OpenTargetKind::ApiProject => "Open API project",
                                                                                                 }
                                                                                             }
                                                                                         }
@@ -1027,11 +1283,18 @@ pub fn ChatPanel(
                                     }
                                 }
                             }
+                            if is_plan {
+                                p { class: "text-[11px] text-muted-foreground",
+                                    "Plan mode: I'll publish a plan card — press Build when you're happy."
+                                }
+                            }
                             InputPrompt {
                                 InputPromptTextarea {
                                     value: text,
                                     placeholder: Some(if thread().is_none() {
                                         "Starting chat…".into()
+                                    } else if is_plan {
+                                        "Describe the flow to plan (no changes until Agent)…".into()
                                     } else if home_mode {
                                         "Ask to create a workflow or API project…".into()
                                     } else {
@@ -1040,10 +1303,34 @@ pub fn ChatPanel(
                                     // Never hard-disable the box for "no thread" — that made the
                                     // composer look dead while the thread request was in flight.
                                     disabled: false,
-                                    on_submit: move |_| send_on_submit.call(()),
+                                    on_submit: move |_| send_on_submit.call(None),
                                 }
                                 InputPromptFooter {
                                     InputPromptTools {
+                                        div {
+                                            class: "inline-flex items-center rounded-md border bg-muted/40 p-0.5",
+                                            title: "Plan designs without changes; Agent creates and edits",
+                                            button {
+                                                r#type: "button",
+                                                class: if is_plan {
+                                                    "rounded px-2 py-0.5 text-[11px] font-medium bg-background text-foreground shadow-sm"
+                                                } else {
+                                                    "rounded px-2 py-0.5 text-[11px] font-medium text-muted-foreground hover:text-foreground"
+                                                },
+                                                onclick: move |_| chat_mode.set(ChatMode::Plan),
+                                                "Plan"
+                                            }
+                                            button {
+                                                r#type: "button",
+                                                class: if !is_plan {
+                                                    "rounded px-2 py-0.5 text-[11px] font-medium bg-background text-foreground shadow-sm"
+                                                } else {
+                                                    "rounded px-2 py-0.5 text-[11px] font-medium text-muted-foreground hover:text-foreground"
+                                                },
+                                                onclick: move |_| chat_mode.set(ChatMode::Agent),
+                                                "Agent"
+                                            }
+                                        }
                                         InputGroupButton {
                                             size: InputGroupButtonSize::IconXs,
                                             title: Some("Attach workflow JSON from clipboard/text".into()),
@@ -1067,7 +1354,7 @@ pub fn ChatPanel(
                                     }
                                     InputPromptSubmit {
                                         disabled: is_submit_disabled,
-                                        onclick: move |_| send_on_click.call(()),
+                                        onclick: move |_| send_on_click.call(None),
                                         ArrowUp {}
                                     }
                                 }

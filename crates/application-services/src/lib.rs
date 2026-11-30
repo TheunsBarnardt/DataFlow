@@ -5,6 +5,7 @@ mod mcp;
 mod readiness;
 mod schedule_poller;
 
+pub use agent::AgentChatMode;
 pub use readiness::{assess_workflow_readiness, WorkflowReadiness};
 pub use schedule_poller::{
     compute_next_run, cron_from_workflow, next_run_after, spawn_schedule_poller,

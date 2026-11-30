@@ -124,6 +124,9 @@ struct PostMessageBody {
     content: String,
     #[serde(default)]
     workflow_id: Option<String>,
+    /// `plan` = design only; `agent` (default) = create/edit with tools.
+    #[serde(default)]
+    mode: Option<String>,
 }
 
 async fn post_message(
@@ -136,10 +139,11 @@ async fn post_message(
     if content.is_empty() {
         return error_response("content is required");
     }
+    let mode = botflow_application_services::AgentChatMode::parse(body.mode.as_deref());
     let (aid, alabel) = audit_actor(&user);
     match state
         .app
-        .post_thread_message(&id, content, body.workflow_id, aid, alabel)
+        .post_thread_message(&id, content, body.workflow_id, mode, aid, alabel)
         .await
     {
         Ok(thread) => Json(json!({ "thread": thread_json(&thread) })).into_response(),

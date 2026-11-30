@@ -409,6 +409,161 @@ fn tool_defs() -> Value {
     ])
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentChatMode {
+    /// Design the flow in prose / draft JSON; no creates or edits.
+    Plan,
+    /// Create and mutate workflows / API projects with tools.
+    Agent,
+}
+
+impl AgentChatMode {
+    pub fn parse(s: Option<&str>) -> Self {
+        match s.map(|x| x.trim().to_ascii_lowercase()).as_deref() {
+            Some("plan") => Self::Plan,
+            _ => Self::Agent,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Agent => "agent",
+        }
+    }
+
+    pub fn is_plan(self) -> bool {
+        matches!(self, Self::Plan)
+    }
+}
+
+fn plan_tool_defs(workflow_bound: bool) -> Value {
+    let mut tools = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "propose_plan",
+                "description": "Publish a structured build plan for the user to review. Call this when the design is ready so they can press Build. Does not create or edit anything.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": {
+                            "type": "string",
+                            "description": "Short plan title"
+                        },
+                        "summary": {
+                            "type": "string",
+                            "description": "One or two sentences describing the outcome"
+                        },
+                        "steps": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Ordered implementation steps"
+                        },
+                        "nodes": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "type": { "type": "string" },
+                                    "purpose": { "type": "string" }
+                                },
+                                "required": ["type"],
+                                "additionalProperties": false
+                            },
+                            "description": "Proposed runtime-ready node types and why"
+                        },
+                        "create": {
+                            "type": "string",
+                            "enum": ["workflow", "apiProject"],
+                            "description": "What Agent should create when the user builds"
+                        },
+                        "name": {
+                            "type": "string",
+                            "description": "Suggested workflow or API project name"
+                        },
+                        "draftWorkflow": {
+                            "type": "object",
+                            "description": "Optional draft WorkflowDoc (camelCase) for Agent to apply on Build"
+                        },
+                        "credentials": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Credentials or secrets the user must bind later"
+                        },
+                        "risks": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Risks or open questions"
+                        }
+                    },
+                    "required": ["title", "steps"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "list_node_types",
+                "description": "List runtime-ready node types (default). Pass includeStubs=true for the full catalog.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "includeStubs": { "type": "boolean" }
+                    },
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "get_node_schema",
+                "description": "Get parameter schema/defaults for a node type.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "type": { "type": "string" }
+                    },
+                    "required": ["type"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+    ];
+    if workflow_bound {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "get_workflow",
+                "description": "Load the current workflow document to ground the plan (read-only).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            }
+        }));
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "validate_workflow",
+                "description": "Validate a proposed WorkflowDoc without saving (includes readiness).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "workflow": { "type": "object" }
+                    },
+                    "required": ["workflow"],
+                    "additionalProperties": false
+                }
+            }
+        }));
+    }
+    Value::Array(tools)
+}
+
 fn home_system_prompt() -> String {
     r#"You are the BotFlow studio Agent on the Home workspace. Help the user start work: create workflows (flows) or API projects, then guide them.
 
@@ -416,10 +571,25 @@ Rules:
 - No workflow is open yet. To build a flow, call create_workflow (with an optional workflow graph). That binds this chat to the new flow so you can keep editing it in later turns.
 - To start an HTTP API surface, call create_api_project.
 - Prefer create_workflow for automations, schedules, webhooks, and integrations. Prefer create_api_project when they want a versioned API / endpoints.
+- When the user says Build / implement an approved plan, follow that plan exactly: create the named resource and apply draftWorkflow if present; otherwise build from the listed nodes/steps.
 - Workflow JSON uses camelCase. Each node needs: id, type, name, position {x,y}, parameters. Edges need: id, source, target.
 - Use ONLY runtime-ready types from list_node_types. Never invent types or stubs.
 - Minimal runtime AI: do NOT add llm / aiTransform unless the user needs summarization, free-text classification, or drafting.
 - After creating something, briefly confirm the name and id, and tell them they can open it from Home or keep chatting to refine the flow.
+- Never invent node types that are not in the registry."#
+        .into()
+}
+
+fn home_plan_system_prompt() -> String {
+    r#"You are the BotFlow studio planner on the Home workspace. The user is in Plan mode (like Cursor Plan).
+
+Rules:
+- Do NOT create workflows, API projects, or change any saved data. Mutating tools are blocked.
+- Clarify the goal briefly, then publish a reviewable plan with propose_plan (title, steps, nodes, create=workflow|apiProject, optional name/draftWorkflow/credentials/risks).
+- Always call propose_plan when the design is ready so the UI shows a Build button. Do not only write the plan in prose.
+- Use list_node_types / get_node_schema to ground node types. Never invent stubs.
+- Minimal runtime AI: do NOT propose llm / aiTransform unless they need summarization, free-text classification, or drafting.
+- After propose_plan, tell them they can press Build when happy, or reply with changes so you can propose an updated plan.
 - Never invent node types that are not in the registry."#
         .into()
 }
@@ -441,21 +611,43 @@ Rules:
 - After updating, mention readiness: whether runtime AI is used, and any non-ready nodes.
 - To make a flow run on a schedule without further chat: set_schedule + activate_workflow (after credentials are bound).
 - You may create_api_project if they ask for a new API while editing a flow.
+- When the user says Build / implement an approved plan, apply it to this open workflow (update_workflow from draftWorkflow or the listed steps). Prefer get_workflow first.
 - Never invent node types that are not in the registry."#
     )
 }
 
-fn system_prompt_for(workflow_id: Option<&str>) -> String {
-    match workflow_id {
-        Some(id) if !id.is_empty() => system_prompt(id),
-        _ => home_system_prompt(),
+fn plan_system_prompt(workflow_id: &str) -> String {
+    format!(
+        r#"You are the BotFlow studio planner. The user is in Plan mode (like Cursor Plan) for workflow `{workflow_id}`.
+
+Rules:
+- Do NOT update, activate, schedule, run, or create resources. Read-only tools only plus propose_plan.
+- Inspect the open flow when useful (get_workflow), then publish a reviewable plan with propose_plan. Always call propose_plan when ready so the UI shows Build.
+- Prefer set / if / filter / httpRequest / outlook / sendEmail over llm unless generative judgment is required.
+- Put draft changes in draftWorkflow when you can; include credentials/risks.
+- After propose_plan, tell them to press Build when happy, or reply with revisions for an updated propose_plan.
+- Never invent node types that are not in the registry."#
+    )
+}
+
+fn system_prompt_for(workflow_id: Option<&str>, mode: AgentChatMode) -> String {
+    match (mode, workflow_id) {
+        (AgentChatMode::Plan, Some(id)) if !id.is_empty() => plan_system_prompt(id),
+        (AgentChatMode::Plan, _) => home_plan_system_prompt(),
+        (AgentChatMode::Agent, Some(id)) if !id.is_empty() => system_prompt(id),
+        (AgentChatMode::Agent, _) => home_system_prompt(),
     }
 }
 
-fn tool_defs_for(workflow_id: Option<&str>) -> Value {
-    match workflow_id {
-        Some(id) if !id.is_empty() => tool_defs(),
-        _ => home_tool_defs(),
+fn tool_defs_for(workflow_id: Option<&str>, mode: AgentChatMode) -> Value {
+    let bound = workflow_id.map(|s| !s.is_empty()).unwrap_or(false);
+    if mode.is_plan() {
+        return plan_tool_defs(bound);
+    }
+    if bound {
+        tool_defs()
+    } else {
+        home_tool_defs()
     }
 }
 
@@ -904,6 +1096,7 @@ impl AppState {
         thread_id: &str,
         content: String,
         workflow_id: Option<String>,
+        mode: AgentChatMode,
         actor_id: &str,
         actor: &str,
     ) -> Result<ThreadDoc> {
@@ -931,7 +1124,22 @@ impl AppState {
             thread.title = title_from_user(&content);
         }
 
+        // Plan mode never mutates from pasted JSON — ask them to switch to Agent.
+        if mode.is_plan() {
+            if try_parse_workflow_json(&content).is_some() {
+                thread.messages.push(storage::new_message(
+                    "assistant",
+                    "That looks like workflow JSON. You're in Plan mode, so nothing was saved.\n\
+                     Review the draft here, then switch to Agent mode and paste it again (or ask me to apply the plan).",
+                ));
+                return storage::replace_thread(&self.db, thread_id, thread)
+                    .await?
+                    .ok_or_else(|| anyhow!("thread not found"));
+            }
+        }
+
         // Direct JSON apply path (works without API key). On Home, create a flow first.
+        if !mode.is_plan() {
         if let Some(raw) = try_parse_workflow_json(&content) {
             let wid = match thread
                 .workflow_id
@@ -1017,6 +1225,7 @@ impl AppState {
                 .await?
                 .ok_or_else(|| anyhow!("thread not found"));
         }
+        } // !mode.is_plan() JSON apply
 
         let cfg = self.resolve_agent_llm().await?;
         if cfg.provider.is_cli() {
@@ -1037,7 +1246,7 @@ impl AppState {
                         .ok_or_else(|| anyhow!("thread not found"));
                 }
             }
-            self.run_cli_agent_loop(&mut thread, &cfg, actor_id, actor)
+            self.run_cli_agent_loop(&mut thread, &cfg, mode, actor_id, actor)
                 .await?;
         } else {
             if cfg.api_key.is_empty() {
@@ -1058,7 +1267,7 @@ impl AppState {
                     .ok_or_else(|| anyhow!("thread not found"));
             }
 
-            self.run_agent_loop(&mut thread, &cfg, actor_id, actor)
+            self.run_agent_loop(&mut thread, &cfg, mode, actor_id, actor)
                 .await?;
         }
 
@@ -1099,6 +1308,7 @@ impl AppState {
         &self,
         thread: &mut ThreadDoc,
         cfg: &AgentLlmConfig,
+        mode: AgentChatMode,
         actor_id: &str,
         actor: &str,
     ) -> Result<()> {
@@ -1136,9 +1346,9 @@ impl AppState {
 
         for _ in 0..MAX_TOOL_ROUNDS {
             let wid_ref = thread.workflow_id.as_deref().filter(|s| !s.is_empty());
-            let mut system = system_prompt_for(wid_ref);
+            let mut system = system_prompt_for(wid_ref, mode);
             system.push_str(&self.preference_instruction_block().await.unwrap_or_default());
-            let tools = tool_defs_for(wid_ref);
+            let tools = tool_defs_for(wid_ref, mode);
             let prompt = crate::cli_sidecar::build_round_prompt(&system, &history, &tools);
             let round = match crate::cli_sidecar::complete_round(kind, &cfg.model, &prompt, token)
                 .await
@@ -1184,6 +1394,7 @@ impl AppState {
                                 &call.name,
                                 &call.arguments,
                                 &mut thread.workflow_id,
+                                mode,
                                 actor_id,
                                 actor,
                             )
@@ -1215,12 +1426,13 @@ impl AppState {
         &self,
         thread: &mut ThreadDoc,
         cfg: &AgentLlmConfig,
+        mode: AgentChatMode,
         actor_id: &str,
         actor: &str,
     ) -> Result<()> {
         let client = llm_http_client()?;
         let wid_ref = thread.workflow_id.as_deref().filter(|s| !s.is_empty());
-        let mut system = system_prompt_for(wid_ref);
+        let mut system = system_prompt_for(wid_ref, mode);
         system.push_str(&self.preference_instruction_block().await.unwrap_or_default());
         let mut messages = vec![json!({
             "role": "system",
@@ -1236,7 +1448,7 @@ impl AppState {
             let body = json!({
                 "model": cfg.model,
                 "messages": messages,
-                "tools": tool_defs_for(wid_ref),
+                "tools": tool_defs_for(wid_ref, mode),
                 "tool_choice": "auto",
             });
             let url = format!("{}/chat/completions", cfg.base_url);
@@ -1328,7 +1540,14 @@ impl AppState {
                 let args: Value = serde_json::from_str(args_raw).unwrap_or_else(|_| json!({}));
 
                 let result = self
-                    .execute_agent_tool(name, &args, &mut thread.workflow_id, actor_id, actor)
+                    .execute_agent_tool(
+                        name,
+                        &args,
+                        &mut thread.workflow_id,
+                        mode,
+                        actor_id,
+                        actor,
+                    )
                     .await;
 
                 let result_str = match &result {
@@ -1360,10 +1579,64 @@ impl AppState {
         name: &str,
         args: &Value,
         workflow_id: &mut Option<String>,
+        mode: AgentChatMode,
         actor_id: &str,
         actor: &str,
     ) -> Result<Value> {
+        if mode.is_plan()
+            && !matches!(
+                name,
+                "propose_plan"
+                    | "list_node_types"
+                    | "get_node_schema"
+                    | "get_workflow"
+                    | "validate_workflow"
+            )
+        {
+            return Err(anyhow!(
+                "Plan mode is read-only. Switch to Agent mode to run `{name}`."
+            ));
+        }
         match name {
+            "propose_plan" => {
+                let title = args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Build plan")
+                    .to_string();
+                let steps = args
+                    .get("steps")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if steps.is_empty() {
+                    return Err(anyhow!("propose_plan requires at least one step"));
+                }
+                let create = args
+                    .get("create")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| *s == "workflow" || *s == "apiProject")
+                    .unwrap_or(if workflow_id.as_deref().filter(|s| !s.is_empty()).is_some() {
+                        "workflow"
+                    } else {
+                        "workflow"
+                    });
+                Ok(json!({
+                    "ok": true,
+                    "kind": "plan",
+                    "title": title,
+                    "summary": args.get("summary").cloned().unwrap_or(json!("")),
+                    "steps": steps,
+                    "nodes": args.get("nodes").cloned().unwrap_or(json!([])),
+                    "create": create,
+                    "name": args.get("name").cloned().unwrap_or(json!("")),
+                    "draftWorkflow": args.get("draftWorkflow").cloned().unwrap_or(Value::Null),
+                    "credentials": args.get("credentials").cloned().unwrap_or(json!([])),
+                    "risks": args.get("risks").cloned().unwrap_or(json!([])),
+                    "awaitingBuild": true,
+                }))
+            }
             "create_workflow" => {
                 let name = args
                     .get("name")
