@@ -12,6 +12,7 @@ mod json_schema_sample;
 mod key_value_editor;
 mod node_details;
 mod switch_rules_editor;
+mod trigger_times_editor;
 mod variable_aware_field;
 mod workflow_list;
 mod api_projects;

@@ -401,7 +401,7 @@ pub fn ChatPanel(
     let mut err = use_signal(|| None::<String>);
     let mut pending_attachment = use_signal(|| None::<String>);
     let mut confirm_clear_history = use_signal(|| false);
-    /// Home defaults to Plan so users can design before creating; editor defaults to Agent.
+    // Home defaults to Plan so users can design before creating; editor defaults to Agent.
     let mut chat_mode = use_signal(|| {
         if home_mode {
             ChatMode::Plan
@@ -523,7 +523,7 @@ pub fn ChatPanel(
         busy() || thread().is_none() || (text().trim().is_empty() && pending_attachment().is_none());
 
     let wf_for_send = wf_id.clone();
-    /// `None` = composer text; `Some(content)` = explicit send (e.g. Build).
+    // `None` = composer text; `Some(content)` = explicit send (e.g. Build).
     let send_message = EventHandler::new(move |override_content: Option<String>| {
         let Some(t) = thread() else { return };
         let tid = json_id(&t);

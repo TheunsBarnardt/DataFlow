@@ -6,6 +6,7 @@ use super::credentials_picker::{is_credential_field, CredentialsPicker};
 use super::expression_field::ExpressionField;
 use super::key_value_editor::KeyValueEditor;
 use super::switch_rules_editor::SwitchRulesEditor;
+use super::trigger_times_editor::TriggerTimesEditor;
 use super::variable_aware_field::VariableAwareTextarea;
 use crate::components::node_schemas::FieldDef;
 use super::json_schema_properties_editor::JsonSchemaPropertiesEditor;
@@ -295,6 +296,16 @@ pub fn FieldControl(
                 on_change,
                 expr_bus,
                 active_field,
+                id_prefix: Some(id.clone()),
+            }
+        };
+    }
+
+    if field.kind == "triggerTimes" {
+        return rsx! {
+            TriggerTimesEditor {
+                value: value.clone(),
+                on_change,
                 id_prefix: Some(id.clone()),
             }
         };

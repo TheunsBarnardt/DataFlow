@@ -526,7 +526,11 @@ pub struct ScheduleDoc {
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub workflow_id: String,
+    /// Primary / legacy single expression (first of `crons` when multi-rule).
     pub cron: String,
+    /// All trigger-time expressions (n8n-style multi-rule). Empty → use `cron` alone.
+    #[serde(default)]
+    pub crons: Vec<String>,
     pub enabled: bool,
     #[serde(default)]
     pub next_run_at: Option<chrono::DateTime<Utc>>,

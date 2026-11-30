@@ -8,7 +8,8 @@ mod schedule_poller;
 pub use agent::AgentChatMode;
 pub use readiness::{assess_workflow_readiness, WorkflowReadiness};
 pub use schedule_poller::{
-    compute_next_run, cron_from_workflow, next_run_after, spawn_schedule_poller,
+    compute_next_run, compute_next_run_many, cron_from_workflow, crons_from_workflow,
+    next_run_after, spawn_schedule_poller,
 };
 
 use anyhow::{anyhow, Result};
@@ -250,12 +251,20 @@ impl AppState {
         let mut schedule_json = Value::Null;
         let has_schedule = saved.nodes.iter().any(|n| n.node_type == "schedule");
         if has_schedule {
-            let cron_expr = cron.unwrap_or_else(|| cron_from_workflow(&saved, "0 8 * * *"));
-            let next = compute_next_run(&cron_expr);
+            let mut crons = crons_from_workflow(&saved);
+            if let Some(c) = cron.filter(|s| !s.trim().is_empty()) {
+                crons = vec![c];
+            }
+            if crons.is_empty() {
+                crons.push("0 8 * * *".into());
+            }
+            let cron_expr = crons.first().cloned().unwrap_or_else(|| "0 8 * * *".into());
+            let next = compute_next_run_many(&crons);
             let doc = storage::ScheduleDoc {
                 id: None,
                 workflow_id: id.to_string(),
                 cron: cron_expr,
+                crons,
                 enabled: true,
                 next_run_at: Some(next),
             };

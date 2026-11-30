@@ -2203,7 +2203,8 @@ async fn upsert_schedule(
     let doc = botflow_storage::ScheduleDoc {
         id: None,
         workflow_id: body.workflow_id.clone(),
-        cron: body.cron,
+        cron: body.cron.clone(),
+        crons: vec![body.cron],
         enabled: body.enabled,
         next_run_at: Some(next),
     };

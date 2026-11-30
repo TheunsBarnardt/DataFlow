@@ -4,7 +4,7 @@
 |------|---------|--------|---------|----------------|
 | manual | yes | — | main | — |
 | webhook | yes | — | main | `path` |
-| schedule | yes | — | main | `cron` / `intervalMinutes` — engine poller uses Mongo `schedules` (`next_run_at`) |
+| schedule | yes | — | main | `triggerTimes[]` (mode → hour/minute/every X/custom cron); legacy `cron` / `intervalMinutes` still accepted — poller uses Mongo `schedules` (`crons`, `next_run_at`) |
 | httpRequest | no | main | main | `url`, `method`, `headers`, `body` |
 | set | no | main | main | `values` / `json`, `keepOnlySet` |
 | if | no | main | true, false | `field`, `operator`, `rightValue` / `value` |

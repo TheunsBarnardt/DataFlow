@@ -22,6 +22,9 @@ function Ensure-Dx {
 
 Ensure-Dx
 
+# Drop orphaned linker/WiX TEMP dirs from prior interrupted builds before we create more.
+& (Join-Path $PSScriptRoot "clean-build-cache.ps1") -Aggressive
+
 $desktop = Join-Path $root "crates\desktop"
 Push-Location $desktop
 try {
@@ -74,6 +77,9 @@ foreach ($msi in ($found | Sort-Object FullName -Unique)) {
     $copied += $dest
     Write-Host "Desktop MSI: $dest"
 }
+
+# Clean TEMP leftovers created by dx/WiX during this run.
+& (Join-Path $PSScriptRoot "clean-build-cache.ps1") -Aggressive
 
 Write-Host "Done. $($copied.Count) desktop MSI file(s) in $distMsi"
 exit 0

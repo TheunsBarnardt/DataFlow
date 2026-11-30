@@ -18,7 +18,6 @@
       },
       "args": [],
       "cwd": "${workspaceFolder}",
-      "preLaunchTask": "check: all",
       "env": {
         "CARGO_HTTP_CHECK_REVOKE": "false",
         "HOST": "127.0.0.1",
@@ -46,7 +45,6 @@
       },
       "args": [],
       "cwd": "${workspaceFolder}",
-      "preLaunchTask": "check: all",
       "env": {
         "CARGO_HTTP_CHECK_REVOKE": "false",
         "HOST": "127.0.0.1",
@@ -74,7 +72,6 @@
       },
       "args": [],
       "cwd": "${workspaceFolder}",
-      "preLaunchTask": "check: all",
       "env": {
         "CARGO_HTTP_CHECK_REVOKE": "false",
         "MONGODB_URI": "mongodb://127.0.0.1:27017/botflow",
@@ -98,7 +95,6 @@
       },
       "args": [],
       "cwd": "${workspaceFolder}",
-      "preLaunchTask": "check: all",
       "env": {
         "CARGO_HTTP_CHECK_REVOKE": "false",
         "HOST": "127.0.0.1",
@@ -174,6 +170,7 @@
         "Debug Server (botflow-server)",
         "Debug Worker (botflow-worker)"
       ],
+      "preLaunchTask": "build: debug bins",
       "stopAll": true
     },
     {
@@ -183,6 +180,7 @@
         "Debug Server (port 8789)",
         "Debug Worker (botflow-worker)"
       ],
+      "preLaunchTask": "build: debug bins",
       "stopAll": true
     }
   ]

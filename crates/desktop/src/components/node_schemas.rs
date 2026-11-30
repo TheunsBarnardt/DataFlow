@@ -93,7 +93,65 @@ pub fn merge_defaults(node_type: &str, existing: &Value) -> Value {
             }
         }
     }
+    if node_type == "schedule" || node_type == "interval" {
+        migrate_schedule_trigger_times(&mut out);
+    }
     out
+}
+
+/// Lift legacy `cron` / `intervalMinutes` into n8n-style `triggerTimes` when missing.
+fn migrate_schedule_trigger_times(params: &mut Value) {
+    let Some(obj) = params.as_object_mut() else {
+        return;
+    };
+    let has_times = obj
+        .get("triggerTimes")
+        .and_then(|v| v.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    if has_times {
+        return;
+    }
+    if let Some(c) = obj
+        .get("cron")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert(
+            "triggerTimes".into(),
+            serde_json::json!([{
+                "mode": "custom",
+                "hour": 9,
+                "minute": 0,
+                "dayOfMonth": 1,
+                "weekday": "1",
+                "value": 15,
+                "unit": "minutes",
+                "cronExpression": c,
+            }]),
+        );
+        return;
+    }
+    if let Some(mins) = obj
+        .get("intervalMinutes")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
+        .filter(|&m| m > 0)
+    {
+        obj.insert(
+            "triggerTimes".into(),
+            serde_json::json!([{
+                "mode": "everyX",
+                "hour": 9,
+                "minute": 0,
+                "dayOfMonth": 1,
+                "weekday": "1",
+                "value": mins,
+                "unit": "minutes",
+                "cronExpression": "0 9 * * *",
+            }]),
+        );
+    }
 }
 
 /// Drop hidden fields and coerce json/number kinds (mirrors React `sanitizeParameters`).

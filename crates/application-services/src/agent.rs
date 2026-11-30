@@ -1817,6 +1817,7 @@ impl AppState {
                     id: None,
                     workflow_id: wid.to_string(),
                     cron: cron.clone(),
+                    crons: vec![cron.clone()],
                     enabled,
                     next_run_at: Some(next),
                 };

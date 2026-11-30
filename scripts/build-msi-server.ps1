@@ -60,6 +60,9 @@ Install from https://wixtoolset.org/docs/wix3/ or set `$env:WIX to the WiX root
     exit 1
 }
 
+# Drop orphaned linker/WiX TEMP dirs from prior interrupted builds before we create more.
+& (Join-Path $PSScriptRoot "clean-build-cache.ps1") -Aggressive
+
 $version = Get-WorkspaceVersion
 Write-Host "Building botflow-server (release) version $version..."
 Push-Location $root
@@ -105,6 +108,12 @@ Write-Host "Linking MSI ($light)..."
     -out $msiPath `
     $wixobj
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# Drop WiX staging artifacts; MSI is already copied to dist\msi.
+Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+
+# Clean TEMP leftovers created by candle/light during this run.
+& (Join-Path $PSScriptRoot "clean-build-cache.ps1") -Aggressive
 
 Write-Host "Server MSI: $msiPath"
 exit 0
