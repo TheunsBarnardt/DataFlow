@@ -272,10 +272,10 @@ fn initialize_result(caller: &McpCaller, prefs_on: bool) -> Value {
         "BotFlow instance MCP. Tools inherit the authenticated user or API Integration client's roles — you may only perform actions those roles allow.".to_string(),
         "Auth: Bearer <JWT|API key>, X-Api-Key, or X-Client-Id + X-Client-Password.".to_string(),
         "Permission map:".to_string(),
-        "- workflows.read → search_workflows, get_workflow_details".to_string(),
-        "- workflows.write → create_workflow, update_workflow, create_api_project".to_string(),
+        "- workflows.read → search_workflows, get_workflow_details, list_api_projects, get_api_project, list_variables, list_credentials, list_node_types, get_node_schema".to_string(),
+        "- workflows.write → create/update_workflow, create/update_api_project, create_api_endpoints (any runtime-ready steps), bind_credential".to_string(),
         "- execute → execute_workflow (target must be marked Available in MCP)".to_string(),
-        "- settings.manage → save/update/undo Context preferences".to_string(),
+        "- settings.manage → Context preferences; upsert/delete variables".to_string(),
     ];
     if prefs_on && (caller.has("workflows.write") || caller.has("settings.manage") || caller.has("*"))
     {
@@ -335,6 +335,73 @@ fn tools_list(caller: &McpCaller, prefs_on: bool) -> Value {
                 "required": ["workflowId"]
             }
         }));
+        tools.push(json!({
+            "name": "list_api_projects",
+            "description": "List API projects (requires workflows.read). Optional name/slug/id filter.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Optional name/slug/id/description filter" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "get_api_project",
+            "description": "Get an API project with its endpoints and endpoint workflows (requires workflows.read).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "apiProjectId": { "type": "string", "description": "API project id" }
+                },
+                "required": ["apiProjectId"]
+            }
+        }));
+        tools.push(json!({
+            "name": "list_credentials",
+            "description": "List credentials (id/name/type only — no secrets). Use bind_credential to attach to a node (requires workflows.read).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Optional name/type/id filter" }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "list_node_types",
+            "description": "List runtime-ready node types for endpoint steps / workflows (requires workflows.read). Pass includeStubs=true for the full catalog.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "includeStubs": {
+                        "type": "boolean",
+                        "description": "If true, include non-ready / stub types"
+                    }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "get_node_schema",
+            "description": "Get parameter schema/defaults for a node type (requires workflows.read).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "type": {
+                        "type": "string",
+                        "description": "Node type id, e.g. httpRequest, mssql, dynamics, set, if"
+                    }
+                },
+                "required": ["type"]
+            }
+        }));
+    }
+
+    if caller.has("workflows.read") || caller.has("settings.manage") || caller.has("*") {
+        tools.push(json!({
+            "name": "list_variables",
+            "description": "List instance variables available as $vars.KEY in expressions (requires workflows.read or settings.manage).",
+            "inputSchema": { "type": "object", "properties": {} }
+        }));
     }
 
     if caller.has("execute") || caller.has("*") {
@@ -387,7 +454,7 @@ fn tools_list(caller: &McpCaller, prefs_on: bool) -> Value {
         }));
         tools.push(json!({
             "name": "create_api_project",
-            "description": "Create a new API project / HTTP API surface (requires workflows.write).",
+            "description": "Create a new API project / HTTP API surface (requires workflows.write). Use update_api_project afterward for auth/schemas.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -395,6 +462,128 @@ fn tools_list(caller: &McpCaller, prefs_on: bool) -> Value {
                     "slug": { "type": "string" },
                     "version": { "type": "string" },
                     "description": { "type": "string" }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "update_api_project",
+            "description": "Update an API project after create — name, slug, description, version, enabled, auth, schemas (requires workflows.write).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "apiProjectId": { "type": "string" },
+                    "name": { "type": "string" },
+                    "slug": { "type": "string" },
+                    "description": { "type": "string" },
+                    "version": { "type": "string" },
+                    "enabled": { "type": "boolean" },
+                    "auth": {
+                        "type": "object",
+                        "description": "Auth config, e.g. { \"mode\": \"jwt\", \"jwtSecret\": \"...\" } or { \"mode\": \"none\" }"
+                    },
+                    "schemas": {
+                        "type": "object",
+                        "description": "Shared OpenAPI/JSON Schema map for the project"
+                    }
+                },
+                "required": ["apiProjectId"]
+            }
+        }));
+        tools.push(json!({
+            "name": "create_api_endpoints",
+            "description": "Bulk-create API endpoints under a project (requires workflows.write). ALWAYS pass steps — any runtime-ready node types from list_node_types (httpRequest, mssql, postgres, dynamics, set, if, code, sendEmail, outlook, …) chained as apiEndpoint → steps… → apiRespond. Omitting steps yields an empty shell.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "apiProjectId": { "type": "string" },
+                    "endpoints": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "method": { "type": "string", "description": "HTTP method, default GET" },
+                                "name": { "type": "string" },
+                                "tag": { "type": "string" },
+                                "auth": { "type": "string", "description": "jwt | none (defaults from project)" },
+                                "summary": { "type": "string" },
+                                "requestQuerySchema": {
+                                    "type": "object",
+                                    "description": "JSON Schema for query parameters (OpenAPI / Execute). Use real types: boolean for is*/has*/enabled, integer for id/sequence/count/page, number for amount/rate/price — not string for everything. Example: {\"type\":\"object\",\"properties\":{\"isActive\":{\"type\":\"boolean\"},\"sequence\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}},\"required\":[]}"
+                                },
+                                "requestBodySchema": {
+                                    "type": "object",
+                                    "description": "JSON Schema for request body (OpenAPI / Execute). Use real types: boolean for is*/has*/enabled, integer for id/sequence/count/page, number for amount/rate/price — not string for everything. Example: {\"type\":\"object\",\"properties\":{\"isActive\":{\"type\":\"boolean\"},\"sequence\":{\"type\":\"integer\"},\"name\":{\"type\":\"string\"}},\"required\":[]}"
+                                },
+                                "steps": {
+                                    "type": "array",
+                                    "description": "Middle nodes (any runtime-ready type). Call list_node_types / get_node_schema first. Top-level fields besides type/name/id merge into parameters.",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "type": {
+                                                "type": "string",
+                                                "description": "Node type id from list_node_types"
+                                            },
+                                            "name": { "type": "string" },
+                                            "credentialId": {
+                                                "type": "string",
+                                                "description": "Existing credential id from list_credentials when the node needs one"
+                                            },
+                                            "parameters": {
+                                                "type": "object",
+                                                "description": "Full node parameters (prefer get_node_schema for shape)"
+                                            }
+                                        },
+                                        "required": ["type"],
+                                        "additionalProperties": true
+                                    },
+                                    "minItems": 1
+                                }
+                            }
+                        },
+                        "minItems": 1
+                    }
+                },
+                "required": ["apiProjectId", "endpoints"]
+            }
+        }));
+        tools.push(json!({
+            "name": "bind_credential",
+            "description": "Set parameters.credentialId on a workflow node (requires workflows.write). List credentials first — do not create secrets via MCP.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workflowId": { "type": "string" },
+                    "nodeId": { "type": "string" },
+                    "credentialId": { "type": "string" }
+                },
+                "required": ["workflowId", "nodeId", "credentialId"]
+            }
+        }));
+    }
+
+    if caller.has("settings.manage") || caller.has("*") {
+        tools.push(json!({
+            "name": "upsert_variable",
+            "description": "Create or update an instance variable ($vars.KEY) (requires settings.manage).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "description": "Variable key (with or without $vars. prefix)" },
+                    "value": { "description": "JSON value stored for $vars.KEY" }
+                },
+                "required": ["key", "value"]
+            }
+        }));
+        tools.push(json!({
+            "name": "delete_variable",
+            "description": "Delete an instance variable by id or key (requires settings.manage).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "variableId": { "type": "string", "description": "Variable id or key (with or without $vars. prefix)" },
+                    "key": { "type": "string", "description": "Alias for variableId" }
                 }
             }
         }));
@@ -612,6 +801,264 @@ async fn call_tool(
                     slug,
                     version,
                     description,
+                    &caller.actor_id,
+                    &caller.actor,
+                )
+                .await
+            {
+                Ok(data) => Ok(text_result(true, data)),
+                Err(e) => Ok(text_result(false, json!({ "error": e.to_string() }))),
+            }
+        }
+        "update_api_project" => {
+            if !(caller.has("workflows.write") || caller.has("*")) {
+                return Ok(deny_perm("workflows.write"));
+            }
+            let id = args
+                .get("apiProjectId")
+                .or_else(|| args.get("api_project_id"))
+                .or_else(|| args.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if id.is_empty() {
+                return Ok(text_result(
+                    false,
+                    json!({ "error": "apiProjectId is required" }),
+                ));
+            }
+            let mut patch = json!({});
+            if let Some(obj) = patch.as_object_mut() {
+                for key in [
+                    "name",
+                    "slug",
+                    "description",
+                    "version",
+                    "enabled",
+                    "auth",
+                    "schemas",
+                ] {
+                    if let Some(v) = args.get(key) {
+                        obj.insert(key.to_string(), v.clone());
+                    }
+                }
+                if let Some(p) = args.get("project").and_then(|v| v.as_object()) {
+                    for (k, v) in p {
+                        if k != "_id" && k != "id" {
+                            obj.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            match state
+                .app
+                .mcp_update_api_project(id, patch, &caller.actor_id, &caller.actor)
+                .await
+            {
+                Ok(data) => Ok(text_result(true, data)),
+                Err(e) => Ok(text_result(false, json!({ "error": e.to_string() }))),
+            }
+        }
+        "list_api_projects" => {
+            if !(caller.has("workflows.read") || caller.has("*")) {
+                return Ok(deny_perm("workflows.read"));
+            }
+            let query = args.get("query").and_then(|v| v.as_str());
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50) as usize;
+            match state.app.mcp_list_api_projects(query, limit).await {
+                Ok(data) => Ok(text_result(true, data)),
+                Err(e) => Ok(text_result(false, json!({ "error": e.to_string() }))),
+            }
+        }
+        "get_api_project" => {
+            if !(caller.has("workflows.read") || caller.has("*")) {
+                return Ok(deny_perm("workflows.read"));
+            }
+            let id = args
+                .get("apiProjectId")
+                .or_else(|| args.get("api_project_id"))
+                .or_else(|| args.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if id.is_empty() {
+                return Ok(text_result(
+                    false,
+                    json!({ "error": "apiProjectId is required" }),
+                ));
+            }
+            match state.app.mcp_get_api_project(id).await {
+                Ok(data) => Ok(text_result(true, data)),
+                Err(e) => Ok(text_result(false, json!({ "error": e.to_string() }))),
+            }
+        }
+        "create_api_endpoints" => {
+            if !(caller.has("workflows.write") || caller.has("*")) {
+                return Ok(deny_perm("workflows.write"));
+            }
+            let id = args
+                .get("apiProjectId")
+                .or_else(|| args.get("api_project_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if id.is_empty() {
+                return Ok(text_result(
+                    false,
+                    json!({ "error": "apiProjectId is required" }),
+                ));
+            }
+            let endpoints = match args.get("endpoints").and_then(|v| v.as_array()) {
+                Some(arr) if !arr.is_empty() => arr.clone(),
+                _ => {
+                    return Ok(text_result(
+                        false,
+                        json!({ "error": "endpoints array is required and must not be empty" }),
+                    ));
+                }
+            };
+            match state
+                .app
+                .mcp_create_api_endpoints(id, &endpoints, &caller.actor_id, &caller.actor)
+                .await
+            {
+                Ok(data) => {
+                    let ok = data.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                    Ok(text_result(ok, data))
+                }
+                Err(e) => Ok(text_result(false, json!({ "error": e.to_string() }))),
+            }
+        }
+        "list_variables" => {
+            if !(caller.has("workflows.read")
+                || caller.has("settings.manage")
+                || caller.has("*"))
+            {
+                return Ok(deny_perm("workflows.read"));
+            }
+            match state.app.mcp_list_variables().await {
+                Ok(data) => Ok(text_result(true, data)),
+                Err(e) => Ok(text_result(false, json!({ "error": e.to_string() }))),
+            }
+        }
+        "upsert_variable" => {
+            if !(caller.has("settings.manage") || caller.has("*")) {
+                return Ok(deny_perm("settings.manage"));
+            }
+            let key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let value = args.get("value").cloned().unwrap_or(Value::Null);
+            if key.is_empty() {
+                return Ok(text_result(false, json!({ "error": "key is required" })));
+            }
+            match state
+                .app
+                .mcp_upsert_variable(key, value, &caller.actor_id, &caller.actor)
+                .await
+            {
+                Ok(data) => Ok(text_result(true, data)),
+                Err(e) => Ok(text_result(false, json!({ "error": e.to_string() }))),
+            }
+        }
+        "delete_variable" => {
+            if !(caller.has("settings.manage") || caller.has("*")) {
+                return Ok(deny_perm("settings.manage"));
+            }
+            let id_or_key = args
+                .get("variableId")
+                .or_else(|| args.get("key"))
+                .or_else(|| args.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if id_or_key.is_empty() {
+                return Ok(text_result(
+                    false,
+                    json!({ "error": "variableId or key is required" }),
+                ));
+            }
+            match state
+                .app
+                .mcp_delete_variable(id_or_key, &caller.actor_id, &caller.actor)
+                .await
+            {
+                Ok(data) => Ok(text_result(true, data)),
+                Err(e) => Ok(text_result(false, json!({ "error": e.to_string() }))),
+            }
+        }
+        "list_credentials" => {
+            if !(caller.has("workflows.read") || caller.has("*")) {
+                return Ok(deny_perm("workflows.read"));
+            }
+            let query = args.get("query").and_then(|v| v.as_str());
+            match state.app.mcp_list_credentials(query).await {
+                Ok(data) => Ok(text_result(true, data)),
+                Err(e) => Ok(text_result(false, json!({ "error": e.to_string() }))),
+            }
+        }
+        "list_node_types" => {
+            if !(caller.has("workflows.read") || caller.has("*")) {
+                return Ok(deny_perm("workflows.read"));
+            }
+            let include_stubs = args
+                .get("includeStubs")
+                .or_else(|| args.get("include_stubs"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match state.app.mcp_list_node_types(include_stubs).await {
+                Ok(data) => Ok(text_result(true, data)),
+                Err(e) => Ok(text_result(false, json!({ "error": e.to_string() }))),
+            }
+        }
+        "get_node_schema" => {
+            if !(caller.has("workflows.read") || caller.has("*")) {
+                return Ok(deny_perm("workflows.read"));
+            }
+            let ty = args
+                .get("type")
+                .or_else(|| args.get("nodeType"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if ty.is_empty() {
+                return Ok(text_result(false, json!({ "error": "type is required" })));
+            }
+            match state.app.mcp_get_node_schema(ty).await {
+                Ok(data) => Ok(text_result(true, data)),
+                Err(e) => Ok(text_result(false, json!({ "error": e.to_string() }))),
+            }
+        }
+        "bind_credential" => {
+            if !(caller.has("workflows.write") || caller.has("*")) {
+                return Ok(deny_perm("workflows.write"));
+            }
+            let workflow_id = args
+                .get("workflowId")
+                .or_else(|| args.get("workflow_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let node_id = args
+                .get("nodeId")
+                .or_else(|| args.get("node_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let credential_id = args
+                .get("credentialId")
+                .or_else(|| args.get("credential_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if workflow_id.is_empty() || node_id.is_empty() || credential_id.is_empty() {
+                return Ok(text_result(
+                    false,
+                    json!({ "error": "workflowId, nodeId, and credentialId are required" }),
+                ));
+            }
+            match state
+                .app
+                .mcp_bind_credential(
+                    workflow_id,
+                    node_id,
+                    credential_id,
                     &caller.actor_id,
                     &caller.actor,
                 )

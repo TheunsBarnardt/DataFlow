@@ -81,6 +81,7 @@ impl AppState {
                 settings: None,
             });
         }
+        normalize_workflow_request_schemas(&mut wf);
         let issues = validate_workflow(&wf, Some(&self.registry));
         if !issues.ok() {
             return Err(anyhow!(
@@ -178,6 +179,316 @@ impl AppState {
         Ok(project)
     }
 
+    /// Patch an API project (name/slug/description/version/enabled/auth/schemas).
+    pub async fn update_api_project_as(
+        &self,
+        id: &str,
+        patch: Value,
+        actor_id: &str,
+        actor: &str,
+    ) -> Result<Value> {
+        let existing = storage::get_api_project(&self.db, id)
+            .await?
+            .ok_or_else(|| anyhow!("API project not found"))?;
+        let mut slug = existing
+            .get("slug")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if let Some(raw) = patch.get("slug").and_then(|v| v.as_str()) {
+            slug = slugify_api(raw);
+            if slug.is_empty() {
+                return Err(anyhow!("Invalid slug"));
+            }
+            if let Some(clash) = storage::find_api_project_by_slug(&self.db, &slug).await? {
+                let clash_id = clash.get("_id").and_then(|v| v.as_str()).unwrap_or("");
+                if clash_id != id {
+                    return Err(anyhow!("Slug '{slug}' already exists"));
+                }
+            }
+        }
+        let name = patch
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                existing
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("New API")
+                    .to_string()
+            });
+        let description = patch
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                existing
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            });
+        let version = patch
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                existing
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("v1")
+                    .to_string()
+            });
+        let enabled = patch
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| {
+                existing
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true)
+            });
+        let mut set = json!({
+            "name": name,
+            "slug": slug,
+            "description": description,
+            "version": version,
+            "enabled": enabled,
+            "updatedBy": actor,
+            "updatedAt": chrono::Utc::now().to_rfc3339(),
+        });
+        if let Some(auth) = patch.get("auth") {
+            set["auth"] = auth.clone();
+        }
+        if let Some(schemas) = patch.get("schemas") {
+            set["schemas"] = schemas.clone();
+        }
+        let project = storage::update_api_project(&self.db, id, set)
+            .await?
+            .ok_or_else(|| anyhow!("API project not found"))?;
+        let rname = project
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&name)
+            .to_string();
+        let _ = storage::record_change(
+            &self.db,
+            actor_id,
+            actor,
+            "apiProject",
+            "update",
+            id,
+            &rname,
+            Some(existing),
+            Some(project.clone()),
+        )
+        .await;
+        Ok(project)
+    }
+
+    /// Create one API endpoint workflow under a project.
+    ///
+    /// Seeds `apiEndpoint` → optional middle `steps` (mssql / dynamics / …) → `apiRespond`.
+    /// Pass `steps` on the endpoint object so the flow is not just trigger→respond.
+    pub async fn create_api_endpoint_as(
+        &self,
+        api_project_id: &str,
+        endpoint: &Value,
+        actor_id: &str,
+        actor: &str,
+    ) -> Result<WorkflowDoc> {
+        let project = storage::get_api_project(&self.db, api_project_id)
+            .await?
+            .ok_or_else(|| anyhow!("API project not found"))?;
+        let method = endpoint
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or("GET")
+            .trim()
+            .to_uppercase();
+        let path = endpoint
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .trim_matches('/')
+            .to_string();
+        let path = if path.is_empty() {
+            format!("endpoint-{}", &uuid::Uuid::new_v4().to_string()[..6])
+        } else {
+            path
+        };
+        let name = endpoint
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("{method} {path}"));
+        let default_auth = project
+            .pointer("/auth/mode")
+            .and_then(|v| v.as_str())
+            .filter(|&m| m == "jwt")
+            .unwrap_or("none");
+        let auth = endpoint
+            .get("auth")
+            .and_then(|v| v.as_str())
+            .unwrap_or(default_auth);
+        let tag = endpoint
+            .get("tag")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| path.split('/').next().unwrap_or("default").to_string());
+        let summary = endpoint
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| name.clone());
+
+        let steps = endpoint
+            .get("steps")
+            .or_else(|| endpoint.get("nodes"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let trigger_id = format!("n_{}", &uuid::Uuid::new_v4().to_string()[..8]);
+        let respond_id = format!("n_{}", &uuid::Uuid::new_v4().to_string()[..8]);
+        let x_gap = 280.0;
+        let y = 120.0;
+
+        let mut trigger_params = json!({
+            "path": path,
+            "method": method,
+            "auth": auth,
+            "tag": tag,
+            "summary": summary,
+        });
+        if let Some(obj) = trigger_params.as_object_mut() {
+            if let Some(v) = endpoint.get("requestQuerySchema") {
+                obj.insert(
+                    "requestQuerySchema".into(),
+                    normalize_request_schema(v.clone()),
+                );
+            }
+            if let Some(v) = endpoint.get("requestBodySchema") {
+                obj.insert(
+                    "requestBodySchema".into(),
+                    normalize_request_schema(v.clone()),
+                );
+            }
+            // When schemas aren't passed, infer Query Params / Body from $json.query.* / $json.body.* in steps.
+            let (inferred_query, inferred_body) = infer_request_schemas_from_steps(&steps);
+            if !obj.contains_key("requestQuerySchema") {
+                if let Some(schema) = inferred_query {
+                    obj.insert("requestQuerySchema".into(), schema);
+                }
+            }
+            if !obj.contains_key("requestBodySchema") {
+                if let Some(schema) = inferred_body {
+                    obj.insert("requestBodySchema".into(), schema);
+                }
+            }
+        }
+
+        let mut nodes = vec![botflow_workflow_model::WorkflowNode {
+            id: trigger_id.clone(),
+            node_type: "apiEndpoint".into(),
+            name: "API Endpoint".into(),
+            position: botflow_workflow_model::Position { x: 80.0, y },
+            parameters: trigger_params,
+            settings: None,
+        }];
+
+        let mut prev_id = trigger_id;
+        let mut edges = Vec::new();
+
+        for (i, step) in steps.iter().enumerate() {
+            let (node, edge) =
+                build_endpoint_step_node(step, i, &prev_id, 80.0 + x_gap * (i as f64 + 1.0), y)?;
+            prev_id = node.id.clone();
+            nodes.push(node);
+            edges.push(edge);
+        }
+
+        let respond_x = 80.0 + x_gap * (steps.len() as f64 + 1.0);
+        let mut respond_params = json!({
+            "statusCode": 200,
+            "responseData": "firstEntryJson",
+            "responseSchema": { "type": "object", "properties": {}, "required": [] },
+        });
+        if let Some(resp) = endpoint.get("respond").or_else(|| endpoint.get("response")) {
+            if let Some(obj) = resp.as_object() {
+                if let Some(dest) = respond_params.as_object_mut() {
+                    for (k, v) in obj {
+                        dest.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        } else if let Some(schema) = endpoint.get("responseSchema") {
+            // Catalog-style top-level responseSchema → apiRespond parameters
+            if let Some(dest) = respond_params.as_object_mut() {
+                dest.insert("responseSchema".into(), schema.clone());
+            }
+        }
+        nodes.push(botflow_workflow_model::WorkflowNode {
+            id: respond_id.clone(),
+            node_type: "apiRespond".into(),
+            name: "Respond to API".into(),
+            position: botflow_workflow_model::Position {
+                x: respond_x,
+                y,
+            },
+            parameters: respond_params,
+            settings: None,
+        });
+        edges.push(botflow_workflow_model::WorkflowEdge {
+            id: format!("e_{}", &uuid::Uuid::new_v4().to_string()[..8]),
+            source: prev_id,
+            target: respond_id.clone(),
+            source_handle: None,
+            target_handle: None,
+        });
+
+        let wf = WorkflowDoc {
+            id: None,
+            name,
+            description: Some(String::new()),
+            enabled: true,
+            version: 1,
+            schema_version: botflow_workflow_model::WORKFLOW_SCHEMA_VERSION,
+            nodes,
+            edges,
+            tags: Some(vec![tag]),
+            time_saved_minutes: None,
+            kind: Some("apiEndpoint".into()),
+            api_project_id: Some(api_project_id.to_string()),
+            available_in_mcp: None,
+            created_by: Some(actor_id.to_string()),
+            updated_by: Some(actor.to_string()),
+            owner_id: None,
+            visibility: None,
+            created_at: None,
+            updated_at: None,
+        };
+        let created = self.create_workflow_as(wf, actor_id, actor).await?;
+        let wid = created.id.clone().unwrap_or_default();
+        let _ = storage::record_change(
+            &self.db,
+            actor_id,
+            actor,
+            "apiEndpoint",
+            "create",
+            &wid,
+            &created.name,
+            None,
+            serde_json::to_value(&created).ok(),
+        )
+        .await;
+        Ok(created)
+    }
+
     pub async fn update_workflow(&self, id: &str, wf: WorkflowDoc) -> Result<Option<WorkflowDoc>> {
         self.update_workflow_as(id, wf, "system", "system").await
     }
@@ -185,10 +496,12 @@ impl AppState {
     pub async fn update_workflow_as(
         &self,
         id: &str,
-        wf: WorkflowDoc,
+        mut wf: WorkflowDoc,
         actor_id: &str,
         actor: &str,
     ) -> Result<Option<WorkflowDoc>> {
+        // MCP clients often mark every property as string; upgrade weak defaults by name.
+        normalize_workflow_request_schemas(&mut wf);
         let issues = validate_workflow(&wf, Some(&self.registry));
         if !issues.ok() {
             return Err(anyhow!(
@@ -711,4 +1024,358 @@ fn slugify_api(raw: &str) -> String {
         .collect();
     let trimmed = s.trim_matches('-');
     trimmed.chars().take(64).collect()
+}
+
+/// Pull `$json.query.foo` / `$json.body.bar` (also `?.`) names from step JSON and build object schemas.
+fn infer_request_schemas_from_steps(steps: &[Value]) -> (Option<Value>, Option<Value>) {
+    let blob = serde_json::to_string(steps).unwrap_or_default();
+    let query_keys = extract_json_section_keys(&blob, "query");
+    let body_keys = extract_json_section_keys(&blob, "body");
+    (
+        object_schema_from_keys(&query_keys),
+        object_schema_from_keys(&body_keys),
+    )
+}
+
+fn extract_json_section_keys(blob: &str, section: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    // Match $json.query.foo and $json.body?.Bar
+    let needle = format!("$json.{section}");
+    let mut start = 0;
+    while let Some(rel) = blob[start..].find(&needle) {
+        let after_start = start + rel + needle.len();
+        let after = &blob[after_start..];
+        let rest = if let Some(r) = after.strip_prefix("?.") {
+            r
+        } else if let Some(r) = after.strip_prefix('.') {
+            r
+        } else {
+            start = after_start + 1;
+            if start >= blob.len() {
+                break;
+            }
+            continue;
+        };
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !name.is_empty() && !keys.iter().any(|k| k == &name) {
+            keys.push(name);
+        }
+        start = after_start + 1;
+        if start >= blob.len() {
+            break;
+        }
+    }
+    keys
+}
+
+fn object_schema_from_keys(keys: &[String]) -> Option<Value> {
+    if keys.is_empty() {
+        return None;
+    }
+    let mut properties = serde_json::Map::new();
+    for key in keys {
+        let prop_type = infer_schema_prop_type(key);
+        properties.insert(key.clone(), json!({ "type": prop_type }));
+    }
+    Some(json!({
+        "type": "object",
+        "properties": properties,
+        "required": [],
+    }))
+}
+
+fn infer_schema_prop_type(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("is")
+        || lower.starts_with("has")
+        || lower.ends_with("enabled")
+        || lower.ends_with("active")
+        || lower == "consent"
+        || lower == "popup"
+        || lower == "subscribed"
+        || lower == "rememberme"
+    {
+        return "boolean";
+    }
+    if (lower.ends_with("id") && lower != "id")
+        || lower.contains("uuid")
+        || lower.ends_with("guid")
+    {
+        return "string";
+    }
+    if lower == "id"
+        || lower.ends_with("count")
+        || lower.ends_with("size")
+        || lower.ends_with("page")
+        || (lower.ends_with("number") && !lower.contains("phone") && !lower.contains("account"))
+        || lower == "sequence"
+        || lower == "priority"
+        || lower.ends_with("bytes")
+    {
+        return "integer";
+    }
+    if lower.contains("amount")
+        || lower.contains("rate")
+        || lower.contains("price")
+        || lower.contains("fee")
+        || lower.contains("balance")
+    {
+        return "number";
+    }
+    "string"
+}
+
+/// Upgrade weak `"string"` (or missing) property types using name-based inference.
+/// Keeps explicit non-string types, `format`, and `enum` as provided by the caller.
+fn normalize_request_schema(schema: Value) -> Value {
+    let mut schema = schema;
+    let Some(props) = schema.get_mut("properties").and_then(|v| v.as_object_mut()) else {
+        return schema;
+    };
+    for (name, prop) in props.iter_mut() {
+        let Some(prop_obj) = prop.as_object_mut() else {
+            continue;
+        };
+        let current = prop_obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("string");
+        if current != "string" {
+            continue;
+        }
+        if prop_obj.get("format").is_some() || prop_obj.get("enum").is_some() {
+            continue;
+        }
+        let inferred = infer_schema_prop_type(name);
+        if inferred != "string" || !prop_obj.contains_key("type") {
+            prop_obj.insert("type".into(), json!(inferred));
+        }
+    }
+    schema
+}
+
+fn normalize_workflow_request_schemas(wf: &mut WorkflowDoc) {
+    for node in &mut wf.nodes {
+        if node.node_type != "apiEndpoint" {
+            continue;
+        }
+        let Some(obj) = node.parameters.as_object_mut() else {
+            continue;
+        };
+        for key in ["requestQuerySchema", "requestBodySchema"] {
+            if let Some(schema) = obj.get(key).cloned().filter(|v| v.is_object()) {
+                obj.insert(key.into(), normalize_request_schema(schema));
+            }
+        }
+    }
+}
+
+/// Build one middle node + edge for an API endpoint seed (any runtime-ready type).
+fn build_endpoint_step_node(
+    step: &Value,
+    index: usize,
+    prev_id: &str,
+    x: f64,
+    y: f64,
+) -> Result<(botflow_workflow_model::WorkflowNode, botflow_workflow_model::WorkflowEdge)> {
+    let raw_type = step
+        .get("type")
+        .or_else(|| step.get("nodeType"))
+        .or_else(|| step.get("node_type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if raw_type.is_empty() {
+        return Err(anyhow!(
+            "steps[{index}].type is required — use list_node_types for available types"
+        ));
+    }
+    let node_type = normalize_endpoint_step_type(raw_type);
+    if !botflow_nodes_core::is_runtime_ready(&node_type)
+        && !matches!(node_type.as_str(), "apiEndpoint" | "apiRespond")
+    {
+        return Err(anyhow!(
+            "steps[{index}].type '{node_type}' is not runtime-ready; call list_node_types for allowed types"
+        ));
+    }
+    let display = step
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| default_step_display_name(&node_type));
+
+    let mut parameters = step
+        .get("parameters")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if !parameters.is_object() {
+        parameters = json!({});
+    }
+    // Promote any top-level shorthand fields onto parameters (except structural keys).
+    if let Some(obj) = parameters.as_object_mut() {
+        if let Some(step_obj) = step.as_object() {
+            for (key, v) in step_obj {
+                if matches!(
+                    key.as_str(),
+                    "type"
+                        | "nodeType"
+                        | "node_type"
+                        | "name"
+                        | "id"
+                        | "parameters"
+                        | "steps"
+                        | "nodes"
+                ) {
+                    continue;
+                }
+                obj.entry(key.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        apply_step_parameter_defaults(&node_type, obj);
+    }
+
+    let id = step
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("n_{}", &uuid::Uuid::new_v4().to_string()[..8]));
+
+    let node = botflow_workflow_model::WorkflowNode {
+        id: id.clone(),
+        node_type,
+        name: display,
+        position: botflow_workflow_model::Position { x, y },
+        parameters,
+        settings: None,
+    };
+    let edge = botflow_workflow_model::WorkflowEdge {
+        id: format!("e_{}", &uuid::Uuid::new_v4().to_string()[..8]),
+        source: prev_id.to_string(),
+        target: id,
+        source_handle: None,
+        target_handle: None,
+    };
+    Ok((node, edge))
+}
+
+fn normalize_endpoint_step_type(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "sql" | "mssql" | "microsoftsql" | "microsoft_sql" => "mssql".into(),
+        "dynamics" | "dataverse" | "crm" | "dynamics365" => "dynamics".into(),
+        "postgres" | "postgresql" | "pg" => "postgres".into(),
+        "http" | "httprequest" | "http_request" => "httpRequest".into(),
+        "email" | "sendemail" | "send_email" => "sendEmail".into(),
+        "graph" | "microsoftgraph" | "msgraph" => "microsoftGraph".into(),
+        other => {
+            // Preserve camelCase from callers; only rewrite known aliases above.
+            if raw.chars().any(|c| c.is_ascii_uppercase()) {
+                raw.trim().to_string()
+            } else {
+                other.to_string()
+            }
+        }
+    }
+}
+
+fn default_step_display_name(node_type: &str) -> String {
+    match node_type {
+        "mssql" => "MSSQL".into(),
+        "postgres" => "Postgres".into(),
+        "dynamics" => "Dataverse".into(),
+        "httpRequest" => "HTTP Request".into(),
+        "sendEmail" => "Send Email".into(),
+        "microsoftGraph" => "Microsoft Graph".into(),
+        "outlook" => "Outlook".into(),
+        "set" | "editFields" => "Set".into(),
+        "if" => "IF".into(),
+        "code" => "Code".into(),
+        other => other.to_string(),
+    }
+}
+
+fn apply_step_parameter_defaults(node_type: &str, params: &mut serde_json::Map<String, Value>) {
+    match node_type {
+        "mssql" | "postgres" => {
+            if !params.contains_key("query") {
+                params.insert(
+                    "query".into(),
+                    json!("SELECT 1 AS placeholder -- replace with real SQL"),
+                );
+            }
+        }
+        "dynamics" => {
+            if !params.contains_key("operation") {
+                params.insert("operation".into(), json!("GET"));
+            }
+            if !params.contains_key("getQuery") && !params.contains_key("query") {
+                params.insert(
+                    "getQuery".into(),
+                    json!("$top=5 -- replace with OData / FetchXML"),
+                );
+            }
+        }
+        "httpRequest" => {
+            if !params.contains_key("method") {
+                params.insert("method".into(), json!("GET"));
+            }
+            if !params.contains_key("url") {
+                params.insert("url".into(), json!("https://example.com"));
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod schema_normalize_tests {
+    use super::*;
+
+    #[test]
+    fn upgrades_weak_string_types_by_name() {
+        let raw = json!({
+            "type": "object",
+            "properties": {
+                "isActive": { "type": "string" },
+                "sequence": { "type": "string" },
+                "company": { "type": "string" },
+                "amount": { "type": "string" },
+                "userId": { "type": "string", "format": "uuid" },
+                "status": { "type": "string", "enum": ["a", "b"] },
+                "priority": { "type": "number" }
+            },
+            "required": []
+        });
+        let normalized = normalize_request_schema(raw);
+        let props = normalized.get("properties").unwrap();
+        assert_eq!(props["isActive"]["type"], "boolean");
+        assert_eq!(props["sequence"]["type"], "integer");
+        assert_eq!(props["company"]["type"], "string");
+        assert_eq!(props["amount"]["type"], "number");
+        assert_eq!(props["userId"]["type"], "string");
+        assert_eq!(props["userId"]["format"], "uuid");
+        assert_eq!(props["status"]["type"], "string");
+        assert_eq!(props["priority"]["type"], "number");
+    }
+
+    #[test]
+    fn fills_missing_type_from_name() {
+        let raw = json!({
+            "type": "object",
+            "properties": {
+                "isActive": {},
+                "sequence": {}
+            }
+        });
+        let normalized = normalize_request_schema(raw);
+        let props = normalized.get("properties").unwrap();
+        assert_eq!(props["isActive"]["type"], "boolean");
+        assert_eq!(props["sequence"]["type"], "integer");
+    }
 }

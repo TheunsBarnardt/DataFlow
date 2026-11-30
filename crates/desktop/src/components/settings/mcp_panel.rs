@@ -146,7 +146,7 @@ pub fn McpPanel() -> Element {
                             div { class: "min-w-0 flex-1",
                                 div { class: "text-sm font-medium", "MCP access" }
                                 p { class: "mt-1 text-xs text-muted-foreground",
-                                    "When enabled, authenticated clients get tools matching their permissions: read/search, create/edit flows & API projects, execute (Available in MCP), and settings for Context prefs."
+                                    "When enabled, authenticated clients get tools matching their permissions: read/search flows & API projects, create/edit flows & endpoints, bind credentials, manage $vars, execute (Available in MCP), and Context prefs."
                                 }
                             }
                             Switch {

@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use crate::AppState;
 
+const NODE_SCHEMAS_JSON: &str = include_str!("../../desktop/assets/node-schemas.json");
+
 impl AppState {
     pub async fn get_mcp_settings(&self) -> Result<Value> {
         let raw = storage::get_mcp_settings_raw(&self.db).await?;
@@ -29,11 +31,11 @@ impl AppState {
             "permissionNotes": [
                 "MCP inherits the authenticated user or API Integration client's roles — there is no separate mcp.invoke grant.",
                 "Auth: Bearer <JWT|API key>, X-Api-Key, or X-Client-Id + X-Client-Password (from Settings → API Integration).",
-                "workflows.read → search_workflows, get_workflow_details",
-                "workflows.write → create_workflow, update_workflow, create_api_project",
+                "workflows.read → search_workflows, get_workflow_details, list_api_projects, get_api_project, list_variables, list_credentials, list_node_types, get_node_schema",
+                "workflows.write → create/update_workflow, create/update_api_project, create_api_endpoints (any runtime-ready steps), bind_credential",
                 "execute → execute_workflow (workflow must be Available in MCP)",
                 "api.invoke → call published API projects (same as /apis/{slug})",
-                "settings.manage → create/update/delete Context preferences"
+                "settings.manage → Context preferences; upsert/delete variables"
             ],
         }))
     }
@@ -235,6 +237,13 @@ impl AppState {
                 if k == "_id" || k == "id" {
                     continue;
                 }
+                // Slim node patches (no position) from get_workflow_details used to wipe layout /
+                // fail deserialize. Merge by node id + deep-merge parameters instead.
+                if k == "nodes" {
+                    if merge_workflow_nodes_patch(&mut base, v) {
+                        continue;
+                    }
+                }
                 base[k] = v.clone();
             }
         }
@@ -281,6 +290,358 @@ impl AppState {
             "project": project,
         }))
     }
+
+    pub async fn mcp_update_api_project(
+        &self,
+        id: &str,
+        patch: Value,
+        actor_id: &str,
+        actor: &str,
+    ) -> Result<Value> {
+        let project = self
+            .update_api_project_as(id, patch, actor_id, actor)
+            .await?;
+        Ok(json!({
+            "ok": true,
+            "apiProjectId": id,
+            "project": project,
+        }))
+    }
+
+    pub async fn mcp_list_api_projects(&self, query: Option<&str>, limit: usize) -> Result<Value> {
+        let q = query.unwrap_or("").trim().to_lowercase();
+        let projects: Vec<Value> = storage::list_api_projects(&self.db)
+            .await?
+            .into_iter()
+            .filter(|p| {
+                if q.is_empty() {
+                    return true;
+                }
+                let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                let slug = p.get("slug").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+                let id = p
+                    .get("_id")
+                    .or_else(|| p.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                let desc = p
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                name.contains(&q) || slug.contains(&q) || id.contains(&q) || desc.contains(&q)
+            })
+            .take(limit.max(1).min(100))
+            .collect();
+        let count = projects.len();
+        Ok(json!({ "projects": projects, "count": count }))
+    }
+
+    pub async fn mcp_get_api_project(&self, id: &str) -> Result<Value> {
+        let project = storage::get_api_project(&self.db, id)
+            .await?
+            .ok_or_else(|| anyhow!("API project not found"))?;
+        let endpoints = storage::list_api_endpoints_for_project(&self.db, id).await?;
+        let workflows = storage::list_api_endpoint_workflows(&self.db, id).await?;
+        let workflow_summaries: Vec<Value> = workflows
+            .iter()
+            .map(|w| {
+                json!({
+                    "id": w.id,
+                    "name": w.name,
+                    "enabled": w.enabled,
+                    "kind": w.kind,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "project": project,
+            "endpoints": endpoints,
+            "workflows": workflow_summaries,
+            "endpointCount": endpoints.len(),
+        }))
+    }
+
+    pub async fn mcp_create_api_endpoints(
+        &self,
+        api_project_id: &str,
+        endpoints: &[Value],
+        actor_id: &str,
+        actor: &str,
+    ) -> Result<Value> {
+        if endpoints.is_empty() {
+            return Err(anyhow!("endpoints array is required and must not be empty"));
+        }
+        // Ensure project exists up front
+        let _ = storage::get_api_project(&self.db, api_project_id)
+            .await?
+            .ok_or_else(|| anyhow!("API project not found"))?;
+        let mut created = Vec::new();
+        let mut errors = Vec::new();
+        for (i, ep) in endpoints.iter().enumerate() {
+            match self
+                .create_api_endpoint_as(api_project_id, ep, actor_id, actor)
+                .await
+            {
+                Ok(wf) => {
+                    let step_types: Vec<String> = wf
+                        .nodes
+                        .iter()
+                        .filter(|n| n.node_type != "apiEndpoint" && n.node_type != "apiRespond")
+                        .map(|n| n.node_type.clone())
+                        .collect();
+                    let mut row = json!({
+                        "index": i,
+                        "workflowId": wf.id,
+                        "name": wf.name,
+                        "path": ep.get("path"),
+                        "method": ep.get("method").cloned().unwrap_or(json!("GET")),
+                        "stepTypes": step_types,
+                        "nodeCount": wf.nodes.len(),
+                    });
+                    if !ep
+                        .get("steps")
+                        .or_else(|| ep.get("nodes"))
+                        .and_then(|v| v.as_array())
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false)
+                    {
+                        row["warning"] = json!(
+                            "No steps provided — only API Endpoint → Respond was created. Pass steps with any runtime-ready types from list_node_types (httpRequest, mssql, dynamics, set, if, …)."
+                        );
+                    }
+                    created.push(row);
+                }
+                Err(e) => {
+                    errors.push(json!({
+                        "index": i,
+                        "path": ep.get("path"),
+                        "method": ep.get("method"),
+                        "error": e.to_string(),
+                    }));
+                }
+            }
+        }
+        Ok(json!({
+            "ok": errors.is_empty(),
+            "apiProjectId": api_project_id,
+            "created": created,
+            "createdCount": created.len(),
+            "errors": errors,
+        }))
+    }
+
+    pub async fn mcp_list_node_types(&self, include_stubs: bool) -> Result<Value> {
+        let nodes: Vec<Value> = self
+            .registry
+            .list_metadata()
+            .into_iter()
+            .filter(|m| include_stubs || botflow_nodes_core::is_runtime_ready(&m.type_name))
+            .map(|m| {
+                let ready = botflow_nodes_core::is_runtime_ready(&m.type_name);
+                json!({
+                    "type": m.type_name,
+                    "label": m.display_name,
+                    "category": m.category,
+                    "description": m.description,
+                    "isTrigger": m.is_trigger,
+                    "runtimeReady": ready,
+                    "isAi": botflow_nodes_core::is_ai_node(&m.type_name),
+                })
+            })
+            .collect();
+        Ok(json!({ "nodes": nodes, "readyOnly": !include_stubs }))
+    }
+
+    pub async fn mcp_get_node_schema(&self, type_name: &str) -> Result<Value> {
+        let ty = type_name.trim();
+        if ty.is_empty() {
+            return Err(anyhow!("type is required"));
+        }
+        let schemas: Value =
+            serde_json::from_str(NODE_SCHEMAS_JSON).unwrap_or_else(|_| json!({}));
+        match schemas.get(ty) {
+            Some(s) => Ok(json!({ "type": ty, "schema": s })),
+            None => Ok(json!({
+                "type": ty,
+                "schema": null,
+                "note": "No UI schema for this type; use registry defaults / known parameters.",
+                "runtimeReady": botflow_nodes_core::is_runtime_ready(ty),
+            })),
+        }
+    }
+
+    pub async fn mcp_list_variables(&self) -> Result<Value> {
+        let vars = storage::list_variables(&self.db).await?;
+        let variables: Vec<Value> = vars
+            .iter()
+            .map(|v| {
+                json!({
+                    "id": v.id,
+                    "key": v.key,
+                    "value": v.value,
+                    "ref": format!("$vars.{}", v.key),
+                })
+            })
+            .collect();
+        let count = variables.len();
+        Ok(json!({ "variables": variables, "count": count }))
+    }
+
+    pub async fn mcp_upsert_variable(
+        &self,
+        key: &str,
+        value: Value,
+        actor_id: &str,
+        actor: &str,
+    ) -> Result<Value> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(anyhow!("key is required"));
+        }
+        let key = key.strip_prefix("$vars.").unwrap_or(key).to_string();
+        let before = storage::list_variables(&self.db)
+            .await?
+            .into_iter()
+            .find(|v| v.key == key)
+            .and_then(|v| serde_json::to_value(v).ok());
+        let verb = if before.is_some() { "update" } else { "create" };
+        let doc = storage::VariableDoc {
+            id: None,
+            key: key.clone(),
+            value,
+        };
+        let saved = storage::upsert_variable(&self.db, doc).await?;
+        let after = serde_json::to_value(&saved).unwrap_or_else(|_| json!({ "key": key }));
+        let rid = saved.id.clone().unwrap_or_else(|| saved.key.clone());
+        let _ = storage::record_change(
+            &self.db,
+            actor_id,
+            actor,
+            "variable",
+            verb,
+            &rid,
+            &saved.key,
+            before,
+            Some(after),
+        )
+        .await;
+        Ok(json!({
+            "ok": true,
+            "variable": saved,
+            "ref": format!("$vars.{}", saved.key),
+        }))
+    }
+
+    pub async fn mcp_delete_variable(
+        &self,
+        id_or_key: &str,
+        actor_id: &str,
+        actor: &str,
+    ) -> Result<Value> {
+        let id_or_key = id_or_key.trim().strip_prefix("$vars.").unwrap_or(id_or_key.trim());
+        if id_or_key.is_empty() {
+            return Err(anyhow!("variableId or key is required"));
+        }
+        let vars = storage::list_variables(&self.db).await?;
+        let found = vars.into_iter().find(|v| {
+            v.id.as_deref() == Some(id_or_key) || v.key == id_or_key
+        });
+        let Some(found) = found else {
+            return Err(anyhow!("variable not found"));
+        };
+        let delete_id = found
+            .id
+            .clone()
+            .unwrap_or_else(|| found.key.clone());
+        let before = serde_json::to_value(&found).ok();
+        let ok = storage::delete_variable(&self.db, &delete_id).await?;
+        if !ok {
+            return Err(anyhow!("variable not found"));
+        }
+        let _ = storage::record_change(
+            &self.db,
+            actor_id,
+            actor,
+            "variable",
+            "delete",
+            &delete_id,
+            &found.key,
+            before,
+            None,
+        )
+        .await;
+        Ok(json!({
+            "ok": true,
+            "deleted": true,
+            "key": found.key,
+            "ref": format!("$vars.{}", found.key),
+        }))
+    }
+
+    pub async fn mcp_list_credentials(&self, query: Option<&str>) -> Result<Value> {
+        let q = query.unwrap_or("").trim().to_lowercase();
+        let credentials: Vec<Value> = storage::list_credentials(&self.db)
+            .await?
+            .into_iter()
+            .filter(|c| {
+                if q.is_empty() {
+                    return true;
+                }
+                let name = c.name.to_lowercase();
+                let ty = c.cred_type.to_lowercase();
+                let id = c.id.as_deref().unwrap_or("").to_lowercase();
+                name.contains(&q) || ty.contains(&q) || id.contains(&q)
+            })
+            .map(|c| {
+                json!({
+                    "id": c.id.clone().unwrap_or_default(),
+                    "name": c.name,
+                    "type": c.cred_type,
+                })
+            })
+            .collect();
+        let count = credentials.len();
+        Ok(json!({ "credentials": credentials, "count": count }))
+    }
+
+    pub async fn mcp_bind_credential(
+        &self,
+        workflow_id: &str,
+        node_id: &str,
+        credential_id: &str,
+        actor_id: &str,
+        actor: &str,
+    ) -> Result<Value> {
+        let cred = storage::get_credential(&self.db, credential_id)
+            .await?
+            .ok_or_else(|| anyhow!("credential not found"))?;
+        let mut wf = self
+            .get_workflow(workflow_id)
+            .await?
+            .ok_or_else(|| anyhow!("workflow not found"))?;
+        let Some(node) = wf.nodes.iter_mut().find(|n| n.id == node_id) else {
+            return Err(anyhow!("node not found: {node_id}"));
+        };
+        if let Some(obj) = node.parameters.as_object_mut() {
+            obj.insert("credentialId".into(), json!(credential_id));
+        } else {
+            node.parameters = json!({ "credentialId": credential_id });
+        }
+        let saved = self
+            .update_workflow_as(workflow_id, wf, actor_id, actor)
+            .await?
+            .ok_or_else(|| anyhow!("workflow not found"))?;
+        Ok(json!({
+            "ok": true,
+            "workflowId": saved.id,
+            "nodeId": node_id,
+            "credentialId": credential_id,
+            "credentialName": cred.name,
+            "credentialType": cred.cred_type,
+        }))
+    }
 }
 
 fn workflow_mcp_summary(w: &WorkflowDoc) -> Value {
@@ -307,4 +668,69 @@ fn is_trigger_type(t: &str) -> bool {
             | "outlookTrigger"
             | "rabbitmqTrigger"
     )
+}
+
+/// Merge a partial `nodes` patch into `base.nodes` by id.
+/// Returns true when the patch was applied (caller should skip wholesale replace).
+fn merge_workflow_nodes_patch(base: &mut Value, patch_nodes: &Value) -> bool {
+    let Some(patches) = patch_nodes.as_array() else {
+        return false;
+    };
+    if patches.is_empty() {
+        return false;
+    }
+    // Full replace only when every patch node looks complete (has position).
+    let all_complete = patches.iter().all(|n| {
+        n.get("id").and_then(|v| v.as_str()).is_some() && n.get("position").is_some()
+    });
+    if all_complete {
+        return false;
+    }
+
+    let Some(existing) = base.get_mut("nodes").and_then(|v| v.as_array_mut()) else {
+        return false;
+    };
+
+    let mut any = false;
+    for patch in patches {
+        let Some(id) = patch.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(node) = existing.iter_mut().find(|n| {
+            n.get("id").and_then(|v| v.as_str()) == Some(id)
+        }) else {
+            continue;
+        };
+        let Some(dest) = node.as_object_mut() else {
+            continue;
+        };
+        if let Some(name) = patch.get("name") {
+            dest.insert("name".into(), name.clone());
+        }
+        if let Some(ty) = patch
+            .get("type")
+            .or_else(|| patch.get("nodeType"))
+            .cloned()
+        {
+            dest.insert("type".into(), ty);
+        }
+        if let Some(pos) = patch.get("position") {
+            dest.insert("position".into(), pos.clone());
+        }
+        if let Some(settings) = patch.get("settings") {
+            dest.insert("settings".into(), settings.clone());
+        }
+        if let Some(params) = patch.get("parameters").and_then(|v| v.as_object()) {
+            let entry = dest.entry("parameters".to_string()).or_insert_with(|| json!({}));
+            if let Some(dest_params) = entry.as_object_mut() {
+                for (k, v) in params {
+                    dest_params.insert(k.clone(), v.clone());
+                }
+            } else {
+                *entry = patch.get("parameters").cloned().unwrap_or(json!({}));
+            }
+        }
+        any = true;
+    }
+    any
 }

@@ -175,8 +175,25 @@ fn main() -> Result<()> {
             dioxus::desktop::WindowBuilder::new()
                 .with_title("BotFlow")
                 .with_inner_size(dioxus::desktop::LogicalSize::new(1440.0, 900.0))
-                .with_min_inner_size(dioxus::desktop::LogicalSize::new(1100.0, 700.0)),
+                .with_min_inner_size(dioxus::desktop::LogicalSize::new(1100.0, 700.0))
+                // Explicit position disables Dioxus debug restore of last coords (often a
+                // disconnected secondary monitor → window opens off-screen).
+                .with_position(dioxus::desktop::LogicalPosition::new(80.0, 80.0)),
         )
+        .with_on_window(|window, _vdom| {
+            // Always place on the primary monitor, centered in its work area.
+            let Some(monitor) = window.primary_monitor() else {
+                return;
+            };
+            let mon_pos = monitor.position();
+            let mon_size = monitor.size();
+            let win_size = window.outer_size();
+            let x = mon_pos.x
+                + ((mon_size.width as i32 - win_size.width as i32) / 2).max(0);
+            let y = mon_pos.y
+                + ((mon_size.height as i32 - win_size.height as i32) / 2).max(0);
+            window.set_outer_position(dioxus::desktop::tao::dpi::PhysicalPosition::new(x, y));
+        })
         // false: Dioxus must not blanket-preventDefault (that blocks spell suggestions).
         .with_disable_context_menu(false)
         .with_custom_head(CONTEXT_MENU_SCRIPT.to_string())
