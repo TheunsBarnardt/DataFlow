@@ -752,7 +752,21 @@ pub async fn list_schedules(db: &Db) -> Result<Vec<ScheduleDoc>> {
     let mut cursor = coll.find(doc! {}).await?;
     let mut out = Vec::new();
     while let Some(doc) = cursor.try_next().await? {
-        let mut normalized = doc.clone();
+        let mut normalized = doc;
+        // ObjectId → hex string before Serde (ScheduleDoc.id / workflow_id are String).
+        if let Some(id) = normalized.remove("_id") {
+            let s = match id {
+                Bson::ObjectId(oid) => oid.to_hex(),
+                Bson::String(s) => s,
+                other => other.to_string(),
+            };
+            normalized.insert("_id", s);
+        }
+        if let Some(wid) = normalized.get("workflowId").cloned() {
+            if let Bson::ObjectId(oid) = wid {
+                normalized.insert("workflowId", oid.to_hex());
+            }
+        }
         // chrono::DateTime serde expects RFC3339; BSON DateTime arrives as a map.
         normalize_dt_field(&mut normalized, "nextRunAt");
         // Legacy/bad rows may store cron as a document — coerce so one bad doc
@@ -775,19 +789,12 @@ pub async fn list_schedules(db: &Db) -> Result<Vec<ScheduleDoc>> {
                 normalized.insert("cron", "0 * * * *");
             }
         }
-        let mut s: ScheduleDoc = match from_doc(normalized) {
-            Ok(s) => s,
+        match from_doc(normalized) {
+            Ok(s) => out.push(s),
             Err(e) => {
                 tracing::warn!(error = %e, "skipping unreadable schedule document");
-                continue;
-            }
-        };
-        if s.id.is_none() {
-            if let Some(Bson::ObjectId(oid)) = doc.get("_id") {
-                s.id = Some(oid.to_hex());
             }
         }
-        out.push(s);
     }
     Ok(out)
 }

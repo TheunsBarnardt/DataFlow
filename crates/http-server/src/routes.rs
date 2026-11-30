@@ -138,6 +138,14 @@ pub fn router(app: AppState, cfg: crate::HttpConfig) -> Router {
             post(list_agent_models_handler),
         )
         .route(
+            "/api/settings/agent/cli-status",
+            get(agent_cli_status_handler),
+        )
+        .route(
+            "/api/settings/agent/cli-login",
+            post(agent_cli_login_handler),
+        )
+        .route(
             "/api/settings/api-keys",
             get(list_api_keys_handler).post(create_api_key_handler),
         )
@@ -875,6 +883,38 @@ async fn list_agent_models_handler(
     Json(body): Json<Value>,
 ) -> Response {
     match state.app.list_agent_models(body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct AgentCliQuery {
+    provider: Option<String>,
+}
+
+async fn agent_cli_status_handler(
+    State(state): State<HttpState>,
+    _user: AuthUser,
+    Query(q): Query<AgentCliQuery>,
+) -> Response {
+    let provider = q.provider.as_deref().unwrap_or("cursor");
+    match state.app.agent_cli_status(provider).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+async fn agent_cli_login_handler(
+    State(state): State<HttpState>,
+    _user: AuthUser,
+    Json(body): Json<Value>,
+) -> Response {
+    let provider = body
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .unwrap_or("cursor");
+    match state.app.agent_cli_login(provider).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => error_response(e),
     }

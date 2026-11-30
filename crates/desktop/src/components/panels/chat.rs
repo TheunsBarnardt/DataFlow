@@ -1,8 +1,8 @@
 use dioxus::prelude::*;
 
 use crate::components::icons::{
-    ArrowUp, Bot, ChevronDown, ChevronLeft, FileText, History, PanelRight, Paperclip, Pencil,
-    Trash2, Wrench, X,
+    ArrowUp, Bot, ChevronDown, ChevronLeft, FileText, Folder, Globe, History, PanelRight,
+    Paperclip, Pencil, Trash2, Wrench, X,
 };
 use crate::components::panels::{json_id, json_string};
 use crate::components::ui::{
@@ -185,17 +185,88 @@ fn build_history_groups(history: &[serde_json::Value]) -> Vec<HistoryGroup> {
     groups
 }
 
+/// Agent chats are per workflow/method — never list or reopen another method's threads.
+fn threads_list_url(workflow_id: &str) -> String {
+    if workflow_id.is_empty() {
+        "/api/threads".into()
+    } else {
+        format!("/api/threads?workflowId={workflow_id}")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenTargetKind {
+    Workflow,
+    ApiProject,
+}
+
+fn open_target_from_tool_content(content: &str) -> Option<(OpenTargetKind, String)> {
+    let v: serde_json::Value = serde_json::from_str(content).ok()?;
+    let open = v.get("open");
+    let kind = open
+        .and_then(|o| o.get("kind"))
+        .map(json_string)
+        .or_else(|| {
+            if v.get("workflowId").is_some() && open.is_some() {
+                Some("workflow".into())
+            } else if v.get("apiProjectId").is_some() {
+                Some("apiProject".into())
+            } else {
+                None
+            }
+        })?;
+    let id = open
+        .and_then(|o| o.get("id"))
+        .map(json_string)
+        .or_else(|| v.get("workflowId").map(json_string))
+        .or_else(|| v.get("apiProjectId").map(json_string))
+        .filter(|s| !s.is_empty())?;
+    match kind.as_str() {
+        "workflow" => Some((OpenTargetKind::Workflow, id)),
+        "apiProject" => Some((OpenTargetKind::ApiProject, id)),
+        _ => None,
+    }
+}
+
+/// Only consider tool results after the latest user message (this turn).
+fn open_targets_from_latest_turn(messages: &[serde_json::Value]) -> Vec<(OpenTargetKind, String)> {
+    let mut start = 0usize;
+    for (i, m) in messages.iter().enumerate() {
+        if m.get("role").map(json_string).as_deref() == Some("user") {
+            start = i;
+        }
+    }
+    let mut out = Vec::new();
+    for m in messages.iter().skip(start) {
+        if m.get("role").map(json_string).as_deref() != Some("tool") {
+            continue;
+        }
+        let content = m.get("content").map(json_string).unwrap_or_default();
+        if let Some(t) = open_target_from_tool_content(&content) {
+            out.push(t);
+        }
+    }
+    out
+}
+
 #[component]
 pub fn ChatPanel(
     #[props(default)] compact: bool,
     #[props(default)] workflow_id: Option<String>,
+    /// Home workspace: unbound chats, starters, open-resource callbacks.
+    #[props(default)]
+    home_mode: bool,
     on_workflow_changed: Option<EventHandler<()>>,
     /// Collapse / close the Agent drawer (parent controls visibility).
     on_close: Option<EventHandler<()>>,
+    on_open_workflow: Option<EventHandler<String>>,
+    on_open_api_project: Option<EventHandler<String>>,
+    on_create_workflow_quick: Option<EventHandler<()>>,
+    on_create_api_project_quick: Option<EventHandler<()>>,
 ) -> Element {
     let mut thread = use_signal(|| None::<serde_json::Value>);
     let mut history = use_signal(Vec::<serde_json::Value>::new);
-    let mut history_open = use_signal(|| false);
+    let mut history_open = use_signal(|| home_mode);
     let mut text = use_signal(String::new);
     let mut busy = use_signal(|| false);
     let mut err = use_signal(|| None::<String>);
@@ -204,9 +275,11 @@ pub fn ChatPanel(
 
     let wf_id = workflow_id.clone().unwrap_or_default();
 
+    let wf_for_refresh = wf_id.clone();
     let refresh_history = move || {
+        let list_url = threads_list_url(&wf_for_refresh);
         spawn(async move {
-            match crate::api::get_json("/api/threads").await {
+            match crate::api::get_json(&list_url).await {
                 Ok(v) => {
                     history.set(
                         v.get("threads")
@@ -223,8 +296,15 @@ pub fn ChatPanel(
     let wf_for_mount = wf_id.clone();
     use_effect(move || {
         let wf = wf_for_mount.clone();
+        let list_url = threads_list_url(&wf);
+        // Reset so a remount for another method never flashes the previous chat.
+        thread.set(None);
+        history.set(Vec::new());
+        text.set(String::new());
+        pending_attachment.set(None);
+        err.set(None);
         spawn(async move {
-            match crate::api::get_json("/api/threads").await {
+            match crate::api::get_json(&list_url).await {
                 Ok(v) => {
                     let list = v
                         .get("threads")
@@ -323,6 +403,9 @@ pub fn ChatPanel(
         at_bottom.set(true);
         busy.set(true);
         let cb = on_workflow_changed;
+        let open_wf = on_open_workflow;
+        let open_api = on_open_api_project;
+        let home = home_mode;
         let wf = wf_for_send.clone();
         spawn(async move {
             let path = format!("/api/threads/{tid}/messages");
@@ -334,6 +417,31 @@ pub fn ChatPanel(
             match crate::api::post_json(&path, body).await {
                 Ok(v) => {
                     if let Some(updated) = v.get("thread") {
+                        if home {
+                            let msgs = updated
+                                .get("messages")
+                                .and_then(|m| m.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            for (kind, id) in
+                                open_targets_from_latest_turn(&msgs).into_iter().rev()
+                            {
+                                match kind {
+                                    OpenTargetKind::Workflow => {
+                                        if let Some(h) = open_wf.as_ref() {
+                                            h.call(id);
+                                            break;
+                                        }
+                                    }
+                                    OpenTargetKind::ApiProject => {
+                                        if let Some(h) = open_api.as_ref() {
+                                            h.call(id);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         thread.set(Some(updated.clone()));
                     }
                     text.set(String::new());
@@ -342,7 +450,7 @@ pub fn ChatPanel(
                     if let Some(h) = cb.as_ref() {
                         h.call(());
                     }
-                    if let Ok(hist) = crate::api::get_json("/api/threads").await {
+                    if let Ok(hist) = crate::api::get_json(&threads_list_url(&wf)).await {
                         history.set(
                             hist.get("threads")
                                 .and_then(|x| x.as_array())
@@ -358,7 +466,10 @@ pub fn ChatPanel(
     });
     let send_on_submit = send_message.clone();
     let send_on_click = send_message.clone();
+    let send_starter = send_message.clone();
     let wf_for_new = wf_id.clone();
+    let heading = if home_mode { "Home" } else { "Agent" };
+    let show_starters = home_mode && turns.is_empty() && !busy();
 
     rsx! {
         div {
@@ -374,8 +485,14 @@ pub fn ChatPanel(
                     "flex items-center justify-between gap-2 pb-1"
                 },
                 div { class: "min-w-0",
-                    h2 { class: "text-sm font-semibold", "Agent" }
-                    p { class: "truncate text-xs text-muted-foreground", "{thread_title}" }
+                    h2 { class: "text-sm font-semibold", "{heading}" }
+                    p { class: "truncate text-xs text-muted-foreground",
+                        if home_mode {
+                            "Conversations — create flows and APIs"
+                        } else {
+                            "{thread_title}"
+                        }
+                    }
                 }
                 div { class: "flex shrink-0 items-center gap-1.5",
                     Button {
@@ -422,7 +539,9 @@ pub fn ChatPanel(
                                         text.set(String::new());
                                         pending_attachment.set(None);
                                         err.set(None);
-                                        if let Ok(h) = crate::api::get_json("/api/threads").await {
+                                        if let Ok(h) =
+                                            crate::api::get_json(&threads_list_url(&wf)).await
+                                        {
                                             history.set(
                                                 h.get("threads")
                                                     .and_then(|x| x.as_array())
@@ -593,7 +712,8 @@ pub fn ChatPanel(
                                                                         match crate::api::delete_json(&format!("/api/threads/{id}")).await {
                                                                             Ok(_) => {
                                                                                 err.set(None);
-                                                                                match crate::api::get_json("/api/threads").await {
+                                                                                let list_url = threads_list_url(&wf);
+                                                                                match crate::api::get_json(&list_url).await {
                                                                                     Ok(hist) => {
                                                                                         let list = hist
                                                                                             .get("threads")
@@ -630,7 +750,9 @@ pub fn ChatPanel(
                                                                                                     }
                                                                                                     text.set(String::new());
                                                                                                     pending_attachment.set(None);
-                                                                                                    if let Ok(h) = crate::api::get_json("/api/threads").await {
+                                                                                                    if let Ok(h) =
+                                                                                                        crate::api::get_json(&list_url).await
+                                                                                                    {
                                                                                                         history.set(
                                                                                                             h.get("threads")
                                                                                                                 .and_then(|x| x.as_array())
@@ -691,6 +813,60 @@ pub fn ChatPanel(
                                     at_bottom.set(bottom);
                                 },
                                 div { class: "flex flex-col gap-4 p-3",
+                                    if show_starters {
+                                        div { class: "mx-auto flex w-full max-w-lg flex-col items-center gap-4 py-10 text-center",
+                                            div { class: "flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--brand)]/15 text-[var(--brand)]",
+                                                Bot { class: Some("h-6 w-6".into()) }
+                                            }
+                                            div { class: "space-y-1",
+                                                h3 { class: "text-base font-semibold tracking-tight", "What do you want to build?" }
+                                                p { class: "text-sm text-muted-foreground",
+                                                    "Start a conversation, or jump straight into a new flow or API project."
+                                                }
+                                            }
+                                            div { class: "flex w-full flex-col gap-2 sm:flex-row sm:flex-wrap sm:justify-center",
+                                                Button {
+                                                    variant: ButtonVariant::Secondary,
+                                                    size: ButtonSize::Sm,
+                                                    class: Some("justify-start sm:justify-center".into()),
+                                                    onclick: move |_| {
+                                                        if let Some(h) = on_create_workflow_quick.as_ref() {
+                                                            h.call(());
+                                                        } else {
+                                                            text.set("Create a new workflow for me".into());
+                                                            send_starter.call(());
+                                                        }
+                                                    },
+                                                    Folder { class: Some("mr-1.5 h-4 w-4".into()) }
+                                                    "Create a workflow"
+                                                }
+                                                Button {
+                                                    variant: ButtonVariant::Secondary,
+                                                    size: ButtonSize::Sm,
+                                                    class: Some("justify-start sm:justify-center".into()),
+                                                    onclick: move |_| {
+                                                        if let Some(h) = on_create_api_project_quick.as_ref() {
+                                                            h.call(());
+                                                        } else {
+                                                            text.set("Create a new API project for me".into());
+                                                            send_starter.call(());
+                                                        }
+                                                    },
+                                                    Globe { class: Some("mr-1.5 h-4 w-4".into()) }
+                                                    "Create an API project"
+                                                }
+                                                Button {
+                                                    variant: ButtonVariant::Outline,
+                                                    size: ButtonSize::Sm,
+                                                    class: Some("justify-start sm:justify-center".into()),
+                                                    onclick: move |_| {
+                                                        text.set("Build a webhook → HTTP request flow".into());
+                                                    },
+                                                    "Webhook → HTTP flow"
+                                                }
+                                            }
+                                        }
+                                    }
                                     for turn in turns {
                                         match turn {
                                             Turn::User { message } => {
@@ -728,18 +904,61 @@ pub fn ChatPanel(
                                                 rsx! {
                                                     div { key: "{key}", class: "flex flex-col gap-2",
                                                         for tool in tools {
-                                                            details { key: "{tool.id}", class: "w-full min-w-0",
-                                                                summary { class: "list-none marker:content-none",
-                                                                    Marker {
-                                                                        MarkerIcon { Wrench {} }
-                                                                        MarkerContent {
-                                                                            "{format_tool_title(tool.tool_name.as_deref())}"
+                                                            {
+                                                                let tool_open =
+                                                                    open_target_from_tool_content(
+                                                                        &tool.content,
+                                                                    );
+                                                                let open_wf_btn = on_open_workflow;
+                                                                let open_api_btn = on_open_api_project;
+                                                                rsx! {
+                                                                    details { key: "{tool.id}", class: "w-full min-w-0",
+                                                                        summary { class: "list-none marker:content-none",
+                                                                            Marker {
+                                                                                MarkerIcon { Wrench {} }
+                                                                                MarkerContent {
+                                                                                    "{format_tool_title(tool.tool_name.as_deref())}"
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                        pre {
+                                                                            class: "mb-1 ml-6 overflow-x-auto border-l py-2 pr-2 pl-3 whitespace-pre-wrap text-xs text-foreground",
+                                                                            "{format_tool_result(&tool.content)}"
+                                                                        }
+                                                                        if home_mode {
+                                                                            if let Some((kind, id)) = tool_open {
+                                                                                {
+                                                                                    let id_btn = id.clone();
+                                                                                    rsx! {
+                                                                                        div { class: "mb-2 ml-6",
+                                                                                            Button {
+                                                                                                variant: ButtonVariant::Secondary,
+                                                                                                size: ButtonSize::Sm,
+                                                                                                onclick: move |_| {
+                                                                                                    match kind {
+                                                                                                        OpenTargetKind::Workflow => {
+                                                                                                            if let Some(h) = open_wf_btn.as_ref() {
+                                                                                                                h.call(id_btn.clone());
+                                                                                                            }
+                                                                                                        }
+                                                                                                        OpenTargetKind::ApiProject => {
+                                                                                                            if let Some(h) = open_api_btn.as_ref() {
+                                                                                                                h.call(id_btn.clone());
+                                                                                                            }
+                                                                                                        }
+                                                                                                    }
+                                                                                                },
+                                                                                                match kind {
+                                                                                                    OpenTargetKind::Workflow => "Open workflow",
+                                                                                                    OpenTargetKind::ApiProject => "Open API project",
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
                                                                         }
                                                                     }
-                                                                }
-                                                                pre {
-                                                                    class: "mb-1 ml-6 overflow-x-auto border-l py-2 pr-2 pl-3 whitespace-pre-wrap text-xs text-foreground",
-                                                                    "{format_tool_result(&tool.content)}"
                                                                 }
                                                             }
                                                         }
@@ -813,6 +1032,8 @@ pub fn ChatPanel(
                                     value: text,
                                     placeholder: Some(if thread().is_none() {
                                         "Starting chat…".into()
+                                    } else if home_mode {
+                                        "Ask to create a workflow or API project…".into()
                                     } else {
                                         "Try: \"create webhook http flow\" or paste workflow JSON".into()
                                     }),
@@ -867,9 +1088,19 @@ pub fn ChatPanel(
                         div {
                             class: "w-full max-w-sm rounded-xl border bg-card p-5 shadow-2xl",
                             onclick: move |e| e.stop_propagation(),
-                            h3 { class: "text-sm font-semibold text-foreground", "Clear all chat history?" }
+                            h3 { class: "text-sm font-semibold text-foreground",
+                                if wf_id.is_empty() {
+                                    "Clear all chat history?"
+                                } else {
+                                    "Clear chats for this method?"
+                                }
+                            }
                             p { class: "mt-2 text-sm text-muted-foreground",
-                                "This permanently deletes every Agent chat. This cannot be undone."
+                                if wf_id.is_empty() {
+                                    "This permanently deletes every Agent chat. This cannot be undone."
+                                } else {
+                                    "This permanently deletes Agent chats for this workflow/method only. Other methods are left alone."
+                                }
                             }
                             div { class: "mt-4 flex justify-end gap-2",
                                 Button {
@@ -907,7 +1138,10 @@ pub fn ChatPanel(
                                                     }
                                                     text.set(String::new());
                                                     pending_attachment.set(None);
-                                                    if let Ok(h) = crate::api::get_json("/api/threads").await {
+                                                    if let Ok(h) =
+                                                        crate::api::get_json(&threads_list_url(&wf))
+                                                            .await
+                                                    {
                                                         history.set(
                                                             h.get("threads")
                                                                 .and_then(|x| x.as_array())

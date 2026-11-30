@@ -1,4 +1,5 @@
 mod agent;
+mod cli_sidecar;
 mod context;
 mod mcp;
 mod readiness;
@@ -102,6 +103,77 @@ impl AppState {
         .await;
         self.sync_api_endpoint_registry(&saved).await;
         Ok(saved)
+    }
+
+    /// Create an API project (name/slug/version). Used by the home Agent and HTTP routes.
+    pub async fn create_api_project_as(
+        &self,
+        name: &str,
+        slug: Option<&str>,
+        version: Option<&str>,
+        description: Option<&str>,
+        actor_id: &str,
+        actor: &str,
+    ) -> Result<Value> {
+        let name = name.trim();
+        let name = if name.is_empty() { "New API" } else { name };
+        let mut slug = slugify_api(slug.unwrap_or(name));
+        if slug.is_empty() {
+            slug = format!("api-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+        }
+        if storage::find_api_project_by_slug(&self.db, &slug)
+            .await?
+            .is_some()
+        {
+            return Err(anyhow!("Slug '{slug}' already exists"));
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        let jwt_secret = format!(
+            "{:x}{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            &uuid::Uuid::new_v4().to_string()[..8]
+        );
+        let doc = json!({
+            "name": name,
+            "slug": slug,
+            "description": description.unwrap_or_default(),
+            "version": version.unwrap_or("v1"),
+            "enabled": true,
+            "auth": { "mode": "jwt", "jwtSecret": jwt_secret },
+            "schemas": {},
+            "createdBy": actor_id,
+            "updatedBy": actor,
+            "createdAt": now,
+            "updatedAt": chrono::Utc::now().to_rfc3339(),
+        });
+        let project = storage::insert_api_project(&self.db, doc).await?;
+        let rid = project
+            .get("_id")
+            .or_else(|| project.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let rname = project
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(name)
+            .to_string();
+        let _ = storage::record_change(
+            &self.db,
+            actor_id,
+            actor,
+            "apiProject",
+            "create",
+            &rid,
+            &rname,
+            None,
+            Some(project.clone()),
+        )
+        .await;
+        Ok(project)
     }
 
     pub async fn update_workflow(&self, id: &str, wf: WorkflowDoc) -> Result<Option<WorkflowDoc>> {
@@ -617,4 +689,14 @@ fn collect_credential_ids(value: &Value, out: &mut Vec<String>) {
         }
         _ => {}
     }
+}
+
+fn slugify_api(raw: &str) -> String {
+    let s: String = raw
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let trimmed = s.trim_matches('-');
+    trimmed.chars().take(64).collect()
 }

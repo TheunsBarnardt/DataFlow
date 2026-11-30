@@ -8,8 +8,8 @@ use crate::components::flow::{
 use crate::components::layout::{MainSidebar, NavSection, WorkflowEditor};
 use crate::components::node_schemas::{get_schema, sanitize_parameters};
 use crate::components::panels::{
-    sample_from_api_endpoint_parameters, ApiProjectsPanel, AuditPanel, CredentialsPanel,
-    DashboardPanel, InsightsPanel, LoginPage, NodeCatalogItem, NodeDetailsPanel, NodeUpdate,
+    sample_from_api_endpoint_parameters, ApiProjectsPanel, AuditPanel, ConversationsPanel,
+    CredentialsPanel, InsightsPanel, LoginPage, NodeCatalogItem, NodeDetailsPanel, NodeUpdate,
     NodesPanel, RunsPanel, VariablesPanel, WorkflowList,
 };
 use crate::components::settings::{SettingsPageId, SettingsPanel, SettingsSidebar};
@@ -891,7 +891,7 @@ pub fn App() -> Element {
                 }
 
                 if !show_editor && section() == NavSection::Dashboard {
-                    DashboardPanel {
+                    ConversationsPanel {
                         refresh_key: refresh_key(),
                         on_open_workflow: move |id: String| {
                             agent_open.set(false);
@@ -900,15 +900,62 @@ pub fn App() -> Element {
                             editor_open.set(true);
                             reload_workflow(id);
                         },
-                        on_navigate: move |s| section.set(s),
-                        on_toggle_enabled: move |(id, enabled): (String, bool)| {
+                        on_open_api_project: move |id: String| {
+                            agent_open.set(false);
+                            editor_open.set(false);
+                            api_project_id.set(Some(id));
+                            section.set(NavSection::Apis);
+                        },
+                        on_create_workflow: move |_| {
+                            creating.set(true);
+                            agent_open.set(false);
                             spawn(async move {
-                                let _ = crate::api::put_json(
-                                    &format!("/api/workflows/{id}"),
-                                    serde_json::json!({ "enabled": enabled }),
-                                )
-                                .await;
-                                refresh_key.with_mut(|k| *k += 1);
+                                let body = serde_json::json!({ "name": "My workflow" });
+                                match crate::api::post_json("/api/workflows", body).await {
+                                    Ok(v) => {
+                                        let id = v
+                                            .get("workflow")
+                                            .and_then(|w| w.get("_id").or_else(|| w.get("id")))
+                                            .and_then(|x| x.as_str())
+                                            .map(String::from);
+                                        refresh_key.with_mut(|k| *k += 1);
+                                        if let Some(id) = id {
+                                            selected_id.set(Some(id.clone()));
+                                            section.set(NavSection::Workflows);
+                                            editor_open.set(true);
+                                            reload_workflow(id);
+                                        }
+                                        toast.set(Some("Workflow created".into()));
+                                    }
+                                    Err(e) => toast.set(Some(e)),
+                                }
+                                creating.set(false);
+                            });
+                        },
+                        on_create_api_project: move |_| {
+                            agent_open.set(false);
+                            spawn(async move {
+                                let body = serde_json::json!({
+                                    "name": "New API",
+                                    "version": "v1",
+                                });
+                                match crate::api::post_json("/api/api-projects", body).await {
+                                    Ok(v) => {
+                                        let id = v
+                                            .get("project")
+                                            .and_then(|p| p.get("_id").or_else(|| p.get("id")))
+                                            .and_then(|x| x.as_str())
+                                            .map(String::from);
+                                        refresh_key.with_mut(|k| *k += 1);
+                                        if let Some(id) = id {
+                                            api_project_id.set(Some(id));
+                                            section.set(NavSection::Apis);
+                                            editor_open.set(false);
+                                        }
+                                        toast.set(Some("API project created".into()));
+                                    }
+                                    Err(e) => toast.set(Some(e)),
+                                }
                             });
                         },
                     }
@@ -950,12 +997,13 @@ pub fn App() -> Element {
                         },
                         on_toggle_enabled: move |(id, enabled): (String, bool)| {
                             spawn(async move {
-                                let _ = crate::api::put_json(
-                                    &format!("/api/workflows/{id}"),
-                                    serde_json::json!({ "enabled": enabled }),
-                                )
-                                .await;
-                                refresh_key.with_mut(|k| *k += 1);
+                                match crate::api::set_workflow_enabled(&id, enabled).await {
+                                    Ok(_) => refresh_key.with_mut(|k| *k += 1),
+                                    Err(e) => {
+                                        toast.set(Some(e));
+                                        refresh_key.with_mut(|k| *k += 1);
+                                    }
+                                }
                             });
                         },
                     }

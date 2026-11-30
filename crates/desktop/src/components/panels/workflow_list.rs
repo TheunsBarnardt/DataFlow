@@ -205,14 +205,21 @@ pub fn WorkflowList(
                                                 checked: enabled,
                                                 size: Some("sm".into()),
                                                 on_checked_change: move |checked| {
-                                                    let body = serde_json::json!({ "enabled": checked });
                                                     let id_for_api = id_toggle.clone();
-                                                    let path = format!("/api/workflows/{id_for_api}");
-                                                    spawn(async move {
-                                                        if crate::api::put_json(&path, body).await.is_ok() {
-                                                            on_toggle_enabled.call((id_for_api, checked));
+                                                    // Optimistic UI — parent activate/patch refreshes on settle.
+                                                    workflows.with_mut(|list| {
+                                                        for w in list.iter_mut() {
+                                                            if json_id(w) == id_for_api {
+                                                                if let Some(obj) = w.as_object_mut() {
+                                                                    obj.insert(
+                                                                        "enabled".into(),
+                                                                        serde_json::json!(checked),
+                                                                    );
+                                                                }
+                                                            }
                                                         }
                                                     });
+                                                    on_toggle_enabled.call((id_for_api, checked));
                                                 },
                                             }
                                         }

@@ -979,7 +979,9 @@ fn editor_canvas_stack(
             }
 
             if agent_open() {
+                // Remount Agent when switching API methods so chats never bleed across.
                 AgentDrawer {
+                    key: "{workflow_id}",
                     workflow_id: workflow_id.clone(),
                     on_reload,
                     on_close: move |_| agent_open.set(false),

@@ -1,0 +1,744 @@
+//! Local Cursor Agent CLI (`agent`) and Claude Code (`claude`) sidecars.
+//! Uses subscription login on the machine; BotFlow owns tool execution.
+
+use anyhow::{anyhow, Result};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::Command;
+use tokio::time::timeout;
+use tracing::warn;
+
+const CLI_TIMEOUT: Duration = Duration::from_secs(180);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(20);
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CliKind {
+    Cursor,
+    Claude,
+}
+
+impl CliKind {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cursor" => Some(Self::Cursor),
+            "claude" | "anthropic" => Some(Self::Claude),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cursor => "cursor",
+            Self::Claude => "claude",
+        }
+    }
+
+    pub fn binary_name(self) -> &'static str {
+        match self {
+            Self::Cursor => "agent",
+            Self::Claude => "claude",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Cursor => "Cursor Agent CLI",
+            Self::Claude => "Claude Code",
+        }
+    }
+
+    pub fn install_hint(self) -> &'static str {
+        match self {
+            Self::Cursor => {
+                "Install Cursor Agent CLI, then run `agent login` (Windows: irm 'https://cursor.com/install?win32=true' | iex)."
+            }
+            Self::Claude => {
+                "Install Claude Code (`claude`), then sign in with your Claude Pro/Max account (`claude` / login)."
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CliStatus {
+    pub kind: CliKind,
+    pub installed: bool,
+    pub binary: String,
+    pub version: Option<String>,
+    pub authenticated: bool,
+    pub detail: String,
+}
+
+impl CliStatus {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "provider": self.kind.as_str(),
+            "installed": self.installed,
+            "binary": self.binary,
+            "version": self.version,
+            "authenticated": self.authenticated,
+            "detail": self.detail,
+            "installHint": self.kind.install_hint(),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum CliRoundResult {
+    Message(String),
+    ToolCalls(Vec<CliToolCall>),
+}
+
+#[derive(Clone, Debug)]
+pub struct CliToolCall {
+    pub name: String,
+    pub arguments: Value,
+}
+
+/// Resolve `agent` / `claude` on PATH (Windows: also try `.cmd` / `.exe`).
+pub fn resolve_binary(kind: CliKind) -> Option<String> {
+    let name = kind.binary_name();
+    if which_ok(name) {
+        return Some(name.to_string());
+    }
+    #[cfg(windows)]
+    {
+        for ext in [".cmd", ".exe", ".bat"] {
+            let candidate = format!("{name}{ext}");
+            if which_ok(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn which_ok(bin: &str) -> bool {
+    std::process::Command::new(bin)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn base_command(bin: &str) -> Command {
+    let mut cmd = Command::new(bin);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    // Avoid inheriting interactive TTY assumptions on Windows.
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+fn apply_auth_env(cmd: &mut Command, kind: CliKind, optional_token: Option<&str>) {
+    // Start from a cleaned env map so we can strip API keys that would bill separately.
+    let mut env: HashMap<String, String> = std::env::vars().collect();
+    match kind {
+        CliKind::Cursor => {
+            if let Some(tok) = optional_token.map(str::trim).filter(|s| !s.is_empty()) {
+                env.insert("CURSOR_API_KEY".into(), tok.to_string());
+            }
+        }
+        CliKind::Claude => {
+            // Prefer subscription login / OAuth token — never force Anthropic Console API billing.
+            env.remove("ANTHROPIC_API_KEY");
+            env.remove("ANTHROPIC_AUTH_TOKEN");
+            if let Some(tok) = optional_token.map(str::trim).filter(|s| !s.is_empty()) {
+                env.insert("CLAUDE_CODE_OAUTH_TOKEN".into(), tok.to_string());
+            }
+        }
+    }
+    cmd.env_clear();
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+}
+
+async fn run_capture(
+    mut cmd: Command,
+    wait: Duration,
+) -> Result<(i32, String, String)> {
+    let child = cmd
+        .spawn()
+        .map_err(|e| anyhow!("failed to start CLI: {e}"))?;
+    let output = timeout(wait, child.wait_with_output())
+        .await
+        .map_err(|_| anyhow!("CLI timed out after {}s", wait.as_secs()))?
+        .map_err(|e| anyhow!("CLI failed: {e}"))?;
+    let code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    Ok((code, stdout, stderr))
+}
+
+pub async fn cli_status(kind: CliKind, optional_token: Option<&str>) -> CliStatus {
+    let Some(bin) = resolve_binary(kind) else {
+        return CliStatus {
+            kind,
+            installed: false,
+            binary: kind.binary_name().into(),
+            version: None,
+            authenticated: false,
+            detail: format!(
+                "{} (`{}`) was not found on PATH. {}",
+                kind.display_name(),
+                kind.binary_name(),
+                kind.install_hint()
+            ),
+        };
+    };
+
+    let mut ver_cmd = base_command(&bin);
+    apply_auth_env(&mut ver_cmd, kind, optional_token);
+    ver_cmd.arg("--version");
+    let version = match run_capture(ver_cmd, STATUS_TIMEOUT).await {
+        Ok((0, out, err)) => {
+            let t = out.trim();
+            if t.is_empty() {
+                Some(err.lines().next().unwrap_or("").trim().to_string())
+            } else {
+                Some(t.lines().next().unwrap_or(t).trim().to_string())
+            }
+        }
+        Ok((_, out, err)) => {
+            let combined = format!("{out}{err}");
+            if combined.trim().is_empty() {
+                None
+            } else {
+                Some(combined.lines().next().unwrap_or("").trim().to_string())
+            }
+        }
+        Err(e) => {
+            return CliStatus {
+                kind,
+                installed: true,
+                binary: bin.clone(),
+                version: None,
+                authenticated: false,
+                detail: format!("Found `{bin}` but --version failed: {e}"),
+            };
+        }
+    };
+
+    let (authenticated, detail) = match kind {
+        CliKind::Cursor => probe_cursor_auth(&bin, optional_token).await,
+        CliKind::Claude => probe_claude_auth(&bin, optional_token).await,
+    };
+
+    CliStatus {
+        kind,
+        installed: true,
+        binary: bin,
+        version,
+        authenticated,
+        detail,
+    }
+}
+
+async fn probe_cursor_auth(bin: &str, optional_token: Option<&str>) -> (bool, String) {
+    let mut cmd = base_command(bin);
+    apply_auth_env(&mut cmd, CliKind::Cursor, optional_token);
+    cmd.arg("status");
+    match run_capture(cmd, STATUS_TIMEOUT).await {
+        Ok((code, out, err)) => {
+            let text = format!("{out}\n{err}").to_ascii_lowercase();
+            let ok = code == 0
+                && !text.contains("not authenticated")
+                && !text.contains("not logged")
+                && !text.contains("please log in")
+                && !text.contains("login required");
+            if ok {
+                let summary = out
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("Authenticated with Cursor.")
+                    .to_string();
+                (true, summary)
+            } else {
+                (
+                    false,
+                    "Cursor CLI is not logged in. Click Sign in or run `agent login` in a terminal."
+                        .into(),
+                )
+            }
+        }
+        Err(e) => (false, format!("Could not check Cursor auth: {e}")),
+    }
+}
+
+async fn probe_claude_auth(bin: &str, optional_token: Option<&str>) -> (bool, String) {
+    // A tiny print call is the most reliable non-interactive auth probe.
+    let mut cmd = base_command(bin);
+    apply_auth_env(&mut cmd, CliKind::Claude, optional_token);
+    cmd.args([
+        "-p",
+        "--output-format",
+        "text",
+        "Reply with exactly: ok",
+    ]);
+    match run_capture(cmd, STATUS_TIMEOUT).await {
+        Ok((0, out, err)) => {
+            let combined = format!("{out}\n{err}").to_ascii_lowercase();
+            if combined.contains("not logged")
+                || combined.contains("please log")
+                || combined.contains("authentication")
+                    && (combined.contains("required") || combined.contains("failed"))
+                || combined.contains("unauthorized")
+            {
+                (
+                    false,
+                    "Claude Code is not signed in. Click Sign in or run `claude` and complete login."
+                        .into(),
+                )
+            } else {
+                (true, "Authenticated with Claude Code (subscription).".into())
+            }
+        }
+        Ok((_, out, err)) => {
+            let combined = format!("{out}\n{err}");
+            let lower = combined.to_ascii_lowercase();
+            if lower.contains("login") || lower.contains("auth") || lower.contains("api key") {
+                (
+                    false,
+                    "Claude Code is not signed in. Click Sign in or run `claude` and complete login."
+                        .into(),
+                )
+            } else {
+                (
+                    false,
+                    format!(
+                        "Claude Code probe failed: {}",
+                        combined.lines().next().unwrap_or("unknown error")
+                    ),
+                )
+            }
+        }
+        Err(e) => (false, format!("Could not check Claude auth: {e}")),
+    }
+}
+
+/// Best-effort: start interactive login (browser). Returns immediately with instructions.
+pub async fn start_cli_login(kind: CliKind) -> Result<Value> {
+    let bin = resolve_binary(kind).ok_or_else(|| {
+        anyhow!(
+            "{} not found on PATH. {}",
+            kind.display_name(),
+            kind.install_hint()
+        )
+    })?;
+
+    match kind {
+        CliKind::Cursor => {
+            // Prefer detaching so the browser flow can complete outside BotFlow.
+            let mut cmd = Command::new(&bin);
+            cmd.arg("login")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+                cmd.creation_flags(CREATE_NEW_CONSOLE);
+            }
+            match cmd.spawn() {
+                Ok(_) => Ok(json!({
+                    "ok": true,
+                    "provider": kind.as_str(),
+                    "message": "Started `agent login`. Complete sign-in in the browser, then Refresh status.",
+                })),
+                Err(e) => Ok(json!({
+                    "ok": false,
+                    "provider": kind.as_str(),
+                    "message": format!(
+                        "Could not start login automatically ({e}). Run `agent login` in a terminal."
+                    ),
+                })),
+            }
+        }
+        CliKind::Claude => {
+            // Claude login is interactive TUI — guide the user rather than hanging the server.
+            let _ = timeout(LOGIN_TIMEOUT, async {
+                let mut cmd = Command::new(&bin);
+                cmd.arg("--help")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                let _ = cmd.status().await;
+            })
+            .await;
+            Ok(json!({
+                "ok": true,
+                "provider": kind.as_str(),
+                "message": "Open a terminal and run `claude` (or `claude auth login` if available), complete browser sign-in, then Refresh status in BotFlow.",
+            }))
+        }
+    }
+}
+
+pub async fn list_cli_models(kind: CliKind, optional_token: Option<&str>) -> Result<Vec<String>> {
+    let bin = resolve_binary(kind).ok_or_else(|| {
+        anyhow!(
+            "{} not found on PATH. {}",
+            kind.display_name(),
+            kind.install_hint()
+        )
+    })?;
+
+    let mut models = match kind {
+        CliKind::Cursor => {
+            let mut cmd = base_command(&bin);
+            apply_auth_env(&mut cmd, kind, optional_token);
+            cmd.arg("models");
+            let (code, out, err) = run_capture(cmd, STATUS_TIMEOUT).await?;
+            if code != 0 {
+                // Fallback flag used by some builds.
+                let mut cmd2 = base_command(&bin);
+                apply_auth_env(&mut cmd2, kind, optional_token);
+                cmd2.arg("--list-models");
+                let (code2, out2, err2) = run_capture(cmd2, STATUS_TIMEOUT).await?;
+                if code2 != 0 {
+                    return Err(anyhow!(
+                        "Could not list Cursor models: {}",
+                        first_line(&err2)
+                            .or_else(|| first_line(&err))
+                            .unwrap_or_else(|| "unknown error".into())
+                    ));
+                }
+                parse_model_lines(&out2)
+            } else {
+                parse_model_lines(&out)
+            }
+        }
+        CliKind::Claude => {
+            // Claude Code does not always expose a stable models list; provide sensible defaults
+            // and merge any lines that look like model ids from `claude --help` / print.
+            let defaults = vec![
+                "claude-sonnet-4-5".into(),
+                "claude-opus-4-5".into(),
+                "claude-haiku-4-5".into(),
+                "sonnet".into(),
+                "opus".into(),
+                "haiku".into(),
+            ];
+            let mut cmd = base_command(&bin);
+            apply_auth_env(&mut cmd, kind, optional_token);
+            cmd.args(["-p", "--help"]);
+            if let Ok((0, out, err)) = run_capture(cmd, STATUS_TIMEOUT).await {
+                let mut extra = parse_model_lines(&format!("{out}\n{err}"));
+                let mut all = defaults;
+                for m in extra.drain(..) {
+                    if !all.iter().any(|x| x == &m) {
+                        all.push(m);
+                    }
+                }
+                all
+            } else {
+                defaults
+            }
+        }
+    };
+
+    models.sort();
+    models.dedup();
+    if models.is_empty() {
+        models.push(match kind {
+            CliKind::Cursor => "auto".into(),
+            CliKind::Claude => "sonnet".into(),
+        });
+    }
+    Ok(models)
+}
+
+fn first_line(s: &str) -> Option<String> {
+    s.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|s| s.to_string())
+}
+
+fn parse_model_lines(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        // Skip help/noise lines.
+        let lower = t.to_ascii_lowercase();
+        if lower.contains("usage:")
+            || lower.contains("options:")
+            || lower.contains("commands:")
+            || lower.starts_with('-') && t.len() < 4
+        {
+            continue;
+        }
+        // Take first token that looks like a model id.
+        let token = t
+            .split_whitespace()
+            .next()
+            .unwrap_or(t)
+            .trim_matches(|c: char| c == ',' || c == '"' || c == '\'')
+            .to_string();
+        if token.len() < 2 || token.len() > 80 {
+            continue;
+        }
+        if token.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c)) {
+            out.push(token);
+        }
+    }
+    out
+}
+
+fn protocol_system_suffix(tools_json: &Value) -> String {
+    format!(
+        r#"
+
+## BotFlow response protocol (required)
+You are running as a headless sidecar. Do NOT edit files or run shell commands yourself.
+BotFlow will execute tools. Reply with ONE JSON object only (no markdown fences), either:
+
+1) Final answer:
+{{"type":"message","content":"your reply to the user"}}
+
+2) Tool calls (one or more):
+{{"type":"tool_calls","calls":[{{"name":"get_workflow","arguments":{{}}}}]}}
+
+Available tools (OpenAI-style definitions):
+{tools}
+
+After tool results are returned in a follow-up message, continue until you can send a final message."#
+    , tools = tools_json)
+}
+
+/// Build the prompt for one CLI round (system + transcript + protocol).
+pub fn build_round_prompt(
+    system: &str,
+    history: &[(String, String)],
+    tools_json: &Value,
+) -> String {
+    let mut prompt = String::new();
+    prompt.push_str(system);
+    prompt.push_str(&protocol_system_suffix(tools_json));
+    prompt.push_str("\n\n## Conversation\n");
+    for (role, content) in history {
+        prompt.push_str("### ");
+        prompt.push_str(role);
+        prompt.push('\n');
+        prompt.push_str(content);
+        prompt.push_str("\n\n");
+    }
+    prompt.push_str(
+        "Respond now with a single JSON object as specified in the BotFlow response protocol.\n",
+    );
+    prompt
+}
+
+pub async fn complete_round(
+    kind: CliKind,
+    model: &str,
+    prompt: &str,
+    optional_token: Option<&str>,
+) -> Result<CliRoundResult> {
+    let bin = resolve_binary(kind).ok_or_else(|| {
+        anyhow!(
+            "{} not found on PATH. {}",
+            kind.display_name(),
+            kind.install_hint()
+        )
+    })?;
+
+    let mut cmd = base_command(&bin);
+    apply_auth_env(&mut cmd, kind, optional_token);
+
+    match kind {
+        CliKind::Cursor => {
+            cmd.arg("-p");
+            cmd.arg("--mode");
+            cmd.arg("ask");
+            cmd.arg("--output-format");
+            cmd.arg("text");
+            if !model.trim().is_empty() && model != "auto" {
+                cmd.arg("--model");
+                cmd.arg(model);
+            }
+            cmd.arg(prompt);
+        }
+        CliKind::Claude => {
+            // Headless print; prompt instructs the model not to mutate files — BotFlow owns tools.
+            cmd.arg("-p");
+            cmd.arg("--output-format");
+            cmd.arg("text");
+            if !model.trim().is_empty() {
+                cmd.arg("--model");
+                cmd.arg(model);
+            }
+            cmd.arg(prompt);
+        }
+    }
+
+    let (code, stdout, stderr) = run_capture(cmd, CLI_TIMEOUT).await?;
+    if code != 0 {
+        let err = first_line(&stderr)
+            .or_else(|| first_line(&stdout))
+            .unwrap_or_else(|| format!("{} exited with code {code}", kind.display_name()));
+        let lower = err.to_ascii_lowercase();
+        if lower.contains("not authenticated")
+            || lower.contains("not logged")
+            || lower.contains("login")
+            || lower.contains("unauthorized")
+        {
+            return Err(anyhow!(
+                "{} is not authenticated. {}",
+                kind.display_name(),
+                kind.install_hint()
+            ));
+        }
+        return Err(anyhow!("{err}"));
+    }
+
+    let text = if stdout.trim().is_empty() {
+        stderr
+    } else {
+        stdout
+    };
+    parse_round_result(&text)
+}
+
+pub fn parse_round_result(text: &str) -> Result<CliRoundResult> {
+    if let Some(v) = extract_json_object(text) {
+        if let Some(ty) = v.get("type").and_then(|t| t.as_str()) {
+            match ty {
+                "message" => {
+                    let content = v
+                        .get("content")
+                        .and_then(|c| c.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    return Ok(CliRoundResult::Message(content));
+                }
+                "tool_calls" => {
+                    let calls = v
+                        .get("calls")
+                        .and_then(|c| c.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut out = Vec::new();
+                    for c in calls {
+                        let name = c
+                            .get("name")
+                            .and_then(|n| n.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let arguments = c.get("arguments").cloned().unwrap_or(json!({}));
+                        out.push(CliToolCall { name, arguments });
+                    }
+                    if out.is_empty() {
+                        return Ok(CliRoundResult::Message(
+                            v.get("content")
+                                .and_then(|c| c.as_str())
+                                .unwrap_or("Done.")
+                                .to_string(),
+                        ));
+                    }
+                    return Ok(CliRoundResult::ToolCalls(out));
+                }
+                _ => {}
+            }
+        }
+        // Fallback: treat unknown JSON with content as a message.
+        if let Some(content) = v.get("content").and_then(|c| c.as_str()) {
+            return Ok(CliRoundResult::Message(content.to_string()));
+        }
+    }
+
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        warn!("CLI returned empty output; treating as Done.");
+        return Ok(CliRoundResult::Message("Done.".into()));
+    }
+    Ok(CliRoundResult::Message(trimmed.to_string()))
+}
+
+fn extract_json_object(text: &str) -> Option<Value> {
+    let trimmed = text.trim();
+    // Strip markdown fences if present.
+    let body = if trimmed.starts_with("```") {
+        let without_open = trimmed.trim_start_matches('`');
+        let after_lang = without_open
+            .find('\n')
+            .map(|i| &without_open[i + 1..])
+            .unwrap_or(without_open);
+        after_lang
+            .rsplit("```")
+            .next()
+            .unwrap_or(after_lang)
+            .trim()
+    } else {
+        trimmed
+    };
+
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        if v.is_object() {
+            return Some(v);
+        }
+    }
+    let start = body.find('{')?;
+    let end = body.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    serde_json::from_str::<Value>(&body[start..=end]).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_message_envelope() {
+        let r = parse_round_result(r#"{"type":"message","content":"hello"}"#).unwrap();
+        match r {
+            CliRoundResult::Message(m) => assert_eq!(m, "hello"),
+            _ => panic!("expected message"),
+        }
+    }
+
+    #[test]
+    fn parses_tool_calls_envelope() {
+        let r = parse_round_result(
+            r#"{"type":"tool_calls","calls":[{"name":"get_workflow","arguments":{}}]}"#,
+        )
+        .unwrap();
+        match r {
+            CliRoundResult::ToolCalls(calls) => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].name, "get_workflow");
+            }
+            _ => panic!("expected tool_calls"),
+        }
+    }
+
+    #[test]
+    fn falls_back_to_plain_text() {
+        let r = parse_round_result("just text").unwrap();
+        match r {
+            CliRoundResult::Message(m) => assert_eq!(m, "just text"),
+            _ => panic!("expected message"),
+        }
+    }
+}

@@ -93,7 +93,7 @@ pub fn MainSidebar(
 
             div { class: "flex flex-1 flex-col gap-4 overflow-y-auto p-2",
                 div { class: "flex flex-col gap-0.5",
-                    NavBtn { id: NavSection::Dashboard, label: "Overview", section, collapsed, on_navigate,
+                    NavBtn { id: NavSection::Dashboard, label: "Home", section, collapsed, on_navigate,
                         icon: rsx! { LayoutDashboard { class: Some("h-4 w-4 shrink-0".into()) } }
                     }
                     NavBtn { id: NavSection::Workflows, label: "Projects", section, collapsed, on_navigate,

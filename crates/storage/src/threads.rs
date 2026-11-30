@@ -73,10 +73,15 @@ fn parse_thread_doc(doc: Document) -> Result<ThreadDoc> {
     })
 }
 
-pub async fn list_threads(db: &Db) -> Result<Vec<ThreadDoc>> {
+pub async fn list_threads(db: &Db, workflow_id: Option<&str>) -> Result<Vec<ThreadDoc>> {
+    // With a workflow id: that method's chats only. Without: all conversations (Home).
+    let filter = match workflow_id {
+        Some(wid) if !wid.is_empty() => doc! { "workflowId": wid },
+        _ => doc! {},
+    };
     let mut cursor = db
         .threads
-        .find(doc! {})
+        .find(filter)
         .sort(doc! { "updatedAt": -1 })
         .await?;
     let mut out = Vec::new();

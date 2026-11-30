@@ -1,5 +1,5 @@
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -21,8 +21,23 @@ pub fn router() -> Router<HttpState> {
         .route("/api/v1/threads/{id}/messages", post(post_message))
 }
 
-async fn list_threads(State(state): State<HttpState>, _user: AuthUser) -> Response {
-    match state.app.list_threads().await {
+#[derive(Debug, Deserialize)]
+struct ListThreadsQuery {
+    #[serde(default, rename = "workflowId", alias = "workflow_id")]
+    workflow_id: Option<String>,
+}
+
+async fn list_threads(
+    State(state): State<HttpState>,
+    _user: AuthUser,
+    Query(q): Query<ListThreadsQuery>,
+) -> Response {
+    let workflow_id = q
+        .workflow_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match state.app.list_threads(workflow_id).await {
         Ok(threads) => {
             let list: Vec<Value> = threads
                 .into_iter()

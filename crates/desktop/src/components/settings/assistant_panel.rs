@@ -50,12 +50,30 @@ fn providers() -> [ProviderInfo; 7] {
             needs_key: true,
         },
         ProviderInfo {
+            id: "cursor",
+            title: "Cursor",
+            badge: "CLI",
+            summary: "Uses your Cursor subscription via the local Agent CLI (`agent`).",
+            howto: "Install the Cursor Agent CLI, run `agent login` (or Sign in below), then pick a model.",
+            reality: "BotFlow spawns `agent` in ask/print mode. Usage draws from your Cursor plan — no OpenRouter key.",
+            needs_key: false,
+        },
+        ProviderInfo {
+            id: "claude",
+            title: "Claude",
+            badge: "CLI",
+            summary: "Uses your Claude Pro/Max subscription via Claude Code (`claude`).",
+            howto: "Install Claude Code, sign in with your Claude account (or Sign in below), then pick a model.",
+            reality: "BotFlow spawns `claude -p`. Keep ANTHROPIC_API_KEY unset so usage stays on your plan.",
+            needs_key: false,
+        },
+        ProviderInfo {
             id: "openrouter",
             title: "OpenRouter",
             badge: "Ready",
-            summary: "One API key for Claude, GPT, and more — works with BotFlow today.",
+            summary: "One API key for Claude, GPT, and more — HTTP API path.",
             howto: "Create a key at openrouter.ai and paste it below.",
-            reality: "Best option when you have apps (Claude / Cursor) but no direct vendor API keys.",
+            reality: "Separate API billing. Use when you prefer keys instead of Cursor/Claude CLI login.",
             needs_key: true,
         },
         ProviderInfo {
@@ -74,24 +92,6 @@ fn providers() -> [ProviderInfo; 7] {
             summary: "Microsoft 365 Copilot / Azure OpenAI that your company already licenses.",
             howto: "The Copilot *app* is not an API. Ask IT for the Azure OpenAI or Microsoft Foundry endpoint + key (or deployment) that backs Copilot for apps.",
             reality: "Works once IT gives you an Azure OpenAI endpoint + key. Sign-in with Microsoft (no key) is not wired yet.",
-            needs_key: true,
-        },
-        ProviderInfo {
-            id: "claude",
-            title: "Claude",
-            badge: "Anthropic",
-            summary: "Claude models (Sonnet / Opus) for flow authoring.",
-            howto: "Claude Desktop / claude.ai is not an API. Use OpenRouter (or Agnes) with a Claude-class model, or an Anthropic-compatible gateway.",
-            reality: "Easiest today: OpenRouter + anthropic/claude-sonnet-4, or Agnes with your Agnes key.",
-            needs_key: true,
-        },
-        ProviderInfo {
-            id: "cursor",
-            title: "Cursor",
-            badge: "App only",
-            summary: "Same models you use in Cursor — but Cursor does not expose them to other apps.",
-            howto: "There is no Cursor API key for BotFlow. Use OpenRouter, Agnes, or OpenAI with the model you use in Cursor.",
-            reality: "Selecting Cursor switches you to OpenRouter-style setup so you can match Cursor’s models.",
             needs_key: true,
         },
         ProviderInfo {
@@ -118,7 +118,9 @@ fn info_for(id: &str) -> ProviderInfo {
 fn default_model_for(provider: &str) -> &'static str {
     match provider {
         "microsoft_copilot" => "gpt-4o",
-        "claude" | "cursor" | "openrouter" => "anthropic/claude-sonnet-4",
+        "cursor" => "auto",
+        "claude" => "sonnet",
+        "openrouter" => "anthropic/claude-sonnet-4",
         "agnes" => "agnes-2.5-flash",
         "openai" | "openai_compatible" => "gpt-4o-mini",
         _ => "gpt-4o-mini",
@@ -128,7 +130,7 @@ fn default_model_for(provider: &str) -> &'static str {
 fn default_base_hint(provider: &str) -> &'static str {
     match provider {
         "microsoft_copilot" => "https://YOUR-RESOURCE.openai.azure.com/openai/v1",
-        "claude" | "cursor" | "openrouter" => "https://openrouter.ai/api/v1",
+        "openrouter" => "https://openrouter.ai/api/v1",
         "agnes" => "https://apihub.agnes-ai.com/v1",
         "openai" => "https://api.openai.com/v1",
         "openai_compatible" => "https://your-gateway.example/v1",
@@ -136,24 +138,22 @@ fn default_base_hint(provider: &str) -> &'static str {
     }
 }
 
+fn is_cli_provider(provider: &str) -> bool {
+    matches!(provider, "cursor" | "claude")
+}
+
 fn show_endpoint(provider: &str) -> bool {
     matches!(
         provider,
-        "microsoft_copilot"
-            | "openai_compatible"
-            | "claude"
-            | "cursor"
-            | "agnes"
-            | "openai"
-            | "openrouter"
+        "microsoft_copilot" | "openai_compatible" | "agnes" | "openai" | "openrouter"
     )
 }
 
 fn key_label(provider: &str) -> &'static str {
     match provider {
         "microsoft_copilot" => "Azure OpenAI API key",
-        "claude" => "Anthropic or OpenRouter API key",
-        "cursor" => "OpenRouter (or gateway) API key",
+        "cursor" => "CURSOR_API_KEY (optional, CI)",
+        "claude" => "CLAUDE_CODE_OAUTH_TOKEN (optional, CI)",
         "agnes" => "Agnes AI API key",
         "openrouter" => "OpenRouter API key",
         "openai" => "OpenAI API key",
@@ -221,6 +221,59 @@ fn persist_agent_settings(
     });
 }
 
+fn refresh_cli_status(
+    provider: String,
+    mut cli_status: Signal<Option<serde_json::Value>>,
+    mut cli_busy: Signal<bool>,
+    mut cli_req_id: Signal<u64>,
+    mut err: Signal<Option<String>>,
+) {
+    if !is_cli_provider(&provider) {
+        cli_status.set(None);
+        return;
+    }
+    // Drop prior provider status immediately so Cursor never shows a stale Claude probe (and vice versa).
+    cli_status.set(None);
+    let req_id = {
+        let next = cli_req_id() + 1;
+        cli_req_id.set(next);
+        next
+    };
+    cli_busy.set(true);
+    spawn(async move {
+        let path = format!("/api/settings/agent/cli-status?provider={provider}");
+        match crate::api::get_json(&path).await {
+            Ok(v) => {
+                if cli_req_id() == req_id {
+                    let matched = v
+                        .get("provider")
+                        .and_then(|p| p.as_str())
+                        .map(|p| p.eq_ignore_ascii_case(&provider))
+                        .unwrap_or(false);
+                    if matched {
+                        cli_status.set(Some(v));
+                        err.set(None);
+                    } else {
+                        cli_status.set(None);
+                        err.set(Some(format!(
+                            "CLI status mismatch: requested {provider}, got a different provider."
+                        )));
+                    }
+                }
+            }
+            Err(e) => {
+                if cli_req_id() == req_id {
+                    cli_status.set(None);
+                    err.set(Some(e));
+                }
+            }
+        }
+        if cli_req_id() == req_id {
+            cli_busy.set(false);
+        }
+    });
+}
+
 #[component]
 pub fn AssistantPanel() -> Element {
     let mut form = use_signal(AgentForm::default);
@@ -231,6 +284,10 @@ pub fn AssistantPanel() -> Element {
     let mut available_models = use_signal(Vec::<String>::new);
     let mut err = use_signal(|| None::<String>);
     let mut ok_msg = use_signal(|| None::<String>);
+    let mut cli_status = use_signal(|| None::<serde_json::Value>);
+    let mut cli_busy = use_signal(|| false);
+    let cli_req_id = use_signal(|| 0u64);
+    let mut show_cli_token = use_signal(|| false);
 
     use_effect(move || {
         spawn(async move {
@@ -258,14 +315,20 @@ pub fn AssistantPanel() -> Element {
                         .get("hasApiKey")
                         .and_then(|x| x.as_bool())
                         .unwrap_or(false);
+                    let is_cli = is_cli_provider(&provider);
                     form.set(AgentForm {
-                        provider,
+                        provider: provider.clone(),
                         model,
                         base_url,
                         api_key: String::new(),
                         has_api_key,
                     });
                     err.set(None);
+                    if is_cli {
+                        refresh_cli_status(provider, cli_status, cli_busy, cli_req_id, err);
+                    } else {
+                        cli_status.set(None);
+                    }
                 }
                 Err(e) => err.set(Some(e)),
             }
@@ -281,7 +344,7 @@ pub fn AssistantPanel() -> Element {
             div { class: "border-b px-8 py-5",
                 h1 { class: "text-[1.75rem] font-normal leading-[1.25]", "Assistant" }
                 p { class: "mt-1 max-w-2xl text-sm leading-[1.35] text-muted-foreground",
-                    "Choose an API-backed provider for the workflow Agent. Agnes AI, OpenAI, and OpenRouter work with a pasted key. Copilot / Claude / Cursor apps still need an API path underneath."
+                    "Choose how the workflow Agent talks to AI. Cursor and Claude use your local CLI subscription login. Agnes, OpenAI, OpenRouter, and custom gateways use pasted API keys."
                 }
             }
 
@@ -303,9 +366,9 @@ pub fn AssistantPanel() -> Element {
                 } else {
                     Card { class: Some("border-dashed bg-muted/20".into()),
                         CardContent { class: Some("space-y-2 p-4 text-sm".into()),
-                            p { class: "font-medium text-foreground", "Apps vs API" }
+                            p { class: "font-medium text-foreground", "CLI subscription vs API keys" }
                             p { class: "text-muted-foreground",
-                                "BotFlow uses API keys only. If you have an Agnes AI subscription, create a Platform API key and pick Agnes AI below. Copilot / Claude / Cursor apps do not supply a BotFlow key — use Azure, OpenRouter, Agnes, or OpenAI instead."
+                                "Cursor and Claude run the installed `agent` / `claude` CLI after you sign in — usage comes from those plans. Agnes, OpenAI, OpenRouter, Copilot (Azure), and custom gateways still need an API key."
                             }
                         }
                     }
@@ -337,6 +400,18 @@ pub fn AssistantPanel() -> Element {
                                                 next.base_url = String::new();
                                                 form.set(next);
                                                 available_models.set(Vec::new());
+                                                show_cli_token.set(false);
+                                                if is_cli_provider(id) {
+                                                    refresh_cli_status(
+                                                        id.to_string(),
+                                                        cli_status,
+                                                        cli_busy,
+                                                        cli_req_id,
+                                                        err,
+                                                    );
+                                                } else {
+                                                    cli_status.set(None);
+                                                }
                                                 persist_agent_settings(
                                                     form,
                                                     saving,
@@ -365,49 +440,189 @@ pub fn AssistantPanel() -> Element {
                                 p { class: "mt-1", "{meta.reality}" }
                             }
 
-                            if f.provider == "cursor" {
-                                Button {
-                                    variant: ButtonVariant::Secondary,
-                                    class: Some("w-full sm:w-auto".into()),
-                                    onclick: move |_| {
-                                        let mut next = form();
-                                        next.provider = "openrouter".into();
-                                        next.model = "anthropic/claude-sonnet-4".into();
-                                        next.base_url.clear();
-                                        form.set(next);
-                                        available_models.set(Vec::new());
-                                        persist_agent_settings(
-                                            form,
-                                            saving,
-                                            err,
-                                            ok_msg,
-                                            "Saved OpenRouter — paste an OpenRouter key and Save.".into(),
-                                        );
-                                    },
-                                    "Use OpenRouter instead (recommended)"
-                                }
-                            }
-
-                            if f.provider == "claude" {
-                                Button {
-                                    variant: ButtonVariant::Secondary,
-                                    class: Some("w-full sm:w-auto".into()),
-                                    onclick: move |_| {
-                                        let mut next = form();
-                                        next.provider = "openrouter".into();
-                                        next.model = "anthropic/claude-sonnet-4".into();
-                                        next.base_url.clear();
-                                        form.set(next);
-                                        available_models.set(Vec::new());
-                                        persist_agent_settings(
-                                            form,
-                                            saving,
-                                            err,
-                                            ok_msg,
-                                            "Saved OpenRouter for Claude — paste your key and Save.".into(),
-                                        );
-                                    },
-                                    "Use Claude via OpenRouter (recommended)"
+                            if is_cli_provider(&f.provider) {
+                                div { class: "space-y-3 rounded-lg border border-dashed bg-muted/20 p-3",
+                                    div { class: "flex flex-wrap items-center justify-between gap-2",
+                                        p { class: "text-sm font-medium", "CLI status" }
+                                        div { class: "flex flex-wrap gap-2",
+                                            Button {
+                                                variant: ButtonVariant::Outline,
+                                                class: Some("h-8 px-3 text-xs".into()),
+                                                disabled: cli_busy(),
+                                                onclick: move |_| {
+                                                    refresh_cli_status(
+                                                        form().provider.clone(),
+                                                        cli_status,
+                                                        cli_busy,
+                                                        cli_req_id,
+                                                        err,
+                                                    );
+                                                },
+                                                if cli_busy() { "Checking…" } else { "Refresh status" }
+                                            }
+                                            Button {
+                                                variant: ButtonVariant::Secondary,
+                                                class: Some("h-8 px-3 text-xs".into()),
+                                                disabled: cli_busy(),
+                                                onclick: move |_| {
+                                                    let provider = form().provider.clone();
+                                                    cli_busy.set(true);
+                                                    ok_msg.set(None);
+                                                    err.set(None);
+                                                    spawn(async move {
+                                                        match crate::api::post_json(
+                                                            "/api/settings/agent/cli-login",
+                                                            serde_json::json!({ "provider": provider }),
+                                                        )
+                                                        .await
+                                                        {
+                                                            Ok(v) => {
+                                                                let msg = v
+                                                                    .get("message")
+                                                                    .and_then(|m| m.as_str())
+                                                                    .unwrap_or("Login started.");
+                                                                ok_msg.set(Some(msg.to_string()));
+                                                            }
+                                                            Err(e) => err.set(Some(e)),
+                                                        }
+                                                        cli_busy.set(false);
+                                                        refresh_cli_status(
+                                                            form().provider.clone(),
+                                                            cli_status,
+                                                            cli_busy,
+                                                            cli_req_id,
+                                                            err,
+                                                        );
+                                                    });
+                                                },
+                                                "Sign in"
+                                            }
+                                        }
+                                    }
+                                    {
+                                        // Ignore stale probes from the other CLI provider.
+                                        let matched_status = cli_status().and_then(|st| {
+                                            let p = st
+                                                .get("provider")
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or("");
+                                            if p.eq_ignore_ascii_case(&f.provider) {
+                                                Some(st)
+                                            } else {
+                                                None
+                                            }
+                                        });
+                                        if let Some(st) = matched_status {
+                                            let installed = st
+                                                .get("installed")
+                                                .and_then(|x| x.as_bool())
+                                                .unwrap_or(false);
+                                            let authenticated = st
+                                                .get("authenticated")
+                                                .and_then(|x| x.as_bool())
+                                                .unwrap_or(false);
+                                            let binary = st
+                                                .get("binary")
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or("?");
+                                            let version = st
+                                                .get("version")
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or("");
+                                            let detail = st
+                                                .get("detail")
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or("");
+                                            let hint = st
+                                                .get("installHint")
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or("");
+                                            rsx! {
+                                                p { class: "text-xs text-muted-foreground",
+                                                    if installed {
+                                                        if version.is_empty() {
+                                                            "Binary: {binary} — "
+                                                        } else {
+                                                            "Binary: {binary} ({version}) — "
+                                                        }
+                                                    } else {
+                                                        "Not installed — "
+                                                    }
+                                                    if authenticated {
+                                                        "signed in"
+                                                    } else if installed {
+                                                        "not signed in"
+                                                    } else {
+                                                        "install required"
+                                                    }
+                                                }
+                                                p { class: "text-xs text-muted-foreground", "{detail}" }
+                                                if !authenticated {
+                                                    p { class: "text-xs text-muted-foreground", "{hint}" }
+                                                }
+                                            }
+                                        } else if cli_busy() {
+                                            rsx! {
+                                                p { class: "text-xs text-muted-foreground", "Checking CLI…" }
+                                            }
+                                        } else {
+                                            rsx! {
+                                                p { class: "text-xs text-muted-foreground",
+                                                    "Click Refresh status to detect the local CLI."
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Button {
+                                        variant: ButtonVariant::Outline,
+                                        class: Some("h-8 px-3 text-xs".into()),
+                                        onclick: move |_| {
+                                            show_cli_token.set(!show_cli_token());
+                                        },
+                                        if show_cli_token() {
+                                            "Hide CI token field"
+                                        } else {
+                                            "Advanced: CI token (optional)"
+                                        }
+                                    }
+                                    if show_cli_token() {
+                                        div { class: "space-y-2",
+                                            Label { r#for: Some("agent-cli-token".into()),
+                                                "{key_label(&f.provider)}"
+                                            }
+                                            Input {
+                                                id: Some("agent-cli-token".into()),
+                                                r#type: Some("password".into()),
+                                                value: f.api_key.clone(),
+                                                placeholder: Some(if f.has_api_key {
+                                                    "••••••••  (saved — leave blank to keep)".into()
+                                                } else {
+                                                    "Optional — only for CI / headless".into()
+                                                }),
+                                                autocomplete: Some("off".into()),
+                                                oninput: move |e: FormEvent| {
+                                                    let mut next = form();
+                                                    next.api_key = e.value();
+                                                    form.set(next);
+                                                },
+                                                onblur: move |_| {
+                                                    if form().api_key.trim().is_empty() {
+                                                        return;
+                                                    }
+                                                    persist_agent_settings(
+                                                        form,
+                                                        saving,
+                                                        err,
+                                                        ok_msg,
+                                                        "Saved CI token.".into(),
+                                                    );
+                                                },
+                                            }
+                                            p { class: "text-xs text-muted-foreground",
+                                                "Prefer Sign in for everyday use. A saved token is only needed for automation."
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
@@ -600,7 +815,11 @@ pub fn AssistantPanel() -> Element {
                                         }
                                     }
                                     p { class: "text-xs text-muted-foreground",
-                                        "Paste your key, then Load models. Choosing a model saves it to Assistant setup. Use Save for the API key / endpoint."
+                                        if is_cli_provider(&f.provider) {
+                                            "Sign in to the CLI, then Load models. Choosing a model saves it to Assistant setup."
+                                        } else {
+                                            "Paste your key, then Load models. Choosing a model saves it to Assistant setup. Use Save for the API key / endpoint."
+                                        }
                                     }
                                 } else {
                                     Input {
@@ -628,50 +847,50 @@ pub fn AssistantPanel() -> Element {
                                     }
                                 }
                             }
-                        }
-                    }
 
-                    div { class: "flex flex-wrap items-center gap-2",
-                        Button {
-                            disabled: saving() || testing(),
-                            onclick: move |_| {
-                                persist_agent_settings(
-                                    form,
-                                    saving,
-                                    err,
-                                    ok_msg,
-                                    "Saved.".into(),
-                                );
-                            },
-                            if saving() { "Saving…" } else { "Save" }
-                        }
-                        Button {
-                            variant: ButtonVariant::Outline,
-                            disabled: saving() || testing(),
-                            onclick: move |_| {
-                                testing.set(true);
-                                ok_msg.set(None);
-                                err.set(None);
-                                spawn(async move {
-                                    match crate::api::post_json(
-                                        "/api/settings/agent/test",
-                                        serde_json::json!({}),
-                                    )
-                                    .await
-                                    {
-                                        Ok(v) => {
-                                            let msg = v
-                                                .get("message")
-                                                .and_then(|m| m.as_str())
-                                                .unwrap_or("Connection OK");
-                                            ok_msg.set(Some(msg.to_string()));
-                                        }
-                                        Err(e) => err.set(Some(e)),
-                                    }
-                                    testing.set(false);
-                                });
-                            },
-                            if testing() { "Testing…" } else { "Test connection" }
+                            div { class: "flex flex-wrap items-center gap-2 pt-1",
+                                Button {
+                                    disabled: saving() || testing(),
+                                    onclick: move |_| {
+                                        persist_agent_settings(
+                                            form,
+                                            saving,
+                                            err,
+                                            ok_msg,
+                                            "Saved.".into(),
+                                        );
+                                    },
+                                    if saving() { "Saving…" } else { "Save" }
+                                }
+                                Button {
+                                    variant: ButtonVariant::Outline,
+                                    disabled: saving() || testing(),
+                                    onclick: move |_| {
+                                        testing.set(true);
+                                        ok_msg.set(None);
+                                        err.set(None);
+                                        spawn(async move {
+                                            match crate::api::post_json(
+                                                "/api/settings/agent/test",
+                                                serde_json::json!({}),
+                                            )
+                                            .await
+                                            {
+                                                Ok(v) => {
+                                                    let msg = v
+                                                        .get("message")
+                                                        .and_then(|m| m.as_str())
+                                                        .unwrap_or("Connection OK");
+                                                    ok_msg.set(Some(msg.to_string()));
+                                                }
+                                                Err(e) => err.set(Some(e)),
+                                            }
+                                            testing.set(false);
+                                        });
+                                    },
+                                    if testing() { "Testing…" } else { "Test connection" }
+                                }
+                            }
                         }
                     }
                 }

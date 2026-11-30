@@ -174,6 +174,23 @@ pub async fn patch_json(path: &str, body: Value) -> Result<Value, String> {
     on_engine_runtime(async move { send(reqwest::Method::PATCH, &path, Some(body)).await }).await
 }
 
+/// Turn a workflow on (activate + readiness) or off (patch enabled).
+pub async fn set_workflow_enabled(id: &str, enabled: bool) -> Result<Value, String> {
+    if enabled {
+        post_json(
+            &format!("/api/workflows/{id}/activate"),
+            serde_json::json!({}),
+        )
+        .await
+    } else {
+        patch_json(
+            &format!("/api/workflows/{id}"),
+            serde_json::json!({ "enabled": false }),
+        )
+        .await
+    }
+}
+
 pub async fn delete_json(path: &str) -> Result<Value, String> {
     let path = path.to_string();
     on_engine_runtime(async move { send(reqwest::Method::DELETE, &path, None).await }).await

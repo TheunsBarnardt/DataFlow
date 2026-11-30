@@ -3,7 +3,7 @@ mod execute_workflow_dialog;
 mod webhook_listen_panel;
 mod condition_builder;
 mod credentials_picker;
-mod dashboard;
+mod conversations;
 mod expression_field;
 mod ndv_data_pane;
 mod field_control;
@@ -30,8 +30,8 @@ pub use ndv_data_pane::{normalize_drag_expr, DF_DRAG_MIME};
 pub use api_projects::ApiProjectsPanel;
 pub use audit::{AuditEventCard, AuditPanel};
 pub use chat::ChatPanel;
+pub use conversations::ConversationsPanel;
 pub use credentials::CredentialsPanel;
-pub use dashboard::DashboardPanel;
 pub use execute_workflow_dialog::{
     api_endpoint_form_fields, build_run_input, needs_execute_dialog, ExecuteWorkflowDialog,
     FormField,
