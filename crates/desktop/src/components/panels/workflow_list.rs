@@ -363,7 +363,7 @@ pub fn WorkflowList(
                 {
                     let del_id_confirm = del_id.clone();
                     let description = format!(
-                        "This will permanently delete \"{del_name}\" and its history. This action cannot be undone."
+                        "This will permanently delete \"{del_name}\" and its run history. This action cannot be undone."
                     );
                     rsx! {
                         ConfirmDeleteDialog {

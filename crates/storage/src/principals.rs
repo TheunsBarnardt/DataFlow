@@ -463,7 +463,6 @@ async fn patch_builtin_role_permissions(db: &Db) -> Result<()> {
                 "credentials.manage",
                 "execute",
                 "api.invoke",
-                "mcp.invoke",
                 "companies.manage",
                 "roles.manage",
                 "identities.manage",
@@ -485,7 +484,10 @@ async fn patch_builtin_role_permissions(db: &Db) -> Result<()> {
         ),
         ("viewer", &["studio.access", "workflows.read"]),
         ("api_consumer", &["api.invoke"]),
-        ("mcp_consumer", &["mcp.invoke"]),
+        (
+            "mcp_consumer",
+            &["workflows.read", "execute", "api.invoke"],
+        ),
         ("shell_user", &["bff.invoke", "api.invoke"]),
     ];
     let roles = botflow_db(db).collection::<Document>("roles");

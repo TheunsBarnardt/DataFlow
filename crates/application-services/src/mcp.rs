@@ -25,6 +25,16 @@ impl AppState {
             "serverPath": "/mcp-server/http",
             "exposedCount": exposed.len(),
             "workflows": all,
+            "permissionModel": "inherited",
+            "permissionNotes": [
+                "MCP inherits the authenticated user or API Integration client's roles — there is no separate mcp.invoke grant.",
+                "Auth: Bearer <JWT|API key>, X-Api-Key, or X-Client-Id + X-Client-Password (from Settings → API Integration).",
+                "workflows.read → search_workflows, get_workflow_details",
+                "workflows.write → create_workflow, update_workflow, create_api_project",
+                "execute → execute_workflow (workflow must be Available in MCP)",
+                "api.invoke → call published API projects (same as /apis/{slug})",
+                "settings.manage → create/update/delete Context preferences"
+            ],
         }))
     }
 
@@ -63,7 +73,7 @@ impl AppState {
         .await
     }
 
-    /// Preview search — every workflow the caller can see (availableInMCP flagged).
+    /// Preview search — workflows the caller can list (permission gated at the MCP route).
     pub async fn mcp_search_workflows(&self, query: Option<&str>, limit: usize) -> Result<Value> {
         let q = query.unwrap_or("").trim().to_lowercase();
         let rows: Vec<Value> = self
@@ -100,11 +110,6 @@ impl AppState {
             .get_workflow(id)
             .await?
             .ok_or_else(|| anyhow!("workflow not found"))?;
-        if !wf.available_in_mcp.unwrap_or(false) {
-            return Err(anyhow!(
-                "workflow is not Available in MCP; enable it in Settings → Instance-level MCP"
-            ));
-        }
         let triggers: Vec<Value> = wf
             .nodes
             .iter()
@@ -123,7 +128,7 @@ impl AppState {
                 "name": wf.name,
                 "description": wf.description,
                 "enabled": wf.enabled,
-                "availableInMCP": true,
+                "availableInMCP": wf.available_in_mcp.unwrap_or(false),
                 "tags": wf.tags,
                 "nodeCount": wf.nodes.len(),
                 "triggers": triggers,
@@ -157,6 +162,123 @@ impl AppState {
             "finishedAt": run.finished_at,
             "error": run.error,
             "output": run.output,
+        }))
+    }
+
+    pub async fn mcp_create_workflow(
+        &self,
+        name: &str,
+        workflow: Option<Value>,
+        actor_id: &str,
+        actor: &str,
+    ) -> Result<Value> {
+        let name = name.trim();
+        let name = if name.is_empty() { "My workflow" } else { name };
+        let mut seed: WorkflowDoc = if let Some(raw) = workflow {
+            let mut base: WorkflowDoc = serde_json::from_value(json!({ "name": name }))
+                .unwrap_or_else(|_| {
+                    serde_json::from_value(json!({ "name": "My workflow" }))
+                        .expect("minimal workflow")
+                });
+            if let Ok(partial) = serde_json::from_value::<WorkflowDoc>(raw.clone()) {
+                base = partial;
+                if base.name.trim().is_empty() {
+                    base.name = name.to_string();
+                }
+            } else if let Some(obj) = raw.as_object() {
+                if let Some(n) = obj.get("name").and_then(|v| v.as_str()) {
+                    base.name = n.to_string();
+                }
+                if let Ok(nodes) =
+                    serde_json::from_value(obj.get("nodes").cloned().unwrap_or(json!([])))
+                {
+                    base.nodes = nodes;
+                }
+                if let Ok(edges) =
+                    serde_json::from_value(obj.get("edges").cloned().unwrap_or(json!([])))
+                {
+                    base.edges = edges;
+                }
+            }
+            base
+        } else {
+            serde_json::from_value(json!({ "name": name })).unwrap_or_else(|_| {
+                serde_json::from_value(json!({ "name": "My workflow" })).expect("minimal workflow")
+            })
+        };
+        if seed.name.trim().is_empty() {
+            seed.name = "My workflow".into();
+        }
+        let saved = self.create_workflow_as(seed, actor_id, actor).await?;
+        Ok(json!({
+            "ok": true,
+            "workflowId": saved.id,
+            "name": saved.name,
+            "nodeCount": saved.nodes.len(),
+        }))
+    }
+
+    pub async fn mcp_update_workflow(
+        &self,
+        id: &str,
+        patch: Value,
+        actor_id: &str,
+        actor: &str,
+    ) -> Result<Value> {
+        let existing = self
+            .get_workflow(id)
+            .await?
+            .ok_or_else(|| anyhow!("workflow not found"))?;
+        let mut base = serde_json::to_value(&existing)?;
+        if let Some(obj) = patch.as_object() {
+            for (k, v) in obj {
+                if k == "_id" || k == "id" {
+                    continue;
+                }
+                base[k] = v.clone();
+            }
+        }
+        if let Some(wid) = &existing.id {
+            base["_id"] = json!(wid);
+        }
+        let mut wf: WorkflowDoc = serde_json::from_value(base)?;
+        wf.id = existing.id.clone();
+        let saved = self
+            .update_workflow_as(id, wf, actor_id, actor)
+            .await?
+            .ok_or_else(|| anyhow!("workflow not found"))?;
+        Ok(json!({
+            "ok": true,
+            "workflowId": saved.id,
+            "name": saved.name,
+            "nodeCount": saved.nodes.len(),
+            "edgeCount": saved.edges.len(),
+            "enabled": saved.enabled,
+        }))
+    }
+
+    pub async fn mcp_create_api_project(
+        &self,
+        name: &str,
+        slug: Option<&str>,
+        version: Option<&str>,
+        description: Option<&str>,
+        actor_id: &str,
+        actor: &str,
+    ) -> Result<Value> {
+        let project = self
+            .create_api_project_as(name, slug, version, description, actor_id, actor)
+            .await?;
+        let id = project
+            .get("_id")
+            .or_else(|| project.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        Ok(json!({
+            "ok": true,
+            "apiProjectId": id,
+            "project": project,
         }))
     }
 }

@@ -340,6 +340,8 @@ impl AppState {
         let _ = storage::delete_api_endpoints_for_workflow(&self.db, id).await;
         let ok = storage::delete_workflow(&self.db, id).await?;
         if ok {
+            // Clear run history for this workflow; keep audit trail via record_change below.
+            let _ = storage::delete_runs(&self.db, Some(id)).await;
             let _ = storage::record_change(
                 &self.db,
                 actor_id,

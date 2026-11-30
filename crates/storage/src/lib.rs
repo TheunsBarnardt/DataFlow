@@ -1976,12 +1976,48 @@ pub async fn verify_instance_api_key(
     else {
         return Ok(None);
     };
+    finalize_verified_api_key_doc(doc)
+}
+
+/// Verify an API Integration `clientId` + `clientPassword` pair.
+/// Returns the public key document when valid (same shape as `verify_instance_api_key`).
+pub async fn verify_instance_api_client(
+    db: &Db,
+    client_id: &str,
+    client_password: &str,
+) -> Result<Option<serde_json::Value>> {
+    let client_id = client_id.trim();
+    let client_password = client_password.trim();
+    if client_id.is_empty() || client_password.is_empty() {
+        return Ok(None);
+    }
+    let Some(doc) = instance_api_keys_coll(db)
+        .find_one(doc! { "clientId": client_id })
+        .await?
+    else {
+        return Ok(None);
+    };
+    let stored = doc.get_str("clientPasswordHash").unwrap_or("");
+    if stored.is_empty() || stored != hash_local_password(client_password) {
+        return Ok(None);
+    }
+    finalize_verified_api_key_doc(doc)
+}
+
+fn finalize_verified_api_key_doc(doc: Document) -> Result<Option<serde_json::Value>> {
     let mut json = document_to_json(doc)?;
     let enabled = json
         .get("enabled")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
     if !enabled {
+        return Ok(None);
+    }
+    let status = json
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("active");
+    if status == "disabled" || status == "revoked" {
         return Ok(None);
     }
     if let Some(exp) = json.get("expiresAt").and_then(|v| v.as_str()) {

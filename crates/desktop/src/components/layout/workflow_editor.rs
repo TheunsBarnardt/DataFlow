@@ -777,7 +777,7 @@ pub fn WorkflowEditor(
                     let id = wf_id_menu_delete.clone();
                     let name = workflow_name();
                     let description = format!(
-                        "This will permanently delete workflow \"{name}\". This action cannot be undone."
+                        "This will permanently delete workflow \"{name}\" and its run history. This action cannot be undone."
                     );
                     rsx! {
                         ConfirmDeleteDialog {

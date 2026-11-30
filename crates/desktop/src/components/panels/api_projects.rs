@@ -906,7 +906,7 @@ oninput: move |e: FormEvent| version_draft.set(e.value()),
                 {
                     let del_id_confirm = del_id.clone();
                     let description = format!(
-                        "This will permanently delete \"{del_name}\" and all of its endpoints. This action cannot be undone."
+                        "This will permanently delete \"{del_name}\", all of its endpoints, and their run history. This action cannot be undone."
                     );
                     rsx! {
                         ConfirmDeleteDialog {

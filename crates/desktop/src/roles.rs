@@ -17,7 +17,7 @@ pub static ROLE_DEFINITIONS: &[RoleDefinition] = &[
     RoleDefinition {
         id: "admin",
         name: "Admin",
-        description: "Full instance control, including users and settings.",
+        description: "Full instance control, including users and settings. MCP inherits the same rights.",
         capabilities: &[
             RoleCapability {
                 id: "settings",
@@ -25,7 +25,7 @@ pub static ROLE_DEFINITIONS: &[RoleDefinition] = &[
             },
             RoleCapability {
                 id: "workflows_write",
-                label: "Create and edit workflows",
+                label: "Create and edit workflows / API projects",
             },
             RoleCapability {
                 id: "credentials",
@@ -39,20 +39,16 @@ pub static ROLE_DEFINITIONS: &[RoleDefinition] = &[
                 id: "api",
                 label: "Call API projects",
             },
-            RoleCapability {
-                id: "mcp",
-                label: "Use MCP tools",
-            },
         ],
     },
     RoleDefinition {
         id: "editor",
         name: "Editor",
-        description: "Build and run workflows; cannot manage users or roles.",
+        description: "Build and run workflows; MCP can create/edit/run within these rights.",
         capabilities: &[
             RoleCapability {
                 id: "workflows_write",
-                label: "Create and edit workflows",
+                label: "Create and edit workflows / API projects",
             },
             RoleCapability {
                 id: "credentials",
@@ -71,7 +67,7 @@ pub static ROLE_DEFINITIONS: &[RoleDefinition] = &[
     RoleDefinition {
         id: "viewer",
         name: "Viewer",
-        description: "Read-only access to workflows, runs, and insights.",
+        description: "Read-only access to workflows, runs, and insights (MCP search/details only).",
         capabilities: &[
             RoleCapability {
                 id: "workflows_read",
@@ -95,11 +91,21 @@ pub static ROLE_DEFINITIONS: &[RoleDefinition] = &[
     RoleDefinition {
         id: "mcp_consumer",
         name: "MCP consumer",
-        description: "Invoke instance MCP tools from external agents/clients.",
-        capabilities: &[RoleCapability {
-            id: "mcp",
-            label: "Use MCP tools",
-        }],
+        description: "Agent client: read workflows, execute Available-in-MCP flows, call APIs — same rights via MCP (no separate MCP grant).",
+        capabilities: &[
+            RoleCapability {
+                id: "workflows_read",
+                label: "View workflows",
+            },
+            RoleCapability {
+                id: "execute",
+                label: "Execute workflows",
+            },
+            RoleCapability {
+                id: "api",
+                label: "Call API projects",
+            },
+        ],
     },
     RoleDefinition {
         id: "shell_user",

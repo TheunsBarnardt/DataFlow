@@ -69,7 +69,12 @@ fn cursor_snippet(url: &str) -> String {
   "mcpServers": {{
     "botflow": {{
       "type": "streamable-http",
-      "url": "{url}"
+      "url": "{url}",
+      "headers": {{
+        "Authorization": "Bearer bf_YOUR_API_KEY",
+        "X-Client-Id": "bfc_YOUR_CLIENT_ID",
+        "X-Client-Password": "bfp_YOUR_CLIENT_PASSWORD"
+      }}
     }}
   }}
 }}"#
@@ -119,7 +124,7 @@ pub fn McpPanel() -> Element {
             div { class: "border-b px-8 py-5",
                 h1 { class: "text-[1.75rem] font-normal leading-[1.25]", "Instance-level MCP" }
                 p { class: "mt-1 text-sm leading-[1.35] text-muted-foreground",
-                    "Expose BotFlow tools over MCP for agents and IDE clients."
+                    "Expose BotFlow over MCP. Clients inherit the authenticated user or API Integration roles — they can only do what those roles allow."
                 }
             }
 
@@ -141,7 +146,7 @@ pub fn McpPanel() -> Element {
                             div { class: "min-w-0 flex-1",
                                 div { class: "text-sm font-medium", "MCP access" }
                                 p { class: "mt-1 text-xs text-muted-foreground",
-                                    "When enabled, clients can connect to this instance and use tools against workflows you mark Available in MCP."
+                                    "When enabled, authenticated clients get tools matching their permissions: read/search, create/edit flows & API projects, execute (Available in MCP), and settings for Context prefs."
                                 }
                             }
                             Switch {
@@ -177,53 +182,108 @@ pub fn McpPanel() -> Element {
                         }
 
                         if enabled() {
-                            div { class: "space-y-2 border-t pt-4",
-                                Label { class: Some("text-xs".into()), "Server URL" }
-                                div { class: "flex gap-2",
-                                    Input {
-                                        value: url.clone(),
-                                        readonly: true,
-                                        class: Some("font-mono text-xs".into()),
+                            div { class: "space-y-4 border-t pt-4",
+                                div { class: "space-y-2",
+                                    Label { class: Some("text-xs".into()), "How to connect an AI agent" }
+                                    ol { class: "list-decimal space-y-2 pl-5 text-xs leading-relaxed text-muted-foreground",
+                                        li {
+                                            "In "
+                                            span { class: "font-medium text-foreground", "Settings → API Integration" }
+                                            ", create a "
+                                            span { class: "font-medium text-foreground", "New API client" }
+                                            ". Assign roles the agent needs (e.g. read, write, execute) and keep Connect granted."
+                                        }
+                                        li {
+                                            "On create, copy the one-time credentials: "
+                                            code { class: "rounded bg-muted px-1 font-mono text-[11px]", "apiKey (bf_…)" }
+                                            ", "
+                                            code { class: "rounded bg-muted px-1 font-mono text-[11px]", "clientId (bfc_…)" }
+                                            ", and "
+                                            code { class: "rounded bg-muted px-1 font-mono text-[11px]", "clientPassword (bfp_…)" }
+                                            ". They are not shown again."
+                                        }
+                                        li {
+                                            "Below, mark workflows "
+                                            span { class: "font-medium text-foreground", "Available in MCP" }
+                                            " if the agent should run them (still requires the execute permission)."
+                                        }
+                                        li {
+                                            "In Cursor or Claude Desktop, open "
+                                            code { class: "rounded bg-muted px-1 font-mono text-[11px]", "mcp.json" }
+                                            " and paste the snippet. Replace the placeholders with the credentials from step 2 (or use env vars)."
+                                        }
+                                        li {
+                                            "Auth options — use either "
+                                            code { class: "rounded bg-muted px-1 font-mono text-[11px]", "Authorization: Bearer bf_…" }
+                                            " / "
+                                            code { class: "rounded bg-muted px-1 font-mono text-[11px]", "X-Api-Key" }
+                                            ", or "
+                                            code { class: "rounded bg-muted px-1 font-mono text-[11px]", "X-Client-Id" }
+                                            " + "
+                                            code { class: "rounded bg-muted px-1 font-mono text-[11px]", "X-Client-Password" }
+                                            ". MCP inherits that client's roles; there is no separate MCP grant."
+                                        }
+                                        li {
+                                            "Reload MCP in the agent (or restart Cursor/Claude). The agent can then search, create/update workflows, and execute allowed flows without Studio UI."
+                                        }
                                     }
-                                    Button {
-                                        variant: ButtonVariant::Outline,
-                                        size: ButtonSize::Sm,
-                                        onclick: {
-                                            let url = url.clone();
-                                            move |_| {
-                                                if crate::clipboard::copy_text(&url) {
-                                                    ok_msg.set(Some("Server URL copied.".into()));
-                                                } else {
-                                                    err.set(Some("Could not copy to clipboard.".into()));
-                                                }
-                                            }
-                                        },
-                                        "Copy"
+                                    p { class: "text-xs text-muted-foreground",
+                                        "Local desktop auth is off by default — headers are only required when instance auth is enabled."
                                     }
                                 }
-                                p { class: "text-xs text-muted-foreground",
-                                    "Cursor / Claude Desktop: add a streamable-http MCP server pointing at this URL. Local desktop auth is off by default; when auth is on, use a Bearer API key with the MCP consumer role."
-                                }
-                                div { class: "rounded-md border bg-muted/30 p-3",
-                                    pre { class: "overflow-x-auto whitespace-pre-wrap break-all text-[11px] leading-relaxed text-foreground",
-                                        "{snippet}"
-                                    }
-                                    div { class: "mt-2",
+
+                                div { class: "space-y-2",
+                                    Label { class: Some("text-xs".into()), "Server URL" }
+                                    div { class: "flex gap-2",
+                                        Input {
+                                            value: url.clone(),
+                                            readonly: true,
+                                            class: Some("font-mono text-xs".into()),
+                                        }
                                         Button {
-                                            variant: ButtonVariant::Secondary,
+                                            variant: ButtonVariant::Outline,
                                             size: ButtonSize::Sm,
                                             onclick: {
-                                                let snippet = snippet.clone();
+                                                let url = url.clone();
                                                 move |_| {
-                                                    if crate::clipboard::copy_text(&snippet) {
-                                                        ok_msg.set(Some("Cursor mcp.json snippet copied.".into()));
+                                                    if crate::clipboard::copy_text(&url) {
+                                                        ok_msg.set(Some("Server URL copied.".into()));
                                                     } else {
                                                         err.set(Some("Could not copy to clipboard.".into()));
                                                     }
                                                 }
                                             },
-                                            "Copy Cursor snippet"
+                                            "Copy"
                                         }
+                                    }
+                                }
+
+                                div { class: "space-y-2",
+                                    Label { class: Some("text-xs".into()), "Cursor mcp.json snippet" }
+                                    div { class: "rounded-md border bg-muted/30 p-3",
+                                        pre { class: "overflow-x-auto whitespace-pre-wrap break-all text-[11px] leading-relaxed text-foreground",
+                                            "{snippet}"
+                                        }
+                                        div { class: "mt-2",
+                                            Button {
+                                                variant: ButtonVariant::Secondary,
+                                                size: ButtonSize::Sm,
+                                                onclick: {
+                                                    let snippet = snippet.clone();
+                                                    move |_| {
+                                                        if crate::clipboard::copy_text(&snippet) {
+                                                            ok_msg.set(Some("Cursor mcp.json snippet copied.".into()));
+                                                        } else {
+                                                            err.set(Some("Could not copy to clipboard.".into()));
+                                                        }
+                                                    }
+                                                },
+                                                "Copy Cursor snippet"
+                                            }
+                                        }
+                                    }
+                                    p { class: "text-xs text-muted-foreground",
+                                        { "Prefer env vars for secrets (e.g. ${env:BOTFLOW_API_KEY}) instead of hardcoding keys in mcp.json." }
                                     }
                                 }
                             }
@@ -235,9 +295,9 @@ pub fn McpPanel() -> Element {
                     CardContent { class: Some("space-y-3 p-5".into()),
                         div { class: "flex items-baseline justify-between gap-3",
                             div {
-                                div { class: "text-sm font-medium", "Access" }
+                                div { class: "text-sm font-medium", "Executable via MCP" }
                                 p { class: "mt-0.5 text-xs text-muted-foreground",
-                                    "{exposed} workflow(s) available in MCP"
+                                    "{exposed} workflow(s) marked Available in MCP (clients still need the execute permission)"
                                 }
                             }
                         }

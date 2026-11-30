@@ -1,4 +1,11 @@
 //! Instance-level MCP: settings API + streamable HTTP MCP endpoint.
+//!
+//! Auth inherits the user / API Integration client's roles. There is no separate
+//! `mcp.invoke` grant — tools are filtered and enforced by the same permissions
+//! used elsewhere (`workflows.read` / `workflows.write` / `execute` / …).
+//!
+//! Credentials (when auth is enabled): Bearer JWT or API key, `X-Api-Key`, or
+//! `X-Client-Id` + `X-Client-Password` from Settings → API Integration.
 
 use axum::{
     body::Bytes,
@@ -118,6 +125,30 @@ async fn mcp_http_get() -> Response {
     res
 }
 
+#[derive(Clone)]
+struct McpCaller {
+    actor_id: String,
+    actor: String,
+    permissions: Vec<String>,
+}
+
+impl McpCaller {
+    fn has(&self, permission: &str) -> bool {
+        storage::permissions_include(&self.permissions, permission)
+    }
+
+    fn can_use_mcp(&self) -> bool {
+        self.has("*")
+            || self.has("workflows.read")
+            || self.has("workflows.write")
+            || self.has("execute")
+            || self.has("api.invoke")
+            || self.has("settings.manage")
+            || self.has("studio.access")
+            || self.has("bff.invoke")
+    }
+}
+
 async fn mcp_http(
     State(state): State<HttpState>,
     method: Method,
@@ -128,11 +159,14 @@ async fn mcp_http(
         return mcp_http_options().await;
     }
 
-    if let Err(resp) = authorize_mcp(&state, &headers).await {
-        let mut r = resp;
-        apply_mcp_cors(r.headers_mut());
-        return r;
-    }
+    let caller = match authorize_mcp(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => {
+            let mut r = resp;
+            apply_mcp_cors(r.headers_mut());
+            return r;
+        }
+    };
 
     match state.app.mcp_is_enabled().await {
         Ok(true) => {}
@@ -197,10 +231,10 @@ async fn mcp_http(
 
     let prefs_on = state.app.context_is_enabled().await.unwrap_or(false);
     let result = match method_name {
-        "initialize" => Ok(initialize_result(prefs_on)),
+        "initialize" => Ok(initialize_result(&caller, prefs_on)),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(tools_list(prefs_on)),
-        "tools/call" => call_tool(&state, &params, prefs_on).await,
+        "tools/list" => Ok(tools_list(&caller, prefs_on)),
+        "tools/call" => call_tool(&state, &caller, &params, prefs_on).await,
         "resources/list" => Ok(json!({ "resources": [] })),
         "prompts/list" => Ok(json!({ "prompts": [] })),
         "" => Err(rpc_err(-32600, "Invalid Request")),
@@ -233,15 +267,35 @@ async fn mcp_http(
     res
 }
 
-fn initialize_result(prefs_on: bool) -> Value {
-    let mut instructions = String::from(
-        "BotFlow instance MCP. Use search_workflows to find flows, get_workflow_details for exposed flows, and execute_workflow to run them. Only workflows marked Available in MCP can be detailed or executed.",
-    );
-    if prefs_on {
-        instructions.push_str(
-            " Call get_user_preferences before creating or changing workflows and apply those preferences for the rest of the task unless the user overrides them.",
+fn initialize_result(caller: &McpCaller, prefs_on: bool) -> Value {
+    let mut lines = vec![
+        "BotFlow instance MCP. Tools inherit the authenticated user or API Integration client's roles — you may only perform actions those roles allow.".to_string(),
+        "Auth: Bearer <JWT|API key>, X-Api-Key, or X-Client-Id + X-Client-Password.".to_string(),
+        "Permission map:".to_string(),
+        "- workflows.read → search_workflows, get_workflow_details".to_string(),
+        "- workflows.write → create_workflow, update_workflow, create_api_project".to_string(),
+        "- execute → execute_workflow (target must be marked Available in MCP)".to_string(),
+        "- settings.manage → save/update/undo Context preferences".to_string(),
+    ];
+    if prefs_on && (caller.has("workflows.write") || caller.has("settings.manage") || caller.has("*"))
+    {
+        lines.push(
+            "Call get_user_preferences before creating or changing workflows and apply those preferences unless the user overrides them.".into(),
         );
     }
+    let allowed: Vec<&str> = [
+        ("workflows.read", "workflows.read"),
+        ("workflows.write", "workflows.write"),
+        ("execute", "execute"),
+        ("api.invoke", "api.invoke"),
+        ("settings.manage", "settings.manage"),
+    ]
+    .into_iter()
+    .filter(|(p, _)| caller.has("*") || caller.has(p))
+    .map(|(_, label)| label)
+    .collect();
+    lines.push(format!("Your effective permissions: {}.", allowed.join(", ")));
+
     json!({
         "protocolVersion": "2025-03-26",
         "capabilities": {
@@ -251,15 +305,17 @@ fn initialize_result(prefs_on: bool) -> Value {
             "name": "botflow",
             "version": env!("CARGO_PKG_VERSION")
         },
-        "instructions": instructions
+        "instructions": lines.join("\n")
     })
 }
 
-fn tools_list(prefs_on: bool) -> Value {
-    let mut tools = vec![
-        json!({
+fn tools_list(caller: &McpCaller, prefs_on: bool) -> Value {
+    let mut tools = Vec::new();
+
+    if caller.has("workflows.read") || caller.has("*") {
+        tools.push(json!({
             "name": "search_workflows",
-            "description": "Search workflows visible to this user. Returns previews including availableInMCP. Does not require Available in MCP.",
+            "description": "Search workflows (requires workflows.read). Returns previews including availableInMCP.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -267,10 +323,10 @@ fn tools_list(prefs_on: bool) -> Value {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
                 }
             }
-        }),
-        json!({
+        }));
+        tools.push(json!({
             "name": "get_workflow_details",
-            "description": "Get details for a workflow that is Available in MCP (nodes, triggers).",
+            "description": "Get workflow details including nodes and triggers (requires workflows.read).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -278,10 +334,13 @@ fn tools_list(prefs_on: bool) -> Value {
                 },
                 "required": ["workflowId"]
             }
-        }),
-        json!({
+        }));
+    }
+
+    if caller.has("execute") || caller.has("*") {
+        tools.push(json!({
             "name": "execute_workflow",
-            "description": "Run a workflow that is Available in MCP and wait for completion (up to 120s).",
+            "description": "Run a workflow marked Available in MCP and wait up to 120s (requires execute).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -293,55 +352,127 @@ fn tools_list(prefs_on: bool) -> Value {
                 },
                 "required": ["workflowId"]
             }
-        }),
-    ];
-    if prefs_on {
-        tools.extend([
-            json!({
-                "name": "get_user_preferences",
-                "description": "Read instance AI preferences. Call before creating or changing workflows and apply them unless the user overrides.",
-                "inputSchema": { "type": "object", "properties": {} }
-            }),
-            json!({
-                "name": "save_user_preference",
-                "description": "Save a lasting instance preference (not a one-off task instruction).",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "content": { "type": "string", "description": "Preference text (1–2000 chars)" }
-                    },
-                    "required": ["content"]
-                }
-            }),
-            json!({
-                "name": "update_user_preference",
-                "description": "Update an existing preference by id.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "preferenceId": { "type": "string" },
-                        "content": { "type": "string" }
-                    },
-                    "required": ["preferenceId", "content"]
-                }
-            }),
-            json!({
-                "name": "undo_user_preference",
-                "description": "Delete a preference by id.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "preferenceId": { "type": "string" }
-                    },
-                    "required": ["preferenceId"]
-                }
-            }),
-        ]);
+        }));
     }
+
+    if caller.has("workflows.write") || caller.has("*") {
+        tools.push(json!({
+            "name": "create_workflow",
+            "description": "Create a new workflow/flow (requires workflows.write). Optional full graph; otherwise seeds a Manual Trigger.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Workflow display name" },
+                    "workflow": {
+                        "type": "object",
+                        "description": "Optional WorkflowDoc (nodes, edges, …)"
+                    }
+                }
+            }
+        }));
+        tools.push(json!({
+            "name": "update_workflow",
+            "description": "Update an existing workflow by id (requires workflows.write). Patch name/description/nodes/edges/enabled.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workflowId": { "type": "string" },
+                    "workflow": {
+                        "type": "object",
+                        "description": "Fields to merge onto the stored workflow"
+                    }
+                },
+                "required": ["workflowId", "workflow"]
+            }
+        }));
+        tools.push(json!({
+            "name": "create_api_project",
+            "description": "Create a new API project / HTTP API surface (requires workflows.write).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "slug": { "type": "string" },
+                    "version": { "type": "string" },
+                    "description": { "type": "string" }
+                }
+            }
+        }));
+    }
+
+    if prefs_on {
+        if caller.has("workflows.write")
+            || caller.has("settings.manage")
+            || caller.has("*")
+        {
+            tools.push(json!({
+                "name": "get_user_preferences",
+                "description": "Read instance AI preferences. Call before creating or changing workflows.",
+                "inputSchema": { "type": "object", "properties": {} }
+            }));
+        }
+        if caller.has("settings.manage") || caller.has("*") {
+            tools.extend([
+                json!({
+                    "name": "save_user_preference",
+                    "description": "Save a lasting instance preference (requires settings.manage).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "content": { "type": "string", "description": "Preference text (1–2000 chars)" }
+                        },
+                        "required": ["content"]
+                    }
+                }),
+                json!({
+                    "name": "update_user_preference",
+                    "description": "Update an existing preference by id (requires settings.manage).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "preferenceId": { "type": "string" },
+                            "content": { "type": "string" }
+                        },
+                        "required": ["preferenceId", "content"]
+                    }
+                }),
+                json!({
+                    "name": "undo_user_preference",
+                    "description": "Delete a preference by id (requires settings.manage).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "preferenceId": { "type": "string" }
+                        },
+                        "required": ["preferenceId"]
+                    }
+                }),
+            ]);
+        }
+    }
+
     json!({ "tools": tools })
 }
 
-async fn call_tool(state: &HttpState, params: &Value, prefs_on: bool) -> Result<Value, Value> {
+fn deny_perm(permission: &str) -> Value {
+    json!({
+        "content": [{
+            "type": "text",
+            "text": serde_json::to_string_pretty(&json!({
+                "error": format!("missing permission: {permission}"),
+                "hint": "MCP inherits your user or API Integration roles. Assign a role that includes this permission."
+            })).unwrap_or_else(|_| format!("missing permission: {permission}"))
+        }],
+        "isError": true
+    })
+}
+
+async fn call_tool(
+    state: &HttpState,
+    caller: &McpCaller,
+    params: &Value,
+    prefs_on: bool,
+) -> Result<Value, Value> {
     let name = params
         .get("name")
         .and_then(|v| v.as_str())
@@ -360,6 +491,9 @@ async fn call_tool(state: &HttpState, params: &Value, prefs_on: bool) -> Result<
 
     match name {
         "search_workflows" => {
+            if !(caller.has("workflows.read") || caller.has("*")) {
+                return Ok(deny_perm("workflows.read"));
+            }
             let query = args.get("query").and_then(|v| v.as_str());
             let limit = args
                 .get("limit")
@@ -371,6 +505,9 @@ async fn call_tool(state: &HttpState, params: &Value, prefs_on: bool) -> Result<
             }
         }
         "get_workflow_details" => {
+            if !(caller.has("workflows.read") || caller.has("*")) {
+                return Ok(deny_perm("workflows.read"));
+            }
             let id = args
                 .get("workflowId")
                 .or_else(|| args.get("workflow_id"))
@@ -388,6 +525,9 @@ async fn call_tool(state: &HttpState, params: &Value, prefs_on: bool) -> Result<
             }
         }
         "execute_workflow" => {
+            if !(caller.has("execute") || caller.has("*")) {
+                return Ok(deny_perm("execute"));
+            }
             let id = args
                 .get("workflowId")
                 .or_else(|| args.get("workflow_id"))
@@ -408,12 +548,91 @@ async fn call_tool(state: &HttpState, params: &Value, prefs_on: bool) -> Result<
                 Err(e) => Ok(text_result(false, json!({ "error": e.to_string() }))),
             }
         }
+        "create_workflow" => {
+            if !(caller.has("workflows.write") || caller.has("*")) {
+                return Ok(deny_perm("workflows.write"));
+            }
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("My workflow");
+            let workflow = args.get("workflow").cloned();
+            match state
+                .app
+                .mcp_create_workflow(name, workflow, &caller.actor_id, &caller.actor)
+                .await
+            {
+                Ok(data) => Ok(text_result(true, data)),
+                Err(e) => Ok(text_result(false, json!({ "error": e.to_string() }))),
+            }
+        }
+        "update_workflow" => {
+            if !(caller.has("workflows.write") || caller.has("*")) {
+                return Ok(deny_perm("workflows.write"));
+            }
+            let id = args
+                .get("workflowId")
+                .or_else(|| args.get("workflow_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let patch = args
+                .get("workflow")
+                .cloned()
+                .unwrap_or(Value::Null);
+            if id.is_empty() || !patch.is_object() {
+                return Ok(text_result(
+                    false,
+                    json!({ "error": "workflowId and workflow object are required" }),
+                ));
+            }
+            match state
+                .app
+                .mcp_update_workflow(id, patch, &caller.actor_id, &caller.actor)
+                .await
+            {
+                Ok(data) => Ok(text_result(true, data)),
+                Err(e) => Ok(text_result(false, json!({ "error": e.to_string() }))),
+            }
+        }
+        "create_api_project" => {
+            if !(caller.has("workflows.write") || caller.has("*")) {
+                return Ok(deny_perm("workflows.write"));
+            }
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("New API");
+            let slug = args.get("slug").and_then(|v| v.as_str());
+            let version = args.get("version").and_then(|v| v.as_str());
+            let description = args.get("description").and_then(|v| v.as_str());
+            match state
+                .app
+                .mcp_create_api_project(
+                    name,
+                    slug,
+                    version,
+                    description,
+                    &caller.actor_id,
+                    &caller.actor,
+                )
+                .await
+            {
+                Ok(data) => Ok(text_result(true, data)),
+                Err(e) => Ok(text_result(false, json!({ "error": e.to_string() }))),
+            }
+        }
         "get_user_preferences" => {
             if !prefs_on {
                 return Ok(text_result(
                     false,
                     json!({ "error": "Context preferences are disabled" }),
                 ));
+            }
+            if !(caller.has("workflows.write")
+                || caller.has("settings.manage")
+                || caller.has("*"))
+            {
+                return Ok(deny_perm("workflows.write"));
             }
             match state.app.active_context_preferences().await {
                 Ok(data) => Ok(text_result(true, data)),
@@ -426,6 +645,9 @@ async fn call_tool(state: &HttpState, params: &Value, prefs_on: bool) -> Result<
                     false,
                     json!({ "error": "Context preferences are disabled" }),
                 ));
+            }
+            if !(caller.has("settings.manage") || caller.has("*")) {
+                return Ok(deny_perm("settings.manage"));
             }
             let content = args
                 .get("content")
@@ -449,6 +671,9 @@ async fn call_tool(state: &HttpState, params: &Value, prefs_on: bool) -> Result<
                     false,
                     json!({ "error": "Context preferences are disabled" }),
                 ));
+            }
+            if !(caller.has("settings.manage") || caller.has("*")) {
+                return Ok(deny_perm("settings.manage"));
             }
             let id = args
                 .get("preferenceId")
@@ -480,6 +705,9 @@ async fn call_tool(state: &HttpState, params: &Value, prefs_on: bool) -> Result<
                     false,
                     json!({ "error": "Context preferences are disabled" }),
                 ));
+            }
+            if !(caller.has("settings.manage") || caller.has("*")) {
+                return Ok(deny_perm("settings.manage"));
             }
             let id = args
                 .get("preferenceId")
@@ -525,7 +753,7 @@ fn apply_mcp_cors(headers: &mut HeaderMap) {
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static(
-            "authorization, content-type, accept, mcp-session-id, mcp-protocol-version, x-api-key",
+            "authorization, content-type, accept, mcp-session-id, mcp-protocol-version, x-api-key, x-client-id, x-client-password",
         ),
     );
     headers.insert(
@@ -534,12 +762,19 @@ fn apply_mcp_cors(headers: &mut HeaderMap) {
     );
 }
 
-async fn authorize_mcp(state: &HttpState, headers: &HeaderMap) -> Result<(), Response> {
+fn admin_caller(sub: &str, label: &str) -> McpCaller {
+    McpCaller {
+        actor_id: sub.to_string(),
+        actor: label.to_string(),
+        permissions: vec!["*".into()],
+    }
+}
+
+async fn authorize_mcp(state: &HttpState, headers: &HeaderMap) -> Result<McpCaller, Response> {
     if state.auth_disabled {
-        return Ok(());
+        return Ok(admin_caller("local", "local"));
     }
 
-    // Prefer Bearer JWT or API key; also accept X-Api-Key.
     let auth = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -552,20 +787,12 @@ async fn authorize_mcp(state: &HttpState, headers: &HeaderMap) -> Result<(), Res
         match state.jwt.verify(token) {
             Ok(claims) => {
                 if claims.role == "admin" || claims.role == "owner" {
-                    return Ok(());
+                    return Ok(admin_caller(&claims.sub, &claims.role));
                 }
-                // Non-admin JWT: require mcp.invoke via principal roles when possible.
-                if principal_has_mcp_invoke(state, &claims.sub).await {
-                    return Ok(());
-                }
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    Json(json!({ "error": "missing mcp.invoke permission" })),
-                )
-                    .into_response());
+                return authorize_user(state, &claims.sub, &claims.role).await;
             }
             Err(_) => {
-                // Fall through — maybe raw API key without bf_ prefix mis-typed
+                // Fall through — maybe raw API key or client credentials
             }
         }
     }
@@ -579,30 +806,93 @@ async fn authorize_mcp(state: &HttpState, headers: &HeaderMap) -> Result<(), Res
         return authorize_api_key(state, key).await;
     }
 
+    // Also accept Bearer that looked like a non-prefixed API key after JWT failed.
+    if let Some(token) = auth.strip_prefix("Bearer ") {
+        let token = token.trim();
+        if !token.is_empty() {
+            if let Ok(Some(_)) = storage::verify_instance_api_key(&state.app.db, token).await {
+                return authorize_api_key(state, token).await;
+            }
+        }
+    }
+
+    // API Integration clientId + clientPassword (for AI agents without Studio UI).
+    let client_id = headers
+        .get("x-client-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let client_password = headers
+        .get("x-client-password")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(cid), Some(password)) = (client_id, client_password) {
+        return authorize_api_client(state, cid, password).await;
+    }
+
     Err((
         StatusCode::UNAUTHORIZED,
         Json(json!({
-            "error": "Authorization required. Use Bearer <JWT|API key> or X-Api-Key with mcp.invoke."
+            "error": "Authorization required. Use Bearer <JWT|API key>, X-Api-Key, or X-Client-Id + X-Client-Password. MCP inherits that principal's roles."
         })),
     )
         .into_response())
 }
 
-async fn authorize_api_key(state: &HttpState, raw: &str) -> Result<(), Response> {
-    match storage::verify_instance_api_key(&state.app.db, raw).await {
-        Ok(Some(key)) => {
-            if api_key_has_mcp_invoke(state, &key).await {
-                Ok(())
-            } else {
-                Err((
-                    StatusCode::FORBIDDEN,
-                    Json(json!({
-                        "error": "API key lacks mcp.invoke. Assign the MCP consumer role in API Integration."
-                    })),
-                )
-                    .into_response())
+async fn authorize_user(
+    state: &HttpState,
+    user_id: &str,
+    role_hint: &str,
+) -> Result<McpCaller, Response> {
+    let user = match storage::find_user_by_id(&state.app.db, user_id).await {
+        Ok(Some(u)) => u,
+        Ok(None) => {
+            // JWT valid but user missing — fall back to role claim only.
+            let mut perms = storage::permissions_for_role(&state.app.db, role_hint)
+                .await
+                .unwrap_or_default();
+            if role_hint == "admin" || role_hint == "owner" {
+                perms = vec!["*".into()];
             }
+            let caller = McpCaller {
+                actor_id: user_id.to_string(),
+                actor: role_hint.to_string(),
+                permissions: perms,
+            };
+            if !caller.can_use_mcp() {
+                return Err(forbidden_no_capability());
+            }
+            return Ok(caller);
         }
+        Err(e) => return Err(error_response(e)),
+    };
+
+    let perms = match storage::permissions_for_principal(&state.app.db, &user).await {
+        Ok(p) => p,
+        Err(e) => return Err(error_response(e)),
+    };
+    let label = user
+        .get("username")
+        .or_else(|| user.get("email"))
+        .or_else(|| user.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(user_id)
+        .to_string();
+    let caller = McpCaller {
+        actor_id: user_id.to_string(),
+        actor: label,
+        permissions: perms,
+    };
+    if !caller.can_use_mcp() {
+        return Err(forbidden_no_capability());
+    }
+    Ok(caller)
+}
+
+async fn authorize_api_key(state: &HttpState, raw: &str) -> Result<McpCaller, Response> {
+    match storage::verify_instance_api_key(&state.app.db, raw).await {
+        Ok(Some(key)) => mcp_caller_from_api_client(state, key).await,
         Ok(None) => Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "invalid API key" })),
@@ -612,34 +902,71 @@ async fn authorize_api_key(state: &HttpState, raw: &str) -> Result<(), Response>
     }
 }
 
-async fn api_key_has_mcp_invoke(state: &HttpState, key: &Value) -> bool {
-    let roles = key
-        .get("instanceRoleIds")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    for rid in roles {
-        let Some(id) = rid.as_str() else { continue };
-        if id == "admin" || id == "owner" || id == "mcp_consumer" {
-            return true;
-        }
-        if let Ok(perms) = storage::permissions_for_role(&state.app.db, id).await {
-            if perms.iter().any(|p| p == "mcp.invoke") {
-                return true;
-            }
-        }
+async fn authorize_api_client(
+    state: &HttpState,
+    client_id: &str,
+    client_password: &str,
+) -> Result<McpCaller, Response> {
+    match storage::verify_instance_api_client(&state.app.db, client_id, client_password).await {
+        Ok(Some(key)) => mcp_caller_from_api_client(state, key).await,
+        Ok(None) => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid clientId or clientPassword" })),
+        )
+            .into_response()),
+        Err(e) => Err(error_response(e)),
     }
-    false
 }
 
-async fn principal_has_mcp_invoke(state: &HttpState, user_id: &str) -> bool {
-    match storage::find_user_by_id(&state.app.db, user_id).await {
-        Ok(Some(user)) => {
-            if let Ok(perms) = storage::permissions_for_principal(&state.app.db, &user).await {
-                return perms.iter().any(|p| p == "mcp.invoke" || p == "*");
-            }
-            false
-        }
-        _ => false,
+async fn mcp_caller_from_api_client(
+    state: &HttpState,
+    key: Value,
+) -> Result<McpCaller, Response> {
+    if !storage::principal_can_connect(&key) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "API client connect grant is disabled" })),
+        )
+            .into_response());
     }
+    let perms = match storage::permissions_for_principal(&state.app.db, &key).await {
+        Ok(p) => p,
+        Err(e) => return Err(error_response(e)),
+    };
+    let id = key
+        .get("id")
+        .or_else(|| key.get("_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("api-key")
+        .to_string();
+    let label = key
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("api-client")
+        .to_string();
+    let caller = McpCaller {
+        actor_id: id,
+        actor: label,
+        permissions: perms,
+    };
+    if !caller.can_use_mcp() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "API client has no BotFlow capabilities to use via MCP. Assign roles with workflows.read, workflows.write, execute, and/or api.invoke in API Integration."
+            })),
+        )
+            .into_response());
+    }
+    Ok(caller)
+}
+
+fn forbidden_no_capability() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": "Principal has no BotFlow capabilities usable via MCP. MCP inherits user/API Integration roles (workflows.read/write, execute, api.invoke, …)."
+        })),
+    )
+        .into_response()
 }
