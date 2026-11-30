@@ -203,6 +203,8 @@ pub fn JsonSchemaPropertiesEditor(
                                             }
                                             TableCell { class: Some("p-0 px-0.5 py-1".into()),
                                                 Select {
+                                                    // Remount when type changes — WebView ignores select.value alone.
+                                                    key: "{i}-{row.prop_type}",
                                                     class: Some("bf-select h-8 border-0 bg-transparent px-0.5 text-[11px] shadow-none focus-visible:ring-0".into()),
                                                     value: row.prop_type.clone(),
                                                     onchange: {
@@ -215,7 +217,11 @@ pub fn JsonSchemaPropertiesEditor(
                                                         }
                                                     },
                                                     for t in SCHEMA_PROP_TYPES {
-                                                        SelectOption { value: (*t).to_string(), "{t}" }
+                                                        SelectOption {
+                                                            value: (*t).to_string(),
+                                                            selected: row.prop_type == *t,
+                                                            "{t}"
+                                                        }
                                                     }
                                                 }
                                             }

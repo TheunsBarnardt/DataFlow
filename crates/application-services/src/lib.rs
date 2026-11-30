@@ -1110,7 +1110,12 @@ fn infer_schema_prop_type(name: &str) -> &'static str {
         || lower.ends_with("count")
         || lower.ends_with("size")
         || lower.ends_with("page")
-        || (lower.ends_with("number") && !lower.contains("phone") && !lower.contains("account"))
+        // crmNumber / accountNumber / phoneNumber are identifiers, not integers
+        || (lower.ends_with("number")
+            && !lower.contains("phone")
+            && !lower.contains("account")
+            && !lower.contains("crm")
+            && !lower.contains("ref"))
         || lower == "sequence"
         || lower == "priority"
         || lower.ends_with("bytes")
