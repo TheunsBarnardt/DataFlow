@@ -110,6 +110,98 @@
       }
     },
     {
+      "name": "Release Desktop (botflow)",
+      "type": "node",
+      "request": "launch",
+      "runtimeExecutable": "powershell",
+      "runtimeArgs": [
+        "-NoProfile",
+        "-Command",
+        "& '${workspaceFolder}/target/release/botflow.exe'"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "internalConsoleOptions": "neverOpen",
+      "env": {
+        "CARGO_HTTP_CHECK_REVOKE": "false",
+        "HOST": "127.0.0.1",
+        "PORT": "8788",
+        "BOTFLOW_AUTH_DISABLED": "0",
+        "HTTP_ALLOW_PRIVATE": "true",
+        "MONGODB_URI": "mongodb://127.0.0.1:27017/botflow",
+        "RABBITMQ_URL": "amqp://guest:guest@127.0.0.1:5672/%2f",
+        "RUST_LOG": "info"
+      }
+    },
+    {
+      "name": "Release Server (botflow-server)",
+      "type": "node",
+      "request": "launch",
+      "runtimeExecutable": "powershell",
+      "runtimeArgs": [
+        "-NoProfile",
+        "-Command",
+        "& '${workspaceFolder}/target/release/botflow-server.exe'"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "internalConsoleOptions": "neverOpen",
+      "env": {
+        "CARGO_HTTP_CHECK_REVOKE": "false",
+        "HOST": "127.0.0.1",
+        "PORT": "8788",
+        "BOTFLOW_AUTH_DISABLED": "1",
+        "HTTP_ALLOW_PRIVATE": "true",
+        "MONGODB_URI": "mongodb://127.0.0.1:27017/botflow",
+        "RABBITMQ_URL": "amqp://guest:guest@127.0.0.1:5672/%2f",
+        "RUST_LOG": "info"
+      }
+    },
+    {
+      "name": "Release Worker (botflow-worker)",
+      "type": "node",
+      "request": "launch",
+      "runtimeExecutable": "powershell",
+      "runtimeArgs": [
+        "-NoProfile",
+        "-Command",
+        "& '${workspaceFolder}/target/release/botflow-worker.exe'"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "internalConsoleOptions": "neverOpen",
+      "env": {
+        "CARGO_HTTP_CHECK_REVOKE": "false",
+        "MONGODB_URI": "mongodb://127.0.0.1:27017/botflow",
+        "RABBITMQ_URL": "amqp://guest:guest@127.0.0.1:5672/%2f",
+        "RUST_LOG": "info"
+      }
+    },
+    {
+      "name": "Release Server (port 8789)",
+      "type": "node",
+      "request": "launch",
+      "runtimeExecutable": "powershell",
+      "runtimeArgs": [
+        "-NoProfile",
+        "-Command",
+        "& '${workspaceFolder}/target/release/botflow-server.exe'"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "internalConsoleOptions": "neverOpen",
+      "env": {
+        "CARGO_HTTP_CHECK_REVOKE": "false",
+        "HOST": "127.0.0.1",
+        "PORT": "8789",
+        "BOTFLOW_AUTH_DISABLED": "1",
+        "HTTP_ALLOW_PRIVATE": "true",
+        "MONGODB_URI": "mongodb://127.0.0.1:27017/botflow",
+        "RABBITMQ_URL": "amqp://guest:guest@127.0.0.1:5672/%2f",
+        "RUST_LOG": "info"
+      }
+    },
+    {
       "name": "Build Production MSI — Desktop",
       "type": "node",
       "request": "launch",
@@ -185,6 +277,25 @@
         "Debug Worker (botflow-worker)"
       ],
       "preLaunchTask": "build: debug bins",
+      "stopAll": true
+    },
+    {
+      "name": "Release Server + Worker",
+      "configurations": [
+        "Release Server (botflow-server)",
+        "Release Worker (botflow-worker)"
+      ],
+      "preLaunchTask": "build: release all",
+      "stopAll": true
+    },
+    {
+      "name": "Release All",
+      "configurations": [
+        "Release Desktop (botflow)",
+        "Release Server (port 8789)",
+        "Release Worker (botflow-worker)"
+      ],
+      "preLaunchTask": "build: release all",
       "stopAll": true
     }
   ]

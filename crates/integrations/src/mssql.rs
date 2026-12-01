@@ -19,6 +19,8 @@ pub struct MssqlNode;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const CHECKOUT_TIMEOUT: Duration = Duration::from_secs(5);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+/// SQL Browser is often blocked cross-host; keep this short before sqlcmd port discovery.
+const BROWSER_RESOLVE_TIMEOUT: Duration = Duration::from_millis(400);
 
 /// Remember which transport works for a given server/db/auth so we don't
 /// re-pay Tiberius TCP timeouts on every call when only sqlcmd works.
@@ -32,6 +34,10 @@ enum TransportPref {
 static TRANSPORT_PREF: LazyLock<Mutex<HashMap<String, TransportPref>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Cached TCP ports for `host\INSTANCE` when SQL Browser UDP is unavailable.
+static INSTANCE_PORTS: LazyLock<Mutex<HashMap<String, u16>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 async fn get_transport_pref(cfg: &MssqlConfig) -> TransportPref {
     let key = pool_key(cfg);
     let map = TRANSPORT_PREF.lock().await;
@@ -42,6 +48,134 @@ async fn set_transport_pref(cfg: &MssqlConfig, pref: TransportPref) {
     let key = pool_key(cfg);
     let mut map = TRANSPORT_PREF.lock().await;
     map.insert(key, pref);
+}
+
+fn instance_key(cfg: &MssqlConfig) -> Option<String> {
+    cfg.parsed
+        .instance
+        .as_ref()
+        .map(|inst| format!("{}\\{}", cfg.parsed.host.to_ascii_lowercase(), inst.to_ascii_lowercase()))
+}
+
+fn with_direct_port(cfg: &MssqlConfig, port: u16) -> MssqlConfig {
+    let mut out = cfg.clone();
+    out.parsed.port = port;
+    out.parsed.instance = None;
+    out.server = format!("{},{}", out.parsed.host, port);
+    out
+}
+
+async fn cached_instance_port(cfg: &MssqlConfig) -> Option<u16> {
+    let key = instance_key(cfg)?;
+    let map = INSTANCE_PORTS.lock().await;
+    map.get(&key).copied()
+}
+
+async fn store_instance_port(cfg: &MssqlConfig, port: u16) {
+    if let Some(key) = instance_key(cfg) {
+        let mut map = INSTANCE_PORTS.lock().await;
+        map.insert(key, port);
+    }
+}
+
+async fn invalidate_instance_port(cfg: &MssqlConfig) {
+    if let Some(key) = instance_key(cfg) {
+        let mut map = INSTANCE_PORTS.lock().await;
+        map.remove(&key);
+    }
+}
+
+/// Ask SQL Browser (UDP 1434) for the instance TCP port. Often blocked off-box.
+async fn resolve_port_via_browser(cfg: &MssqlConfig) -> Result<u16, String> {
+    let Some(ref instance) = cfg.parsed.instance else {
+        return Ok(cfg.parsed.port);
+    };
+    let mut config = build_tiberius_config(cfg, cfg.encrypt, true);
+    config.instance_name(instance);
+    // connect_named resolves via browser then opens TCP; we only need the resolved addr.
+    match tokio::time::timeout(BROWSER_RESOLVE_TIMEOUT, TcpStream::connect_named(&config)).await
+    {
+        Ok(Ok(stream)) => {
+            let port = stream
+                .peer_addr()
+                .map_err(|e| format!("peer addr after browser resolve: {e}"))?
+                .port();
+            drop(stream);
+            Ok(port)
+        }
+        Ok(Err(e)) => Err(format!("SQL Browser resolve failed: {e}")),
+        Err(_) => Err(format!(
+            "SQL Browser resolve timed out after {}ms",
+            BROWSER_RESOLVE_TIMEOUT.as_millis()
+        )),
+    }
+}
+
+/// One-shot sqlcmd against the named instance to read the live TCP port.
+async fn resolve_port_via_sqlcmd(cfg: &MssqlConfig) -> Result<u16, String> {
+    let sql = "SET NOCOUNT ON; SELECT CAST(local_tcp_port AS nvarchar(16)) FROM sys.dm_exec_connections WHERE session_id = @@SPID;";
+    let stdout = run_sqlcmd(cfg, sql, &["-h", "-1", "-W"], Duration::from_secs(20)).await?;
+    for line in stdout.lines() {
+        let t = line.trim();
+        if t.is_empty() || is_rows_affected_line(t) {
+            continue;
+        }
+        if let Ok(port) = t.parse::<u16>() {
+            if port > 0 {
+                return Ok(port);
+            }
+        }
+    }
+    Err(format!(
+        "sqlcmd port discovery returned no TCP port (stdout={})",
+        stdout.trim()
+    ))
+}
+
+/// Rewrite `host\\INSTANCE` to `host,port` so Tiberius can use pooled TCP without SQL Browser.
+async fn effective_tcp_config(cfg: &MssqlConfig) -> Result<MssqlConfig, String> {
+    if cfg.parsed.instance.is_none() {
+        return Ok(cfg.clone());
+    }
+
+    if let Some(port) = cached_instance_port(cfg).await {
+        return Ok(with_direct_port(cfg, port));
+    }
+
+    // Prefer sqlcmd discovery when Browser is blocked (common on corporate networks).
+    let port = match resolve_port_via_sqlcmd(cfg).await {
+        Ok(port) => {
+            tracing::info!(
+                server = %cfg.server,
+                host = %cfg.parsed.host,
+                instance = ?cfg.parsed.instance,
+                port,
+                "mssql resolved named instance port via sqlcmd"
+            );
+            port
+        }
+        Err(sqlcmd_err) => match resolve_port_via_browser(cfg).await {
+            Ok(port) => {
+                tracing::info!(
+                    server = %cfg.server,
+                    host = %cfg.parsed.host,
+                    instance = ?cfg.parsed.instance,
+                    port,
+                    "mssql resolved named instance port via SQL Browser"
+                );
+                port
+            }
+            Err(browser_err) => {
+                return Err(format!(
+                    "named instance {} could not be resolved to a TCP port ({sqlcmd_err} | {browser_err})",
+                    cfg.server
+                ));
+            }
+        },
+    };
+
+    store_instance_port(cfg, port).await;
+    Ok(with_direct_port(cfg, port))
 }
 
 #[derive(Clone)]
@@ -453,15 +587,18 @@ async fn connect_one(
 }
 
 /// Try configured settings, then common local-SQL fallbacks (encrypt off / no SQL Browser).
+/// Callers should pass `effective_tcp_config` so named instances are already `host,port`.
 async fn connect_with_fallbacks(cfg: &MssqlConfig) -> Result<TiberiusClient, String> {
     let want_browser = cfg.parsed.instance.is_some();
     let mut errors = Vec::new();
 
     // Keep this short — failed TCP must not dominate request latency before sqlcmd fallback.
     let attempts: &[(bool, bool, &str)] = if want_browser {
+        // Last-resort path if port resolution was skipped; prefer Browser then a useless
+        // default-port attempt is avoided — only Browser (+ encrypt off + Browser).
         &[
             (cfg.encrypt, true, "configured+browser"),
-            (false, false, "encrypt=off+port"),
+            (false, true, "encrypt=off+browser"),
         ]
     } else {
         &[
@@ -787,15 +924,50 @@ async fn run_query_sqlcmd(cfg: &MssqlConfig, query: &str) -> Result<Vec<serde_js
     Ok(parse_tsv_rows(&stdout))
 }
 
+async fn run_query_tiberius_resolved(
+    named_cfg: &MssqlConfig,
+    query: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    let tcp_cfg = effective_tcp_config(named_cfg).await?;
+    match run_query_tiberius(&tcp_cfg, query).await {
+        Ok(rows) => Ok(rows),
+        Err(e) => {
+            // Dynamic instance ports move after SQL restart — rediscover once.
+            if named_cfg.parsed.instance.is_some() {
+                invalidate_instance_port(named_cfg).await;
+                evict_pool(&tcp_cfg).await;
+                let tcp_cfg = effective_tcp_config(named_cfg).await?;
+                return run_query_tiberius(&tcp_cfg, query).await;
+            }
+            Err(e)
+        }
+    }
+}
+
 /// Prefer pooled Tiberius when it works; otherwise use sqlcmd and remember that choice.
 async fn run_query(cfg: &MssqlConfig, query: &str) -> Result<Vec<serde_json::Value>, String> {
-    match get_transport_pref(cfg).await {
+    // Resolve named instances to host,port before transport preference so we don't
+    // sticky-fallback to sqlcmd merely because SQL Browser UDP is blocked.
+    let tcp_cfg = match effective_tcp_config(cfg).await {
+        Ok(c) => c,
+        Err(resolve_err) => {
+            tracing::warn!(
+                error = %resolve_err,
+                server = %cfg.server,
+                "mssql named-instance TCP resolve failed; using sqlcmd"
+            );
+            set_transport_pref(cfg, TransportPref::Sqlcmd).await;
+            return run_query_sqlcmd(cfg, query).await;
+        }
+    };
+
+    match get_transport_pref(&tcp_cfg).await {
         TransportPref::Sqlcmd => return run_query_sqlcmd(cfg, query).await,
         TransportPref::Tiberius => {
-            return match run_query_tiberius(cfg, query).await {
+            return match run_query_tiberius_resolved(cfg, query).await {
                 Ok(rows) => Ok(rows),
                 Err(e) => {
-                    set_transport_pref(cfg, TransportPref::Unknown).await;
+                    set_transport_pref(&tcp_cfg, TransportPref::Unknown).await;
                     Err(e)
                 }
             };
@@ -803,9 +975,9 @@ async fn run_query(cfg: &MssqlConfig, query: &str) -> Result<Vec<serde_json::Val
         TransportPref::Unknown => {}
     }
 
-    match run_query_tiberius(cfg, query).await {
+    match run_query_tiberius_resolved(cfg, query).await {
         Ok(rows) => {
-            set_transport_pref(cfg, TransportPref::Tiberius).await;
+            set_transport_pref(&tcp_cfg, TransportPref::Tiberius).await;
             Ok(rows)
         }
         Err(tiberius_err) => {
@@ -813,7 +985,7 @@ async fn run_query(cfg: &MssqlConfig, query: &str) -> Result<Vec<serde_json::Val
                 error = %tiberius_err,
                 "mssql Tiberius unavailable; using sqlcmd for this server"
             );
-            set_transport_pref(cfg, TransportPref::Sqlcmd).await;
+            set_transport_pref(&tcp_cfg, TransportPref::Sqlcmd).await;
             run_query_sqlcmd(cfg, query)
                 .await
                 .map_err(|sqlcmd_err| format!("{tiberius_err} | sqlcmd fallback: {sqlcmd_err}"))
@@ -821,50 +993,85 @@ async fn run_query(cfg: &MssqlConfig, query: &str) -> Result<Vec<serde_json::Val
     }
 }
 
+async fn run_non_query_tiberius(cfg: &MssqlConfig, sql: &str) -> Result<(), String> {
+    let tcp_cfg = effective_tcp_config(cfg).await?;
+    let pool = get_pool(&tcp_cfg).await?;
+    let mut client = match pool.get().await {
+        Ok(c) => c,
+        Err(e) => return Err(map_checkout_err(&tcp_cfg, e).await),
+    };
+    let stream = client
+        .simple_query(sql.to_string())
+        .await
+        .map_err(|e| format!("mssql query failed: {e}"))?;
+    let _ = stream
+        .into_results()
+        .await
+        .map_err(|e| format!("mssql result failed: {e}"))?;
+    Ok(())
+}
+
 async fn run_non_query(cfg: &MssqlConfig, query: &str) -> Result<(), String> {
     let sql = query.trim().trim_end_matches(';').trim();
     let sql = format!("SET NOCOUNT ON; {sql};");
 
-    let try_tiberius = async {
-        let pool = get_pool(cfg).await?;
-        let mut client = match pool.get().await {
-            Ok(c) => c,
-            Err(e) => return Err(map_checkout_err(cfg, e).await),
-        };
-        let stream = client
-            .simple_query(sql.clone())
-            .await
-            .map_err(|e| format!("mssql query failed: {e}"))?;
-        let _ = stream
-            .into_results()
-            .await
-            .map_err(|e| format!("mssql result failed: {e}"))?;
-        Ok::<(), String>(())
+    let tcp_cfg = match effective_tcp_config(cfg).await {
+        Ok(c) => c,
+        Err(resolve_err) => {
+            tracing::warn!(
+                error = %resolve_err,
+                server = %cfg.server,
+                "mssql named-instance TCP resolve failed; using sqlcmd"
+            );
+            set_transport_pref(cfg, TransportPref::Sqlcmd).await;
+            return run_sqlcmd(cfg, &sql, &[], Duration::from_secs(60))
+                .await
+                .map(|_| ());
+        }
     };
 
-    match get_transport_pref(cfg).await {
+    match get_transport_pref(&tcp_cfg).await {
         TransportPref::Sqlcmd => {
             return run_sqlcmd(cfg, &sql, &[], Duration::from_secs(60))
                 .await
                 .map(|_| ());
         }
-        TransportPref::Tiberius => {
-            return try_tiberius.await;
-        }
+        TransportPref::Tiberius => match run_non_query_tiberius(cfg, &sql).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if cfg.parsed.instance.is_some() {
+                    invalidate_instance_port(cfg).await;
+                    evict_pool(&tcp_cfg).await;
+                    if run_non_query_tiberius(cfg, &sql).await.is_ok() {
+                        return Ok(());
+                    }
+                }
+                set_transport_pref(&tcp_cfg, TransportPref::Unknown).await;
+                return Err(e);
+            }
+        },
         TransportPref::Unknown => {}
     }
 
-    match try_tiberius.await {
+    match run_non_query_tiberius(cfg, &sql).await {
         Ok(()) => {
-            set_transport_pref(cfg, TransportPref::Tiberius).await;
+            set_transport_pref(&tcp_cfg, TransportPref::Tiberius).await;
             Ok(())
         }
         Err(tiberius_err) => {
+            if cfg.parsed.instance.is_some() {
+                invalidate_instance_port(cfg).await;
+                evict_pool(&tcp_cfg).await;
+                if run_non_query_tiberius(cfg, &sql).await.is_ok() {
+                    set_transport_pref(&tcp_cfg, TransportPref::Tiberius).await;
+                    return Ok(());
+                }
+            }
             tracing::warn!(
                 error = %tiberius_err,
                 "mssql Tiberius unavailable; using sqlcmd for this server"
             );
-            set_transport_pref(cfg, TransportPref::Sqlcmd).await;
+            set_transport_pref(&tcp_cfg, TransportPref::Sqlcmd).await;
             run_sqlcmd(cfg, &sql, &[], Duration::from_secs(60))
                 .await
                 .map(|_| ())
@@ -896,10 +1103,11 @@ pub async fn test_mssql_connection(data: &serde_json::Value) -> MssqlTestResult 
         parsed: cfg.parsed.clone(),
     };
 
-    // Fast Tiberius probe (fails quickly when TCP isn't available).
+    // Fast Tiberius probe — resolve named instances to host,port first.
     let tiberius_ok = matches!(
         tokio::time::timeout(CONNECT_TIMEOUT, async {
-            let mut client = connect_with_fallbacks(&cfg).await?;
+            let tcp_cfg = effective_tcp_config(&cfg).await?;
+            let mut client = connect_with_fallbacks(&tcp_cfg).await?;
             let _ = client
                 .simple_query("SELECT 1")
                 .await
@@ -1275,6 +1483,31 @@ mod tests {
     }
 
     #[test]
+    fn with_direct_port_clears_instance() {
+        let cfg = resolve_from_maps(
+            &json!({}),
+            &json!({
+                "authentication": "windows",
+                "server": "jnbut-sql02\\i01",
+                "database": "WealthWebsite",
+                "encrypt": true,
+                "trustServerCertificate": true
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg.parsed.instance.as_deref(), Some("i01"));
+        let direct = with_direct_port(&cfg, 53569);
+        assert!(direct.parsed.instance.is_none());
+        assert_eq!(direct.parsed.port, 53569);
+        assert_eq!(direct.server, "jnbut-sql02,53569");
+        assert_eq!(
+            instance_key(&cfg).as_deref(),
+            Some("jnbut-sql02\\i01")
+        );
+    }
+
+    #[test]
     fn parse_server_localhost() {
         let p = parse_server("localhost");
         assert_eq!(p.host, "localhost");
@@ -1301,5 +1534,44 @@ mod tests {
             }
             _ => panic!("expected sql auth"),
         }
+    }
+
+    /// Live smoke: named-instance resolve + pooled Tiberius (not sqlcmd).
+    /// `cargo test -p botflow-integrations named_instance_tiberius_pool_smoke -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn named_instance_tiberius_pool_smoke() {
+        let cfg = resolve_from_maps(
+            &json!({}),
+            &json!({
+                "authentication": "windows",
+                "server": "jnbut-sql02\\i01",
+                "database": "WealthWebsite",
+                "encrypt": true,
+                "trustServerCertificate": true
+            }),
+            None,
+        )
+        .expect("config");
+        let q = "SELECT Id FROM Faq WHERE Company = N'Wealth'";
+        let t0 = std::time::Instant::now();
+        let rows = run_query(&cfg, q).await.expect("cold query");
+        let cold = t0.elapsed();
+        assert!(!rows.is_empty());
+        let t1 = std::time::Instant::now();
+        let rows2 = run_query(&cfg, q).await.expect("warm query");
+        let warm = t1.elapsed();
+        assert_eq!(rows.len(), rows2.len());
+        assert!(
+            warm.as_millis() < 120,
+            "warm query too slow ({}ms) — likely still on sqlcmd",
+            warm.as_millis()
+        );
+        eprintln!(
+            "cold={}ms warm={}ms rows={}",
+            cold.as_millis(),
+            warm.as_millis(),
+            rows.len()
+        );
     }
 }

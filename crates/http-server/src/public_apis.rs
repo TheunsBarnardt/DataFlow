@@ -128,17 +128,94 @@ fn path_params_from_template(path: &str) -> Vec<Value> {
     out
 }
 
-pub fn build_openapi_document(project: &Value, endpoints: &[Value]) -> Value {
-    let mut paths = Map::new();
+fn endpoint_needs_bearer(ep: &Value) -> bool {
+    matches!(
+        ep.get("auth").and_then(|a| a.as_str()).unwrap_or("none"),
+        "jwt" | "headerBearer"
+    )
+}
+
+fn endpoint_needs_api_key(ep: &Value) -> bool {
+    ep.get("auth").and_then(|a| a.as_str()) == Some("apiKey")
+}
+
+fn docs_security_scheme_flags(project: &Value, all_endpoints: &[Value]) -> (bool, bool, String) {
     let auth = project.get("auth").cloned().unwrap_or(json!({}));
-    let use_jwt = auth.get("mode").and_then(|m| m.as_str()) == Some("jwt");
-    let use_api_key = endpoints
-        .iter()
-        .any(|e| e.get("auth").and_then(|a| a.as_str()) == Some("apiKey"));
     let scheme_name = auth
         .get("schemeName")
         .and_then(|s| s.as_str())
-        .unwrap_or("Bearer");
+        .unwrap_or("Bearer")
+        .to_string();
+    let project_jwt = auth.get("mode").and_then(|m| m.as_str()) == Some("jwt");
+    let use_bearer = project_jwt || all_endpoints.iter().any(endpoint_needs_bearer);
+    let use_api_key = all_endpoints.iter().any(endpoint_needs_api_key);
+    (use_bearer, use_api_key, scheme_name)
+}
+
+/// Ensure Authorize stays available even when protected ops are filtered out of the paths.
+fn apply_docs_security_schemes(doc: &mut Value, project: &Value, all_endpoints: &[Value]) {
+    let (use_bearer, use_api_key, scheme_name) =
+        docs_security_scheme_flags(project, all_endpoints);
+    if !use_bearer && !use_api_key {
+        return;
+    }
+    let components = doc
+        .as_object_mut()
+        .and_then(|o| o.get_mut("components"))
+        .and_then(|c| c.as_object_mut());
+    let Some(components) = components else {
+        return;
+    };
+    let schemes = components
+        .entry("securitySchemes".to_string())
+        .or_insert_with(|| json!({}))
+        .as_object_mut();
+    let Some(schemes) = schemes else {
+        return;
+    };
+    if use_bearer {
+        schemes.entry(scheme_name.clone()).or_insert_with(|| {
+            json!({
+                "type": "http",
+                "scheme": "bearer",
+                "bearerFormat": "JWT",
+                "description": "Paste a BotFlow session JWT (Profile → Session JWT) or API key.",
+            })
+        });
+    }
+    if use_api_key {
+        schemes
+            .entry("ApiKey".to_string())
+            .or_insert_with(|| {
+                json!({
+                    "type": "apiKey",
+                    "in": "header",
+                    "name": "X-Api-Key",
+                    "description": "API key required (X-Api-Key header).",
+                })
+            });
+    }
+    if use_bearer {
+        if let Some(obj) = doc.as_object_mut() {
+            if obj
+                .get("security")
+                .and_then(|s| s.as_array())
+                .map(|a| a.is_empty())
+                .unwrap_or(true)
+            {
+                obj.insert(
+                    "security".into(),
+                    json!([{ scheme_name.as_str(): [] }]),
+                );
+            }
+        }
+    }
+}
+
+pub fn build_openapi_document(project: &Value, endpoints: &[Value]) -> Value {
+    let mut paths = Map::new();
+    let (use_bearer, use_api_key, scheme_name) =
+        docs_security_scheme_flags(project, endpoints);
 
     for ep in endpoints {
         let path = normalize_path(&json_str(ep, "path"));
@@ -209,7 +286,7 @@ pub fn build_openapi_document(project: &Value, endpoints: &[Value]) -> Value {
         let ep_auth = ep.get("auth").and_then(|a| a.as_str()).unwrap_or("none");
         op["security"] = match ep_auth {
             "apiKey" => json!([{ "ApiKey": [] }]),
-            "jwt" | "headerBearer" => json!([{ scheme_name: [] }]),
+            "jwt" | "headerBearer" => json!([{ scheme_name.as_str(): [] }]),
             _ => json!([]),
         };
 
@@ -227,15 +304,16 @@ pub fn build_openapi_document(project: &Value, endpoints: &[Value]) -> Value {
     schemas.remove("__seedVersion");
 
     let mut components = json!({ "schemas": schemas });
-    if use_jwt || use_api_key {
+    if use_bearer || use_api_key {
         let mut schemes = Map::new();
-        if use_jwt {
+        if use_bearer {
             schemes.insert(
-                scheme_name.into(),
+                scheme_name.clone(),
                 json!({
                     "type": "http",
                     "scheme": "bearer",
                     "bearerFormat": "JWT",
+                    "description": "Paste a BotFlow session JWT (Profile → Session JWT) or API key.",
                 }),
             );
         }
@@ -258,8 +336,8 @@ pub fn build_openapi_document(project: &Value, endpoints: &[Value]) -> Value {
     if version.is_empty() {
         version = "v1".into();
     }
-    let security = if use_jwt {
-        json!([{ scheme_name: [] }])
+    let security = if use_bearer {
+        json!([{ scheme_name.as_str(): [] }])
     } else {
         json!([])
     };
@@ -300,19 +378,26 @@ fn swagger_ui_html(spec_url: &str, title: &str) -> String {
   </style>
 </head>
 <body>
-  <div id="bf-auth-hint">Authorize with JWT (Bearer) or X-Api-Key. The OpenAPI document is filtered to endpoints your credentials may call.</div>
+  <div id="bf-auth-hint">Authorize with JWT (Bearer) or X-Api-Key — the operation list reloads to show endpoints your credentials may call.</div>
   <div id="swagger-ui"></div>
   <script src="https://unpkg.com/swagger-ui-dist@5.17.14/swagger-ui-bundle.js"></script>
   <script>
     (async function () {{
       const specUrl = {spec};
       const params = new URLSearchParams(location.search);
-      const token = params.get("token") || "";
-      const apiKey = params.get("api_key") || params.get("apiKey") || "";
-      const headers = {{}};
-      if (token) headers["Authorization"] = "Bearer " + token;
-      if (apiKey) headers["X-Api-Key"] = apiKey;
+      let token = params.get("token") || "";
+      let apiKey = params.get("api_key") || params.get("apiKey") || "";
       let lastReqStart = 0;
+      let reloadTimer = null;
+      let reloading = false;
+
+      function authHeaders() {{
+        const headers = {{}};
+        if (token) headers["Authorization"] = "Bearer " + token;
+        if (apiKey) headers["X-Api-Key"] = apiKey;
+        return headers;
+      }}
+
       function showExecTime(label) {{
         document.querySelectorAll(".opblock.is-open .responses-inner").forEach(function (inner) {{
           let badge = inner.querySelector(".bf-exec-time");
@@ -324,24 +409,103 @@ fn swagger_ui_html(spec_url: &str, title: &str) -> String {
           badge.innerHTML = "<strong>Execution time:</strong> " + label;
         }});
       }}
+
+      function bearerSchemeName(specDoc) {{
+        const schemes = (specDoc.components && specDoc.components.securitySchemes) || {{}};
+        return Object.keys(schemes).find(function (k) {{
+          const s = schemes[k];
+          return s && s.type === "http" && String(s.scheme || "").toLowerCase() === "bearer";
+        }}) || "Bearer";
+      }}
+
+      function readAuthFromUi() {{
+        try {{
+          const authorized = window.ui.getSystem().authSelectors.authorized();
+          const js = authorized && authorized.toJS ? authorized.toJS() : (authorized || {{}});
+          let nextToken = "";
+          let nextKey = "";
+          Object.keys(js).forEach(function (name) {{
+            const entry = js[name] || {{}};
+            const schema = entry.schema || {{}};
+            const value = entry.value || "";
+            if (!value) return;
+            if (schema.type === "http" && String(schema.scheme || "").toLowerCase() === "bearer") {{
+              nextToken = value;
+            }} else if (schema.type === "apiKey") {{
+              nextKey = value;
+            }} else if (String(name).toLowerCase() === "apikey") {{
+              nextKey = value;
+            }}
+          }});
+          token = nextToken || (params.get("token") || "");
+          apiKey = nextKey || (params.get("api_key") || params.get("apiKey") || "");
+        }} catch (_) {{}}
+      }}
+
+      async function fetchSpec() {{
+        const res = await fetch(specUrl, {{ headers: authHeaders(), cache: "no-store" }});
+        if (!res.ok) {{
+          throw new Error("HTTP " + res.status);
+        }}
+        return res.json();
+      }}
+
+      async function reloadFilteredSpec() {{
+        if (reloading || !window.ui) return;
+        reloading = true;
+        try {{
+          readAuthFromUi();
+          const specDoc = await fetchSpec();
+          window.ui.specActions.updateJsonSpec(specDoc);
+          const hint = document.getElementById("bf-auth-hint");
+          if (hint) {{
+            const n = Object.keys((specDoc.paths) || {{}}).length;
+            hint.textContent = token || apiKey
+              ? "Authorized — showing " + n + " path(s) your credentials may call. Logout to return to public endpoints."
+              : "Authorize with JWT (Bearer) or X-Api-Key — the operation list reloads to show endpoints your credentials may call.";
+          }}
+        }} catch (e) {{
+          const hint = document.getElementById("bf-auth-hint");
+          if (hint) {{
+            hint.textContent = "Authorized credentials could not reload OpenAPI (" + e + "). Check the JWT / API key and try again.";
+          }}
+        }} finally {{
+          reloading = false;
+        }}
+      }}
+
+      function scheduleReload() {{
+        if (reloadTimer) clearTimeout(reloadTimer);
+        reloadTimer = setTimeout(function () {{ reloadFilteredSpec(); }}, 50);
+      }}
+
+      function wireAuthReload() {{
+        try {{
+          const system = window.ui.getSystem();
+          const authorize = system.authActions.authorize;
+          const logout = system.authActions.logout;
+          system.authActions.authorize = function (payload) {{
+            const result = authorize(payload);
+            scheduleReload();
+            return result;
+          }};
+          system.authActions.logout = function (payload) {{
+            const result = logout(payload);
+            scheduleReload();
+            return result;
+          }};
+        }} catch (_) {{}}
+      }}
+
       let specDoc;
       try {{
-        const res = await fetch(specUrl, {{ headers }});
-        if (!res.ok) {{
-          document.getElementById("swagger-ui").textContent =
-            "Failed to load OpenAPI (" + res.status + "). Provide ?token= or ?api_key= with credentials that can access this API.";
-          return;
-        }}
-        specDoc = await res.json();
+        specDoc = await fetchSpec();
       }} catch (e) {{
-        document.getElementById("swagger-ui").textContent = "Failed to load OpenAPI: " + e;
+        document.getElementById("swagger-ui").textContent =
+          "Failed to load OpenAPI (" + e + "). Provide ?token= or ?api_key= with credentials that can access this API, or use Authorize after load.";
         return;
       }}
-      const schemes = (specDoc.components && specDoc.components.securitySchemes) || {{}};
-      const bearerName = Object.keys(schemes).find(function (k) {{
-        const s = schemes[k];
-        return s && s.type === "http" && String(s.scheme || "").toLowerCase() === "bearer";
-      }}) || "Bearer";
+      const bearerName = bearerSchemeName(specDoc);
       window.ui = SwaggerUIBundle({{
         spec: specDoc,
         dom_id: "#swagger-ui",
@@ -374,6 +538,9 @@ fn swagger_ui_html(spec_url: &str, title: &str) -> String {
             if (token) window.ui.preauthorizeApiKey(bearerName, token);
             if (apiKey) window.ui.preauthorizeApiKey("ApiKey", apiKey);
           }} catch (_) {{}}
+          wireAuthReload();
+          // PersistAuthorization / ?token= may already be set — refresh filtered ops once.
+          if (token || apiKey) scheduleReload();
         }}
       }});
     }})();
@@ -625,12 +792,13 @@ fn enforce_jwt_api_access(
 }
 
 /// Caller access used to filter OpenAPI/Swagger to allowed operations.
-struct DocsAccess {
-    /// Access document (`apiAccess` or API key metadata). `None` = anonymous.
-    access: Option<Value>,
-    /// When true, caller must have `api.invoke` (JWT users). API keys skip this.
-    require_api_invoke: bool,
-    permissions: Vec<String>,
+enum DocsAccess {
+    /// No credentials — only `auth: none` endpoints.
+    Anonymous,
+    /// Instance JWT principal (full auth context).
+    Jwt { ctx: Value },
+    /// Instance API key / API Integration client document.
+    ApiKey { key: Value },
 }
 
 fn jwt_permissions(ctx: &Value) -> Vec<String> {
@@ -642,6 +810,14 @@ fn jwt_permissions(ctx: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+async fn docs_access_from_api_key(state: &HttpState, key: &str) -> Result<DocsAccess, Response> {
+    match botflow_storage::verify_instance_api_key(&state.app.db, key).await {
+        Ok(Some(verified)) => Ok(DocsAccess::ApiKey { key: verified }),
+        Ok(None) => Err(unauthorized()),
+        Err(_) => Err(unauthorized()),
+    }
 }
 
 /// Resolve JWT or API key from docs request headers / query. Invalid creds → 401.
@@ -678,50 +854,28 @@ async fn resolve_docs_access(
                     "sub": claims.sub,
                     "role": claims.role,
                     "permissions": [],
+                    "projectMappings": [],
                     "apiAccess": {}
                 })
             });
-            return Ok(DocsAccess {
-                access: Some(
-                    ctx.get("apiAccess")
-                        .cloned()
-                        .unwrap_or_else(|| json!({})),
-                ),
-                require_api_invoke: true,
-                permissions: jwt_permissions(&ctx),
-            });
+            return Ok(DocsAccess::Jwt { ctx });
         }
-        // Project-signed JWTs still need a BotFlow role context when possible.
-        // For docs filtering, only instance JWTs are accepted as Bearer identity.
+        // Accept API keys pasted into Swagger Bearer (same as MCP / dispatch).
+        if let Ok(access) = docs_access_from_api_key(state, &token).await {
+            return Ok(access);
+        }
         return Err(unauthorized());
     }
 
     if let Some(key) = api_key {
-        if let Ok(Some(verified)) =
-            botflow_storage::verify_instance_api_key(&state.app.db, &key).await
-        {
-            let meta = verified
-                .get("metadata")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            return Ok(DocsAccess {
-                access: Some(meta),
-                require_api_invoke: false,
-                permissions: vec![],
-            });
-        }
-        return Err(unauthorized());
+        return docs_access_from_api_key(state, &key).await;
     }
 
-    Ok(DocsAccess {
-        access: None,
-        require_api_invoke: false,
-        permissions: vec![],
-    })
+    Ok(DocsAccess::Anonymous)
 }
 
 /// Filter endpoints for OpenAPI: anonymous sees only `auth: none`; authenticated
-/// callers see endpoints their access allows.
+/// callers see endpoints their access allows (same rules as dispatch).
 fn filter_endpoints_for_docs(
     project: &Value,
     endpoints: &[Value],
@@ -736,29 +890,39 @@ fn filter_endpoints_for_docs(
             if ep_auth == "none" || ep_auth.is_empty() {
                 return true;
             }
-            let Some(access) = docs.access.as_ref() else {
-                return false;
-            };
-            if docs.require_api_invoke
-                && !botflow_storage::permissions_include_api_invoke(&docs.permissions)
-            {
-                return false;
-            }
             let method = json_str(ep, "method");
             let path = normalize_path(&json_str(ep, "path"));
             let eid = endpoint_doc_id(ep);
-            botflow_storage::api_access_allows(
-                access,
-                &pid,
-                &slug,
-                &method,
-                &path,
-                if eid.is_empty() {
-                    None
-                } else {
-                    Some(eid.as_str())
-                },
-            )
+            let eid_opt = if eid.is_empty() {
+                None
+            } else {
+                Some(eid.as_str())
+            };
+            let flow_id = ep
+                .get("workflowId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            match docs {
+                DocsAccess::Anonymous => false,
+                DocsAccess::Jwt { ctx } => {
+                    let perms = jwt_permissions(ctx);
+                    if !botflow_storage::permissions_include_api_invoke(&perms) {
+                        return false;
+                    }
+                    botflow_storage::auth_context_allows(
+                        ctx,
+                        &pid,
+                        &slug,
+                        &method,
+                        &path,
+                        eid_opt,
+                        flow_id,
+                    )
+                }
+                DocsAccess::ApiKey { key } => botflow_storage::instance_api_key_allows(
+                    key, &pid, &slug, &method, &path, eid_opt,
+                ),
+            }
         })
         .cloned()
         .collect()
@@ -932,7 +1096,10 @@ async fn openapi_json(
         .await
         .unwrap_or_default();
     let filtered = filter_endpoints_for_docs(&project, &endpoints, &docs);
-    Json(build_openapi_document(&project, &filtered)).into_response()
+    let mut doc = build_openapi_document(&project, &filtered);
+    // Keep Authorize schemes even when protected paths are filtered out.
+    apply_docs_security_schemes(&mut doc, &project, &endpoints);
+    Json(doc).into_response()
 }
 
 async fn swagger_ui(
