@@ -17,7 +17,7 @@ macro_rules! trigger {
                     description: $desc.into(),
                     version: 1,
                     is_trigger: true,
-                    runtime_ready: false,
+                    runtime_ready: true,
                     inputs: vec![],
                     outputs: vec![PortDef {
                         id: "main".into(),
@@ -111,12 +111,6 @@ trigger!(
     "Start when another workflow signals this one"
 );
 trigger!(
-    N8nTrigger,
-    "n8nTrigger",
-    "n8n Trigger",
-    "Start from an n8n workflow event"
-);
-trigger!(
     IntervalTrigger,
     "interval",
     "Interval",
@@ -167,7 +161,6 @@ pub fn register(registry: &mut NodeRegistry) {
     registry.register(Arc::new(EmailTriggerImap));
     registry.register(Arc::new(ExecuteWorkflowTrigger));
     registry.register(Arc::new(WorkflowTrigger));
-    registry.register(Arc::new(N8nTrigger));
     registry.register(Arc::new(IntervalTrigger));
     registry.register(Arc::new(ActivationTrigger));
     registry.register(Arc::new(SimulateTrigger));

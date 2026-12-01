@@ -12,7 +12,7 @@ pub fn NodeGlyph(ty: String, class: Option<String>) -> Element {
         "schedule" | "interval" | "dateTime" | "timeSaved" => rsx! {
             SvgIcon { class: cls, d: "M12 6v6l4 2M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z" }
         },
-        "webhook" | "httpRequest" | "n8nApi" => rsx! {
+        "webhook" | "httpRequest" => rsx! {
             SvgIcon { class: cls, d: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" }
         },
         "apiEndpoint" | "mcpServerTrigger" | "mcpCall" | "server" => rsx! {
@@ -103,7 +103,7 @@ pub fn NodeGlyph(ty: String, class: Option<String>) -> Element {
         "webhookRespond" | "apiRespond" => rsx! {
             SvgIcon { class: cls, d: "m22 2-7 20-4-9-9-4Z M22 2 11 13" }
         },
-        "n8nTrigger" | "activationTrigger" => rsx! {
+        "activationTrigger" => rsx! {
             SvgIcon { class: cls, d: "M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z" }
         },
         "icalendar" => rsx! {

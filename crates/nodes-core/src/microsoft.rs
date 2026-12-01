@@ -3,7 +3,15 @@ use botflow_node_api::{
     ExecutionContext, NodeError, NodeExecutor, NodeMetadata, NodeRegistry, NodeResult, PortDef,
 };
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .expect("reqwest client")
+});
 
 fn meta(ty: &str, name: &str, description: &str) -> NodeMetadata {
     NodeMetadata {
@@ -13,7 +21,10 @@ fn meta(ty: &str, name: &str, description: &str) -> NodeMetadata {
         description: description.into(),
         version: 1,
         is_trigger: false,
-        runtime_ready: matches!(ty, "outlook" | "microsoftGraph" | "dynamics"),
+        runtime_ready: matches!(
+            ty,
+            "outlook" | "microsoftGraph" | "dynamics" | "excelOnline" | "sharepoint"
+        ),
         inputs: vec![PortDef {
             id: "main".into(),
             name: "Main".into(),
@@ -63,7 +74,7 @@ async fn graph_get(token: &str, path: &str) -> Result<serde_json::Value, NodeErr
     } else {
         format!("https://graph.microsoft.com/v1.0{}", path)
     };
-    let resp = reqwest::Client::new()
+    let resp = HTTP
         .get(&url)
         .bearer_auth(token)
         .send()
@@ -193,31 +204,49 @@ pub struct ExcelOnlineNode;
 #[async_trait]
 impl NodeExecutor for ExcelOnlineNode {
     fn metadata(&self) -> NodeMetadata {
-        let mut m = meta(
+        meta(
             "excelOnline",
             "Excel Online",
             "Work with Excel workbooks in OneDrive or SharePoint",
-        );
-        m.runtime_ready = false;
-        m
+        )
     }
     async fn execute(&self, ctx: ExecutionContext) -> Result<NodeResult, NodeError> {
-        let token = graph_token(&ctx).unwrap_or_default();
-        let path = ctx
+        let token = graph_token(&ctx)?;
+        let op = ctx
             .node
             .parameters
-            .get("path")
+            .get("operation")
             .and_then(|v| v.as_str())
-            .unwrap_or("/me/drive/root/children");
-        if token.is_empty() {
-            return Ok(NodeResult::single(vec![json!({
-                "error": "credentialId or MS_GRAPH_TOKEN required",
-                "stub": true,
-            })]));
+            .unwrap_or("listChildren");
+        let workbook_id = ctx
+            .node
+            .parameters
+            .get("workbookId")
+            .or_else(|| ctx.node.parameters.get("itemId"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let path = match op {
+            "usedRange" if !workbook_id.is_empty() => format!(
+                "/me/drive/items/{workbook_id}/workbook/worksheets/Sheet1/usedRange"
+            ),
+            "worksheet" if !workbook_id.is_empty() => {
+                format!("/me/drive/items/{workbook_id}/workbook/worksheets")
+            }
+            _ => ctx
+                .node
+                .parameters
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("/me/drive/root/children")
+                .to_string(),
+        };
+        let body = graph_get(&token, &path).await?;
+        if let Some(arr) = body.get("value").and_then(|v| v.as_array()) {
+            return Ok(NodeResult::single(arr.clone()));
         }
-        let body = graph_get(&token, path)
-            .await
-            .unwrap_or_else(|e| json!({ "error": e.to_string() }));
+        if let Some(values) = body.get("values").cloned() {
+            return Ok(NodeResult::single(vec![json!({ "values": values, "raw": body })]));
+        }
         Ok(NodeResult::single(vec![body]))
     }
 }
@@ -226,36 +255,42 @@ pub struct SharepointNode;
 #[async_trait]
 impl NodeExecutor for SharepointNode {
     fn metadata(&self) -> NodeMetadata {
-        let mut m = meta(
+        meta(
             "sharepoint",
             "SharePoint",
             "Access SharePoint sites, lists, and files",
-        );
-        m.runtime_ready = false;
-        m
+        )
     }
     async fn execute(&self, ctx: ExecutionContext) -> Result<NodeResult, NodeError> {
-        let token = graph_token(&ctx).unwrap_or_default();
+        let token = graph_token(&ctx)?;
         let site = ctx
             .node
             .parameters
             .get("siteId")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let path = if site.is_empty() {
-            "/sites?search=*".to_string()
+        let list_id = ctx
+            .node
+            .parameters
+            .get("listId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let path = if !site.is_empty() && !list_id.is_empty() {
+            format!("/sites/{site}/lists/{list_id}/items?expand=fields")
+        } else if !site.is_empty() {
+            format!("/sites/{site}/lists")
         } else {
-            format!("/sites/{site}")
+            ctx.node
+                .parameters
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("/sites?search=*")
+                .to_string()
         };
-        if token.is_empty() {
-            return Ok(NodeResult::single(vec![json!({
-                "error": "credentialId or MS_GRAPH_TOKEN required",
-                "stub": true,
-            })]));
+        let body = graph_get(&token, &path).await?;
+        if let Some(arr) = body.get("value").and_then(|v| v.as_array()) {
+            return Ok(NodeResult::single(arr.clone()));
         }
-        let body = graph_get(&token, &path)
-            .await
-            .unwrap_or_else(|e| json!({ "error": e.to_string() }));
         Ok(NodeResult::single(vec![body]))
     }
 }

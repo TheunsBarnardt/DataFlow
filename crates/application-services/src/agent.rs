@@ -603,7 +603,7 @@ Rules:
 - Use tools to inspect and update the workflow. Prefer get_workflow before changing.
 - Workflow JSON uses camelCase. Each node needs: id, type, name, position {{x,y}}, parameters.
 - Edges need: id, source, target (node ids). Graph must be acyclic. Prefer a single trigger.
-- Use ONLY runtime-ready types from list_node_types (default). Never invent types or rely on stubs (outlookTrigger, mcpCall, ftp, …).
+- Use ONLY runtime-ready types from list_node_types (default). Never invent types or rely on stubs.
 - Minimal runtime AI: do NOT add llm / aiTransform unless the user needs summarization, free-text classification, or drafting. Prefer set / if / filter / httpRequest / outlook / sendEmail for structured work.
 - Hero pattern "summarize my mail": schedule → outlook (listMessages, unreadOnly) → llm (prompt over subjects/bodies) → sendEmail.
 - Contrast "forward/filter mail": schedule → outlook → if → httpRequest or sendEmail — NO llm node.

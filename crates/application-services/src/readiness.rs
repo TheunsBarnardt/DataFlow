@@ -54,7 +54,7 @@ pub fn assess_workflow_readiness(wf: &WorkflowDoc) -> WorkflowReadiness {
             ai_nodes.push(format!("{} ({})", node.name, ty));
             if ty == "aiTransform" {
                 warnings.push(format!(
-                    "Node '{}' uses stub aiTransform — prefer llm only when summarization/classification is required",
+                    "Node '{}' uses aiTransform — prefer llm when a simple generative call is enough",
                     node.name
                 ));
             }

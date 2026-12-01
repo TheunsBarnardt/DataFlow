@@ -1015,6 +1015,7 @@ impl NodeExecutor for MssqlNode {
             .get("query")
             .and_then(|v| v.as_str())
             .ok_or_else(|| NodeError::Config("query is required".into()))?;
+        enforce_mcp_sql_policy(&ctx, query)?;
         let cfg = resolve_config(&ctx)?;
 
         let lower = query.trim().to_lowercase();
@@ -1047,9 +1048,216 @@ impl NodeExecutor for MssqlNode {
     }
 }
 
+/// Reject MCP/AI runs that try to override authored SQL via input items.
+pub fn enforce_mcp_sql_policy(ctx: &ExecutionContext, authored_query: &str) -> Result<(), NodeError> {
+    if ctx.run_trigger != "mcp" && ctx.run_trigger != "api" {
+        return Ok(());
+    }
+    for item in &ctx.input_items {
+        if let Some(q) = item.get("query").and_then(|v| v.as_str()) {
+            if q.trim() != authored_query.trim() {
+                return Err(NodeError::msg(
+                    "MCP/API runs cannot override pure SQL node query text; use stored-procedure nodes with typed parameters",
+                ));
+            }
+        }
+        if item.get("sql").is_some() || item.get("rawSql").is_some() {
+            return Err(NodeError::msg(
+                "MCP/API runs cannot supply raw SQL overrides on pure SQL nodes",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_proc_name(name: &str) -> Result<String, NodeError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(NodeError::Config("procedure is required".into()));
+    }
+    // Allow schema.proc and [schema].[proc] style — reject injection characters.
+    if name.contains(';')
+        || name.contains("--")
+        || name.contains("/*")
+        || name.contains('\'')
+        || name.contains('"')
+    {
+        return Err(NodeError::Config("invalid procedure name".into()));
+    }
+    let bare = name.replace(['[', ']'], "");
+    if !bare
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '@' || c == '#')
+    {
+        return Err(NodeError::Config("invalid procedure name".into()));
+    }
+    Ok(name.to_string())
+}
+
+fn build_mssql_exec_sql(procedure: &str, params: &serde_json::Value) -> Result<String, NodeError> {
+    let procedure = validate_proc_name(procedure)?;
+    let mut parts = Vec::new();
+    if let Some(obj) = params.as_object() {
+        for (k, v) in obj {
+            let key = k.trim().trim_start_matches('@');
+            if key.is_empty()
+                || !key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Err(NodeError::Config(format!("invalid parameter name: {k}")));
+            }
+            let lit = match v {
+                serde_json::Value::Null => "NULL".to_string(),
+                serde_json::Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::String(s) => {
+                    format!("N'{}'", s.replace('\'', "''"))
+                }
+                other => {
+                    format!("N'{}'", other.to_string().replace('\'', "''"))
+                }
+            };
+            parts.push(format!("@{key}={lit}"));
+        }
+    } else if !params.is_null() {
+        return Err(NodeError::Config("parameters must be an object".into()));
+    }
+    if parts.is_empty() {
+        Ok(format!("EXEC {procedure}"))
+    } else {
+        Ok(format!("EXEC {procedure} {}", parts.join(", ")))
+    }
+}
+
+/// Call a named SQL Server stored procedure with typed parameters (no freeform SQL).
+pub struct MssqlStoredProcNode;
+
+#[async_trait]
+impl NodeExecutor for MssqlStoredProcNode {
+    fn metadata(&self) -> NodeMetadata {
+        NodeMetadata {
+            type_name: "mssqlStoredProc".into(),
+            display_name: "MSSQL Stored Procedure".into(),
+            category: "database".into(),
+            description: "Execute an approved SQL Server stored procedure with typed parameters (preferred for MCP/AI)".into(),
+            version: 1,
+            is_trigger: false,
+            runtime_ready: true,
+            inputs: vec![PortDef {
+                id: "main".into(),
+                name: "Main".into(),
+            }],
+            outputs: vec![PortDef {
+                id: "main".into(),
+                name: "Main".into(),
+            }],
+        }
+    }
+
+    async fn execute(&self, ctx: ExecutionContext) -> Result<NodeResult, NodeError> {
+        let procedure = ctx
+            .node
+            .parameters
+            .get("procedure")
+            .or_else(|| ctx.node.parameters.get("procedureName"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| NodeError::Config("procedure is required".into()))?;
+
+        // Merge node params with first input item params (values only — not procedure name from AI unless allowlisted).
+        let mut params = ctx
+            .node
+            .parameters
+            .get("parameters")
+            .cloned()
+            .unwrap_or(json!({}));
+        if let Some(item) = ctx.input_items.first() {
+            if let Some(obj) = item.get("parameters").and_then(|v| v.as_object()) {
+                if let Some(base) = params.as_object_mut() {
+                    for (k, v) in obj {
+                        base.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            // Under MCP, never allow input to change procedure name.
+            if (ctx.run_trigger == "mcp" || ctx.run_trigger == "api")
+                && item.get("procedure").is_some()
+            {
+                let incoming = item.get("procedure").and_then(|v| v.as_str()).unwrap_or("");
+                if incoming != procedure {
+                    return Err(NodeError::msg(
+                        "MCP/API runs cannot override stored procedure name",
+                    ));
+                }
+            }
+        }
+
+        let sql = build_mssql_exec_sql(procedure, &params)?;
+        let cfg = resolve_config(&ctx)?;
+        let work = async {
+            let mut out = run_query(&cfg, &sql).await?;
+            if out.is_empty() {
+                out.push(json!({ "ok": true, "procedure": procedure, "rowCount": 0 }));
+            }
+            Ok::<_, String>(NodeResult::single(out))
+        };
+        match tokio::time::timeout(ctx.timeout, work).await {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(e)) => Err(NodeError::msg(e)),
+            Err(_) => Err(NodeError::msg(format!(
+                "mssqlStoredProc timed out after {}s",
+                ctx.timeout.as_secs()
+            ))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_blocks_query_override() {
+        let ctx = ExecutionContext {
+            run_id: "r".into(),
+            workflow_id: "w".into(),
+            trace_id: "t".into(),
+            node: botflow_workflow_model::WorkflowNode {
+                id: "n1".into(),
+                name: "sql".into(),
+                node_type: "mssql".into(),
+                parameters: json!({ "query": "SELECT 1" }),
+                position: botflow_workflow_model::Position { x: 0.0, y: 0.0 },
+                settings: None,
+            },
+            input_items: vec![json!({ "query": "DELETE FROM t" })],
+            cancel: tokio_util::sync::CancellationToken::new(),
+            timeout: Duration::from_secs(5),
+            credentials: std::sync::Arc::new(Default::default()),
+            variables: Default::default(),
+            services: None,
+            subworkflow_depth: 0,
+            run_trigger: "mcp".into(),
+        };
+        assert!(enforce_mcp_sql_policy(&ctx, "SELECT 1").is_err());
+    }
+
+    #[test]
+    fn build_exec_sql_params() {
+        let sql = build_mssql_exec_sql(
+            "ai.SearchClients",
+            &json!({ "SearchText": "Ann", "PageSize": 10 }),
+        )
+        .unwrap();
+        assert!(sql.starts_with("EXEC ai.SearchClients"));
+        assert!(sql.contains("@SearchText=N'Ann'"));
+        assert!(sql.contains("@PageSize=10"));
+    }
+
+    #[test]
+    fn reject_bad_proc_name() {
+        assert!(validate_proc_name("ai.Search; DROP").is_err());
+    }
 
     #[test]
     fn parse_server_host_port() {

@@ -8,6 +8,14 @@ use botflow_node_api::{
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::sync::LazyLock;
+use std::time::Duration;
+
+static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .expect("reqwest client")
+});
 
 static ENTITY_FROM_FETCH: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)<entity\s+name=['"]([^'"]+)['"]"#).expect("regex"));
@@ -111,7 +119,7 @@ async fn fetch_client_credentials_token(
         ("scope", &format!("{scope}/.default")),
         ("grant_type", "client_credentials"),
     ];
-    let res = reqwest::Client::new()
+    let res = HTTP
         .post(format!(
             "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
         ))
@@ -344,13 +352,12 @@ async fn dataverse_fetch(
         )
     };
 
-    let client = reqwest::Client::new();
     let mut req = match method.to_ascii_uppercase().as_str() {
-        "POST" => client.post(&url),
-        "PATCH" => client.patch(&url),
-        "PUT" => client.put(&url),
-        "DELETE" => client.delete(&url),
-        _ => client.get(&url),
+        "POST" => HTTP.post(&url),
+        "PATCH" => HTTP.patch(&url),
+        "PUT" => HTTP.put(&url),
+        "DELETE" => HTTP.delete(&url),
+        _ => HTTP.get(&url),
     };
     req = req.bearer_auth(&auth.token);
     for (k, v) in ODATA_HEADERS {

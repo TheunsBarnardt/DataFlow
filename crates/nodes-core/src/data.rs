@@ -237,7 +237,43 @@ simple_node!(SummarizeNode, "summarize", "Summarize", "Compute count, sum, and a
 });
 
 simple_node!(ItemListsNode, "itemLists", "Item Lists", "Manipulate lists of items (pass-through helper)", |ctx: ExecutionContext| {
-    Ok(NodeResult::single(ctx.input_items))
+    let op = ctx
+        .node
+        .parameters
+        .get("operation")
+        .and_then(|v| v.as_str())
+        .unwrap_or("concatenate");
+    match op {
+        "unique" => {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for item in ctx.input_items {
+                let key = item.to_string();
+                if seen.insert(key) {
+                    out.push(item);
+                }
+            }
+            Ok(NodeResult::single(out))
+        }
+        "split" => {
+            let field_name = ctx
+                .node
+                .parameters
+                .get("field")
+                .and_then(|v| v.as_str())
+                .unwrap_or("items");
+            let mut out = Vec::new();
+            for item in ctx.input_items {
+                if let Some(arr) = field(&item, field_name).as_array() {
+                    out.extend(arr.clone());
+                } else {
+                    out.push(item);
+                }
+            }
+            Ok(NodeResult::single(out))
+        }
+        _ => Ok(NodeResult::single(vec![json!({ "items": ctx.input_items })])),
+    }
 });
 
 simple_node!(RenameKeysNode, "renameKeys", "Rename Keys", "Rename object keys on each item", |ctx: ExecutionContext| {
@@ -287,32 +323,95 @@ simple_node!(RemoveDuplicatesNode, "removeDuplicates", "Remove Duplicates", "Dro
 });
 
 simple_node!(CompareDatasetsNode, "compareDatasets", "Compare Datasets", "Compare two datasets and surface differences", |ctx: ExecutionContext| {
+    let key = ctx
+        .node
+        .parameters
+        .get("key")
+        .or_else(|| ctx.node.parameters.get("field"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("id");
+    let secondary = ctx
+        .node
+        .parameters
+        .get("compareWith")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let left = &ctx.input_items;
+    let right = if secondary.is_empty() {
+        // Split input in half when no compareWith provided
+        let mid = left.len() / 2;
+        left[mid..].to_vec()
+    } else {
+        secondary
+    };
+    let left_set: HashSet<String> = left.iter().map(|i| field(i, key).to_string()).collect();
+    let right_set: HashSet<String> = right.iter().map(|i| field(i, key).to_string()).collect();
+    let added: Vec<Value> = right
+        .iter()
+        .filter(|i| !left_set.contains(&field(i, key).to_string()))
+        .cloned()
+        .collect();
+    let removed: Vec<Value> = left
+        .iter()
+        .filter(|i| !right_set.contains(&field(i, key).to_string()))
+        .cloned()
+        .collect();
+    let common: Vec<Value> = left
+        .iter()
+        .filter(|i| right_set.contains(&field(i, key).to_string()))
+        .cloned()
+        .collect();
     Ok(NodeResult::single(vec![json!({
-        "items": ctx.input_items,
-        "note": "compareDatasets: pass-through with count",
-        "count": ctx.input_items.len(),
+        "added": added,
+        "removed": removed,
+        "common": common,
+        "key": key,
     })]))
 });
 
 simple_node!(CodeNode, "code", "Code", "Transform items with custom code or fixed JSON output", |ctx: ExecutionContext| {
-    // Sandboxed JS not enabled by default — return items or parameters.json
     if let Some(v) = ctx.node.parameters.get("jsonOutput") {
         return Ok(NodeResult::single(vec![v.clone()]));
     }
-    Ok(NodeResult::single(ctx.input_items))
-});
-
-simple_node!(AiTransformNode, "aiTransform", "AI Transform", "Transform items with an AI prompt", |ctx: ExecutionContext| {
-    let prompt = ctx
+    let code = ctx
         .node
         .parameters
-        .get("prompt")
+        .get("code")
+        .or_else(|| ctx.node.parameters.get("jsCode"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    if code.trim().is_empty() {
+        return Ok(NodeResult::single(ctx.input_items));
+    }
+    let mut engine = rhai::Engine::new();
+    engine.set_max_operations(100_000);
+    engine.set_max_expr_depths(32, 32);
+    let items_json = serde_json::to_string(&ctx.input_items).unwrap_or_else(|_| "[]".into());
+    let script = format!(
+        "let items = {items_json};\n{code}\nitems"
+    );
+    match engine.eval::<rhai::Dynamic>(&script) {
+        Ok(result) => {
+            let json_str = result.to_string();
+            if let Ok(v) = serde_json::from_str::<Value>(&json_str) {
+                return Ok(NodeResult::single(match v {
+                    Value::Array(a) => a,
+                    other => vec![other],
+                }));
+            }
+            // Rhai maps/arrays often stringify without valid JSON — wrap
+            Ok(NodeResult::single(vec![json!({ "result": json_str, "items": ctx.input_items })]))
+        }
+        Err(e) => Err(NodeError::msg(format!("code error: {e}"))),
+    }
+});
+
+// aiTransform real implementation is registered by botflow-integrations (overwrites this stub).
+simple_node!(AiTransformNode, "aiTransform", "AI Transform", "Transform items with an AI prompt", |ctx: ExecutionContext| {
     Ok(NodeResult::single(vec![json!({
-        "prompt": prompt,
         "items": ctx.input_items,
-        "stub": true,
+        "note": "aiTransform requires integrations registration",
     })]))
 });
 
@@ -398,11 +497,46 @@ simple_node!(MarkdownNode, "markdown", "Markdown", "Pass through Markdown and a 
     Ok(NodeResult::single(vec![json!({ "markdown": md, "html": format!("<pre>{}</pre>", md) })]))
 });
 
-simple_node!(TotpNode, "totp", "TOTP", "Generate or verify time-based one-time passwords", |_ctx: ExecutionContext| {
-    Ok(NodeResult::single(vec![json!({
-        "note": "Configure TOTP_SECRET; code generation uses HMAC-SHA1 time step",
-        "configured": std::env::var("TOTP_SECRET").is_ok(),
-    })]))
+simple_node!(TotpNode, "totp", "TOTP", "Generate or verify time-based one-time passwords", |ctx: ExecutionContext| {
+    let secret = ctx
+        .node
+        .parameters
+        .get("secret")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| std::env::var("TOTP_SECRET").ok())
+        .ok_or_else(|| NodeError::Config("secret or TOTP_SECRET required".into()))?;
+    let totp = totp_rs::TOTP::new(
+        totp_rs::Algorithm::SHA1,
+        6,
+        1,
+        30,
+        totp_rs::Secret::Encoded(secret)
+            .to_bytes()
+            .map_err(|e| NodeError::msg(e.to_string()))?,
+        None,
+        "BotFlow".into(),
+    )
+    .map_err(|e| NodeError::msg(e.to_string()))?;
+    let op = ctx
+        .node
+        .parameters
+        .get("operation")
+        .and_then(|v| v.as_str())
+        .unwrap_or("generate");
+    if op == "verify" {
+        let code = ctx
+            .node
+            .parameters
+            .get("code")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let ok = totp.check_current(code).unwrap_or(false);
+        Ok(NodeResult::single(vec![json!({ "valid": ok })]))
+    } else {
+        let code = totp.generate_current().map_err(|e| NodeError::msg(e.to_string()))?;
+        Ok(NodeResult::single(vec![json!({ "code": code })]))
+    }
 });
 
 simple_node!(TimeSavedNode, "timeSaved", "Track Time Saved", "Record estimated minutes saved by the workflow", |ctx: ExecutionContext| {
@@ -416,7 +550,26 @@ simple_node!(TimeSavedNode, "timeSaved", "Track Time Saved", "Record estimated m
 });
 
 simple_node!(DataTableNode, "dataTable", "Data Table", "Work with tabular rows as workflow items", |ctx: ExecutionContext| {
-    Ok(NodeResult::single(ctx.input_items))
+    let columns = ctx
+        .node
+        .parameters
+        .get("columns")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if columns.is_empty() {
+        return Ok(NodeResult::single(ctx.input_items));
+    }
+    let mut out = Vec::new();
+    for item in ctx.input_items {
+        let mut row = serde_json::Map::new();
+        for col in &columns {
+            let name = col.as_str().unwrap_or("");
+            row.insert(name.to_string(), field(&item, name));
+        }
+        out.push(Value::Object(row));
+    }
+    Ok(NodeResult::single(out))
 });
 
 simple_node!(ExecutionDataNode, "executionData", "Execution Data", "Expose run, workflow, and trace identifiers", |ctx: ExecutionContext| {
@@ -447,7 +600,35 @@ simple_node!(DebugHelperNode, "debugHelper", "Debug Helper", "Inspect node param
 });
 
 simple_node!(EvaluationNode, "evaluation", "Evaluation", "Mark or score items during evaluation runs", |ctx: ExecutionContext| {
-    Ok(NodeResult::single(ctx.input_items))
+    let score_field = ctx
+        .node
+        .parameters
+        .get("scoreField")
+        .and_then(|v| v.as_str())
+        .unwrap_or("score");
+    let default_score = ctx
+        .node
+        .parameters
+        .get("score")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.0);
+    let mut out = Vec::new();
+    for mut item in ctx.input_items {
+        if let Value::Object(ref mut m) = item {
+            m.entry(score_field.to_string())
+                .or_insert(json!(default_score));
+            m.insert("evaluated".into(), json!(true));
+        } else {
+            item = json!({
+                "value": item,
+                "score": default_score,
+                "evaluated": true,
+                "scoreField": score_field,
+            });
+        }
+        out.push(item);
+    }
+    Ok(NodeResult::single(out))
 });
 
 pub fn register(registry: &mut NodeRegistry) {

@@ -12,8 +12,22 @@ use axum::{
 use botflow_security::verify_hs256_jwt;
 use botflow_workflow_model::RunStatus;
 use serde_json::{json, Map, Value};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 use tracing::error;
+
+fn with_response_time(started: Instant, mut response: Response) -> Response {
+    let ms = started.elapsed().as_millis();
+    if let Ok(val) = HeaderValue::from_str(&format!("{ms}ms")) {
+        response.headers_mut().insert("x-response-time", val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&format!("botflow;dur={ms}")) {
+        response.headers_mut().insert("server-timing", val);
+    }
+    response
+}
 
 pub fn router() -> Router<HttpState> {
     Router::new()
@@ -277,7 +291,13 @@ fn swagger_ui_html(spec_url: &str, title: &str) -> String {
   <meta charset="UTF-8" />
   <title>{safe_title} — Swagger</title>
   <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.17.14/swagger-ui.css" />
-  <style>body{{margin:0}} .topbar{{display:none}} #bf-auth-hint{{padding:10px 16px;font:14px/1.4 system-ui,sans-serif;background:#fff8e6;border-bottom:1px solid #f0e0a0;color:#5c4b00}}</style>
+  <style>
+    body{{margin:0}}
+    .topbar{{display:none}}
+    #bf-auth-hint{{padding:10px 16px;font:14px/1.4 system-ui,sans-serif;background:#fff8e6;border-bottom:1px solid #f0e0a0;color:#5c4b00}}
+    .bf-exec-time{{margin:0 0 12px;padding:8px 12px;font:13px/1.4 system-ui,sans-serif;background:#eef6ff;border:1px solid #c5daf5;border-radius:4px;color:#1a3a5c}}
+    .bf-exec-time strong{{font-weight:600}}
+  </style>
 </head>
 <body>
   <div id="bf-auth-hint">Authorize with JWT (Bearer) or X-Api-Key. The OpenAPI document is filtered to endpoints your credentials may call.</div>
@@ -292,6 +312,18 @@ fn swagger_ui_html(spec_url: &str, title: &str) -> String {
       const headers = {{}};
       if (token) headers["Authorization"] = "Bearer " + token;
       if (apiKey) headers["X-Api-Key"] = apiKey;
+      let lastReqStart = 0;
+      function showExecTime(label) {{
+        document.querySelectorAll(".opblock.is-open .responses-inner").forEach(function (inner) {{
+          let badge = inner.querySelector(".bf-exec-time");
+          if (!badge) {{
+            badge = document.createElement("div");
+            badge.className = "bf-exec-time";
+            inner.insertBefore(badge, inner.firstChild);
+          }}
+          badge.innerHTML = "<strong>Execution time:</strong> " + label;
+        }});
+      }}
       let specDoc;
       try {{
         const res = await fetch(specUrl, {{ headers }});
@@ -318,6 +350,7 @@ fn swagger_ui_html(spec_url: &str, title: &str) -> String {
         presets: [SwaggerUIBundle.presets.apis],
         layout: "BaseLayout",
         requestInterceptor: function (req) {{
+          lastReqStart = performance.now();
           if (token && !req.headers.Authorization && !req.headers.authorization) {{
             req.headers.Authorization = "Bearer " + token;
           }}
@@ -325,6 +358,16 @@ fn swagger_ui_html(spec_url: &str, title: &str) -> String {
             req.headers["X-Api-Key"] = apiKey;
           }}
           return req;
+        }},
+        responseInterceptor: function (res) {{
+          const hdrs = res.headers || {{}};
+          const server = hdrs["x-response-time"] || hdrs["X-Response-Time"];
+          const clientMs = lastReqStart ? Math.round(performance.now() - lastReqStart) : null;
+          const label = server || (clientMs != null ? clientMs + "ms" : null);
+          if (label) {{
+            setTimeout(function () {{ showExecTime(label); }}, 0);
+          }}
+          return res;
         }},
         onComplete: function () {{
           try {{
@@ -922,19 +965,26 @@ async fn dispatch(
     Query(query): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Response {
+    let started = Instant::now();
     let rest = normalize_path(&rest);
     if rest == "openapi.json" || rest == "swagger" {
-        return (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response();
+        return with_response_time(
+            started,
+            (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response(),
+        );
     }
 
     let Some(resolved) = resolve_endpoint(&state, &slug, method.as_str(), &rest).await else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({
-                "message": format!("No endpoint {} /{} on API {}", method, rest, slug)
-            })),
-        )
-            .into_response();
+        return with_response_time(
+            started,
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "message": format!("No endpoint {} /{} on API {}", method, rest, slug)
+                })),
+            )
+                .into_response(),
+        );
     };
 
     let jwt = match authorize_endpoint(
@@ -948,7 +998,7 @@ async fn dispatch(
     .await
     {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return with_response_time(started, resp),
     };
 
     let mut query_obj = Map::new();
@@ -1006,11 +1056,14 @@ async fn dispatch(
                     error = %message,
                     "API endpoint run failed"
                 );
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "message": message })),
-                )
-                    .into_response();
+                return with_response_time(
+                    started,
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "message": message })),
+                    )
+                        .into_response(),
+                );
             }
 
             let (status, body, extra_headers) =
@@ -1027,7 +1080,7 @@ async fn dispatch(
                     }
                 }
             }
-            response
+            with_response_time(started, response)
         }
         Err(e) => {
             error!(
@@ -1037,11 +1090,14 @@ async fn dispatch(
                 error = %e,
                 "API endpoint handler error"
             );
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "message": e.to_string() })),
+            with_response_time(
+                started,
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "message": e.to_string() })),
+                )
+                    .into_response(),
             )
-                .into_response()
         }
     }
 }

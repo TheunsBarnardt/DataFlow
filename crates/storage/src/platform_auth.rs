@@ -52,8 +52,10 @@ pub fn default_permission_catalog() -> Value {
         { "id": "settings.manage", "label": "Manage settings, users & MCP Context preferences", "group": "studio" },
         { "id": "workflows.read", "label": "View workflows (Studio + MCP search/details)", "group": "studio" },
         { "id": "workflows.write", "label": "Create and edit workflows / API projects (Studio + MCP)", "group": "studio" },
-        { "id": "credentials.manage", "label": "Manage credentials", "group": "studio" },
+        { "id": "credentials.manage", "label": "Manage credentials (including MCP bind_credential)", "group": "studio" },
         { "id": "execute", "label": "Execute workflows (Studio + MCP when Available in MCP)", "group": "studio" },
+        { "id": "execute.sql", "label": "Execute MCP workflows that contain pure SQL nodes", "group": "studio" },
+        { "id": "execute.sql.write", "label": "Execute MCP workflows with mutating SQL", "group": "studio" },
         { "id": "api.invoke", "label": "Call API projects (HTTP + same rights via MCP clients)", "group": "api" },
         { "id": "companies.manage", "label": "Manage companies", "group": "auth" },
         { "id": "roles.manage", "label": "Manage roles & permissions", "group": "auth" },
@@ -73,7 +75,7 @@ fn default_role_docs() -> Vec<Document> {
             "permissions": [
                 "studio.access", "audit.view_all",
                 "settings.manage", "workflows.read", "workflows.write", "credentials.manage",
-                "execute", "api.invoke", "companies.manage", "roles.manage",
+                "execute", "execute.sql", "execute.sql.write", "api.invoke", "companies.manage", "roles.manage",
                 "identities.manage", "keys.manage", "bff.invoke"
             ],
             "createdAt": now(),
@@ -113,7 +115,7 @@ fn default_role_docs() -> Vec<Document> {
         doc! {
             "id": "mcp_consumer",
             "name": "MCP consumer",
-            "description": "Agent/API client for MCP: inherits read + execute + API invoke (no separate MCP grant).",
+            "description": "Agent/API client for MCP: read + execute + API invoke (no workflow write, no credential bind).",
             "builtin": true,
             "permissions": ["workflows.read", "execute", "api.invoke"],
             "createdAt": now(),

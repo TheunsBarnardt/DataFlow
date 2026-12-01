@@ -212,11 +212,14 @@ async fn poll_once(state: &AppState) -> Result<()> {
             "crons": fire_exprs,
             "firedAt": now.to_rfc3339(),
         });
-        match state.run_workflow(&sched.workflow_id, input).await {
-            Ok(run) => {
+        match state
+            .enqueue_or_run_workflow(&sched.workflow_id, input)
+            .await
+        {
+            Ok(result) => {
                 info!(
                     workflow_id = %sched.workflow_id,
-                    run_id = ?run.id,
+                    queued = result.get("queued").and_then(|v| v.as_bool()).unwrap_or(false),
                     "schedule fired workflow"
                 );
             }

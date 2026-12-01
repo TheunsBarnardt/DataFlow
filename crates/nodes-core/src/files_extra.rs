@@ -253,74 +253,517 @@ impl NodeExecutor for XmlNode {
     }
 }
 
-macro_rules! stub_file {
-    ($struct:ident, $ty:expr, $name:expr, $desc:expr) => {
-        pub struct $struct;
-        #[async_trait]
-        impl NodeExecutor for $struct {
-            fn metadata(&self) -> NodeMetadata {
-                meta($ty, $name, $desc)
+fn b64_encode(bytes: &[u8]) -> String {
+    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
+}
+
+fn b64_decode(s: &str) -> Result<Vec<u8>, NodeError> {
+    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s)
+        .map_err(|e| NodeError::msg(format!("base64 decode: {e}")))
+}
+
+fn binary_from_item(item: &serde_json::Value) -> Option<(Vec<u8>, String, String)> {
+    let bin = item.get("binary")?;
+    let data = bin.get("data").and_then(|v| v.as_str())?;
+    let bytes = b64_decode(data).ok()?;
+    let mime = bin
+        .get("mimeType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let name = bin
+        .get("fileName")
+        .and_then(|v| v.as_str())
+        .unwrap_or("file")
+        .to_string();
+    Some((bytes, mime, name))
+}
+
+pub struct ExcelNode;
+#[async_trait]
+impl NodeExecutor for ExcelNode {
+    fn metadata(&self) -> NodeMetadata {
+        meta("excel", "Excel File", "Read or write Excel spreadsheet files")
+    }
+    async fn execute(&self, ctx: ExecutionContext) -> Result<NodeResult, NodeError> {
+        let op = ctx
+            .node
+            .parameters
+            .get("operation")
+            .and_then(|v| v.as_str())
+            .unwrap_or("read");
+        let path = ctx
+            .node
+            .parameters
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| NodeError::Config("path required".into()))?;
+        let p = resolve(path)?;
+        match op {
+            "write" => {
+                let rows = ctx
+                    .node
+                    .parameters
+                    .get("rows")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_else(|| ctx.input_items.clone());
+                let mut workbook = rust_xlsxwriter::Workbook::new();
+                let worksheet = workbook.add_worksheet();
+                for (r, row) in rows.iter().enumerate() {
+                    if let Some(arr) = row.as_array() {
+                        for (c, cell) in arr.iter().enumerate() {
+                            let _ = worksheet.write_string(
+                                r as u32,
+                                c as u16,
+                                &cell.to_string().trim_matches('"').to_string(),
+                            );
+                        }
+                    } else if let Some(obj) = row.as_object() {
+                        for (c, (_k, cell)) in obj.iter().enumerate() {
+                            let _ = worksheet.write_string(
+                                r as u32,
+                                c as u16,
+                                &cell.to_string().trim_matches('"').to_string(),
+                            );
+                        }
+                    }
+                }
+                workbook
+                    .save(&p)
+                    .map_err(|e| NodeError::msg(e.to_string()))?;
+                Ok(NodeResult::single(vec![json!({ "path": path, "rows": rows.len() })]))
             }
-            async fn execute(&self, ctx: ExecutionContext) -> Result<NodeResult, NodeError> {
+            _ => {
+                let path_owned = p.clone();
+                let rows = tokio::task::spawn_blocking(move || {
+                    use calamine::{open_workbook_auto, Reader};
+                    let mut wb = open_workbook_auto(&path_owned).map_err(|e| e.to_string())?;
+                    let sheet = wb
+                        .sheet_names()
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| "no sheets".to_string())?;
+                    let range = wb
+                        .worksheet_range(&sheet)
+                        .map_err(|e| e.to_string())?;
+                    let mut out = Vec::new();
+                    for row in range.rows() {
+                        let cells: Vec<serde_json::Value> = row
+                            .iter()
+                            .map(|c| json!(c.to_string()))
+                            .collect();
+                        out.push(json!({ "row": cells }));
+                    }
+                    Ok::<_, String>(out)
+                })
+                .await
+                .map_err(|e| NodeError::msg(e.to_string()))?
+                .map_err(NodeError::msg)?;
+                Ok(NodeResult::single(rows))
+            }
+        }
+    }
+}
+
+pub struct ZipNode;
+#[async_trait]
+impl NodeExecutor for ZipNode {
+    fn metadata(&self) -> NodeMetadata {
+        meta("zip", "Zip", "Create or extract ZIP archives")
+    }
+    async fn execute(&self, ctx: ExecutionContext) -> Result<NodeResult, NodeError> {
+        let op = ctx
+            .node
+            .parameters
+            .get("operation")
+            .and_then(|v| v.as_str())
+            .unwrap_or("extract");
+        let path = ctx
+            .node
+            .parameters
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| NodeError::Config("path required".into()))?;
+        let p = resolve(path)?;
+        match op {
+            "create" => {
+                let sources = ctx
+                    .node
+                    .parameters
+                    .get("files")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let file = std::fs::File::create(&p).map_err(|e| NodeError::msg(e.to_string()))?;
+                let mut zip = zip::ZipWriter::new(file);
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                for src in sources {
+                    let rel = src.as_str().unwrap_or("");
+                    let full = resolve(rel)?;
+                    let name = full
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "file".into());
+                    let data = std::fs::read(&full).map_err(|e| NodeError::msg(e.to_string()))?;
+                    zip.start_file(&name, opts)
+                        .map_err(|e| NodeError::msg(e.to_string()))?;
+                    use std::io::Write;
+                    zip.write_all(&data)
+                        .map_err(|e| NodeError::msg(e.to_string()))?;
+                }
+                zip.finish().map_err(|e| NodeError::msg(e.to_string()))?;
+                Ok(NodeResult::single(vec![json!({ "path": path, "ok": true })]))
+            }
+            _ => {
+                let file = std::fs::File::open(&p).map_err(|e| NodeError::msg(e.to_string()))?;
+                let mut archive =
+                    zip::ZipArchive::new(file).map_err(|e| NodeError::msg(e.to_string()))?;
+                let dest = ctx
+                    .node
+                    .parameters
+                    .get("destination")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(".");
+                let dest_path = resolve(dest)?;
+                let mut names = Vec::new();
+                for i in 0..archive.len() {
+                    let mut entry = archive
+                        .by_index(i)
+                        .map_err(|e| NodeError::msg(e.to_string()))?;
+                    let name = entry.name().to_string();
+                    let out = dest_path.join(&name);
+                    if entry.is_dir() {
+                        std::fs::create_dir_all(&out).ok();
+                    } else {
+                        if let Some(parent) = out.parent() {
+                            std::fs::create_dir_all(parent).ok();
+                        }
+                        let mut outfile =
+                            std::fs::File::create(&out).map_err(|e| NodeError::msg(e.to_string()))?;
+                        std::io::copy(&mut entry, &mut outfile)
+                            .map_err(|e| NodeError::msg(e.to_string()))?;
+                    }
+                    names.push(json!({ "name": name }));
+                }
+                Ok(NodeResult::single(names))
+            }
+        }
+    }
+}
+
+pub struct CompressionNode;
+#[async_trait]
+impl NodeExecutor for CompressionNode {
+    fn metadata(&self) -> NodeMetadata {
+        meta(
+            "compression",
+            "Compression",
+            "Compress or decompress file data",
+        )
+    }
+    async fn execute(&self, ctx: ExecutionContext) -> Result<NodeResult, NodeError> {
+        use flate2::read::{GzDecoder, GzEncoder};
+        use flate2::Compression;
+        use std::io::Read;
+        let op = ctx
+            .node
+            .parameters
+            .get("operation")
+            .and_then(|v| v.as_str())
+            .unwrap_or("compress");
+        let item = ctx.input_items.first().cloned().unwrap_or(json!({}));
+        let (bytes, mime, name) = binary_from_item(&item).ok_or_else(|| {
+            NodeError::Config("input binary.data (base64) required".into())
+        })?;
+        let out_bytes = if op == "decompress" {
+            let mut d = GzDecoder::new(&bytes[..]);
+            let mut buf = Vec::new();
+            d.read_to_end(&mut buf)
+                .map_err(|e| NodeError::msg(e.to_string()))?;
+            buf
+        } else {
+            let mut e = GzEncoder::new(&bytes[..], Compression::default());
+            let mut buf = Vec::new();
+            e.read_to_end(&mut buf)
+                .map_err(|e| NodeError::msg(e.to_string()))?;
+            buf
+        };
+        Ok(NodeResult::single(vec![json!({
+            "binary": {
+                "data": b64_encode(&out_bytes),
+                "mimeType": mime,
+                "fileName": name,
+            }
+        })]))
+    }
+}
+
+pub struct ConvertToFileNode;
+#[async_trait]
+impl NodeExecutor for ConvertToFileNode {
+    fn metadata(&self) -> NodeMetadata {
+        meta(
+            "convertToFile",
+            "Convert to File",
+            "Convert item data into a downloadable file",
+        )
+    }
+    async fn execute(&self, ctx: ExecutionContext) -> Result<NodeResult, NodeError> {
+        let path = ctx
+            .node
+            .parameters
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("output.json");
+        let p = resolve(path)?;
+        let data = if let Some(s) = ctx.node.parameters.get("content").and_then(|v| v.as_str()) {
+            s.as_bytes().to_vec()
+        } else {
+            serde_json::to_vec_pretty(&ctx.input_items)
+                .map_err(|e| NodeError::msg(e.to_string()))?
+        };
+        if let Some(parent) = p.parent() {
+            tokio::fs::create_dir_all(parent).await.ok();
+        }
+        tokio::fs::write(&p, &data)
+            .await
+            .map_err(|e| NodeError::msg(e.to_string()))?;
+        Ok(NodeResult::single(vec![json!({
+            "path": path,
+            "binary": {
+                "data": b64_encode(&data),
+                "mimeType": "application/octet-stream",
+                "fileName": p.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+            }
+        })]))
+    }
+}
+
+pub struct ExtractFromFileNode;
+#[async_trait]
+impl NodeExecutor for ExtractFromFileNode {
+    fn metadata(&self) -> NodeMetadata {
+        meta(
+            "extractFromFile",
+            "Extract from File",
+            "Extract content and fields from a file",
+        )
+    }
+    async fn execute(&self, ctx: ExecutionContext) -> Result<NodeResult, NodeError> {
+        let path = ctx
+            .node
+            .parameters
+            .get("path")
+            .and_then(|v| v.as_str());
+        let bytes = if let Some(path) = path {
+            tokio::fs::read(resolve(path)?)
+                .await
+                .map_err(|e| NodeError::msg(e.to_string()))?
+        } else if let Some((b, _, _)) = ctx.input_items.first().and_then(binary_from_item) {
+            b
+        } else {
+            return Err(NodeError::Config("path or binary input required".into()));
+        };
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            return Ok(NodeResult::single(match v {
+                serde_json::Value::Array(a) => a,
+                other => vec![other],
+            }));
+        }
+        Ok(NodeResult::single(vec![json!({
+            "text": text,
+            "size": bytes.len(),
+            "binary": {
+                "data": b64_encode(&bytes),
+                "mimeType": "application/octet-stream",
+                "fileName": path.unwrap_or("file"),
+            }
+        })]))
+    }
+}
+
+pub struct ReadPdfNode;
+#[async_trait]
+impl NodeExecutor for ReadPdfNode {
+    fn metadata(&self) -> NodeMetadata {
+        meta("readPdf", "Read PDF", "Extract text and metadata from a PDF")
+    }
+    async fn execute(&self, ctx: ExecutionContext) -> Result<NodeResult, NodeError> {
+        let path = ctx
+            .node
+            .parameters
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| NodeError::Config("path required".into()))?;
+        let p = resolve(path)?;
+        let text = tokio::task::spawn_blocking(move || {
+            pdf_extract::extract_text(&p).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| NodeError::msg(e.to_string()))?
+        .map_err(NodeError::msg)?;
+        Ok(NodeResult::single(vec![json!({ "path": path, "text": text })]))
+    }
+}
+
+pub struct MoveBinaryDataNode;
+#[async_trait]
+impl NodeExecutor for MoveBinaryDataNode {
+    fn metadata(&self) -> NodeMetadata {
+        meta(
+            "moveBinaryData",
+            "Move Binary Data",
+            "Move binary data between items or fields",
+        )
+    }
+    async fn execute(&self, ctx: ExecutionContext) -> Result<NodeResult, NodeError> {
+        let from = ctx
+            .node
+            .parameters
+            .get("fromField")
+            .and_then(|v| v.as_str())
+            .unwrap_or("binary");
+        let to = ctx
+            .node
+            .parameters
+            .get("toField")
+            .and_then(|v| v.as_str())
+            .unwrap_or("data");
+        let mut out = Vec::new();
+        for mut item in ctx.input_items {
+            if let serde_json::Value::Object(ref mut m) = item {
+                if let Some(bin) = m.remove(from) {
+                    m.insert(to.to_string(), bin);
+                }
+            }
+            out.push(item);
+        }
+        Ok(NodeResult::single(out))
+    }
+}
+
+pub struct EditImageNode;
+#[async_trait]
+impl NodeExecutor for EditImageNode {
+    fn metadata(&self) -> NodeMetadata {
+        meta(
+            "editImage",
+            "Edit Image",
+            "Resize, crop, or transform an image",
+        )
+    }
+    async fn execute(&self, ctx: ExecutionContext) -> Result<NodeResult, NodeError> {
+        let item = ctx.input_items.first().cloned().unwrap_or(json!({}));
+        let (bytes, _mime, name) = if let Some(t) = binary_from_item(&item) {
+            t
+        } else if let Some(path) = ctx.node.parameters.get("path").and_then(|v| v.as_str()) {
+            let b = tokio::fs::read(resolve(path)?)
+                .await
+                .map_err(|e| NodeError::msg(e.to_string()))?;
+            (b, "image/png".into(), path.to_string())
+        } else {
+            return Err(NodeError::Config("binary input or path required".into()));
+        };
+        let width = ctx
+            .node
+            .parameters
+            .get("width")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        let height = ctx
+            .node
+            .parameters
+            .get("height")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        let out_bytes = tokio::task::spawn_blocking(move || {
+            let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+            let img = if width > 0 && height > 0 {
+                img.resize_exact(width, height, image::imageops::FilterType::Lanczos3)
+            } else if width > 0 {
+                img.resize(width, u32::MAX, image::imageops::FilterType::Lanczos3)
+            } else {
+                img
+            };
+            let mut buf = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut buf, image::ImageFormat::Png)
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>(buf.into_inner())
+        })
+        .await
+        .map_err(|e| NodeError::msg(e.to_string()))?
+        .map_err(NodeError::msg)?;
+        Ok(NodeResult::single(vec![json!({
+            "binary": {
+                "data": b64_encode(&out_bytes),
+                "mimeType": "image/png",
+                "fileName": name,
+            }
+        })]))
+    }
+}
+
+pub struct IcalendarNode;
+#[async_trait]
+impl NodeExecutor for IcalendarNode {
+    fn metadata(&self) -> NodeMetadata {
+        meta(
+            "icalendar",
+            "iCalendar",
+            "Parse or create iCalendar (.ics) events",
+        )
+    }
+    async fn execute(&self, ctx: ExecutionContext) -> Result<NodeResult, NodeError> {
+        let op = ctx
+            .node
+            .parameters
+            .get("operation")
+            .and_then(|v| v.as_str())
+            .unwrap_or("create");
+        match op {
+            "parse" => {
+                let ics = ctx
+                    .node
+                    .parameters
+                    .get("ics")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 Ok(NodeResult::single(vec![json!({
-                    "node": $ty,
-                    "parameters": ctx.node.parameters,
-                    "items": ctx.input_items,
+                    "ics": ics,
+                    "lines": ics.lines().count(),
+                })]))
+            }
+            _ => {
+                let summary = ctx
+                    .node
+                    .parameters
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("BotFlow Event");
+                let description = ctx
+                    .node
+                    .parameters
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let ics = format!(
+                    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//BotFlow//EN\r\nBEGIN:VEVENT\r\nSUMMARY:{summary}\r\nDESCRIPTION:{description}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+                );
+                Ok(NodeResult::single(vec![json!({
+                    "ics": ics,
+                    "binary": {
+                        "data": b64_encode(ics.as_bytes()),
+                        "mimeType": "text/calendar",
+                        "fileName": "event.ics",
+                    }
                 })]))
             }
         }
-    };
+    }
 }
-
-stub_file!(
-    ExcelNode,
-    "excel",
-    "Excel File",
-    "Read or write Excel spreadsheet files"
-);
-stub_file!(ZipNode, "zip", "Zip", "Create or extract ZIP archives");
-stub_file!(
-    CompressionNode,
-    "compression",
-    "Compression",
-    "Compress or decompress file data"
-);
-stub_file!(
-    ConvertToFileNode,
-    "convertToFile",
-    "Convert to File",
-    "Convert item data into a downloadable file"
-);
-stub_file!(
-    ExtractFromFileNode,
-    "extractFromFile",
-    "Extract from File",
-    "Extract content and fields from a file"
-);
-stub_file!(
-    ReadPdfNode,
-    "readPdf",
-    "Read PDF",
-    "Extract text and metadata from a PDF"
-);
-stub_file!(
-    MoveBinaryDataNode,
-    "moveBinaryData",
-    "Move Binary Data",
-    "Move binary data between items or fields"
-);
-stub_file!(
-    EditImageNode,
-    "editImage",
-    "Edit Image",
-    "Resize, crop, or transform an image"
-);
-stub_file!(
-    IcalendarNode,
-    "icalendar",
-    "iCalendar",
-    "Parse or create iCalendar (.ics) events"
-);
 
 pub fn register(registry: &mut NodeRegistry) {
     registry.register(Arc::new(ListFilesNode));

@@ -91,14 +91,15 @@ pub struct NodeOutputStore {
 
 impl NodeOutputStore {
     pub fn set(&mut self, node_id: &str, handle: Option<&str>, items: Vec<Value>) {
-        let value = Value::Array(items.clone());
-        self.by_node.insert(node_id.to_string(), value);
+        // Clone only when a branch handle also needs the items; otherwise move once.
         if let Some(h) = handle {
             self.by_handle
                 .entry(node_id.to_string())
                 .or_default()
-                .insert(h.to_string(), items);
+                .insert(h.to_string(), items.clone());
         }
+        self.by_node
+            .insert(node_id.to_string(), Value::Array(items));
     }
 
     pub fn get_items(&self, node_id: &str) -> Vec<Value> {

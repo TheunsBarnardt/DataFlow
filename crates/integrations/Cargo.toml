@@ -19,3 +19,4 @@ tracing = { workspace = true }
 tokio-postgres = { workspace = true }
 botflow-node-api = { workspace = true }
 botflow-security = { workspace = true }
+botflow-workflow-model = { workspace = true }

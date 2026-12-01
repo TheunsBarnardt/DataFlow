@@ -1,12 +1,28 @@
 mod agent;
 mod cli_sidecar;
 mod context;
+mod event_poller;
 mod mcp;
+pub mod mcp_capability;
+mod rabbitmq;
 mod readiness;
+mod runtime_cache;
+mod runtime_services;
 mod schedule_poller;
 
 pub use agent::AgentChatMode;
+pub use event_poller::{
+    fire_activation_trigger, fire_error_triggers, spawn_event_poller,
+};
+pub use mcp_capability::{
+    args_hash, builtin_tool_specs, error_envelope, extract_run_trigger, safe_error_message,
+    sql_statement_is_mutating, success_envelope, tool_spec_by_name, with_mcp_trigger,
+    workflow_sql_risk, ApprovalIntent, ApprovalStore, EgressClass, McpRateLimiter, ToolRisk,
+    ToolSpec, BOTFLOW_TRIGGER_KEY, TRIGGER_API, TRIGGER_MCP, TRIGGER_STUDIO,
+};
+pub use rabbitmq::{run_worker_loop, JobMessage, RabbitMq, JOBS_QUEUE, MAX_JOB_ATTEMPTS};
 pub use readiness::{assess_workflow_readiness, WorkflowReadiness};
+pub use runtime_cache::RuntimeCache;
 pub use schedule_poller::{
     compute_next_run, compute_next_run_many, cron_from_workflow, crons_from_workflow,
     next_run_after, spawn_schedule_poller,
@@ -35,10 +51,22 @@ pub struct AppState {
     pub scheduler: Arc<Scheduler>,
     pub secrets: SecretBox,
     pub active_runs: Arc<RwLock<HashMap<String, RunHandle>>>,
+    pub cache: RuntimeCache,
+    pub mq: Option<Arc<RabbitMq>>,
 }
 
 impl AppState {
     pub fn new(db: Db, registry: NodeRegistry, secrets: SecretBox, limits: RuntimeLimits) -> Self {
+        Self::new_with_mq(db, registry, secrets, limits, None)
+    }
+
+    pub fn new_with_mq(
+        db: Db,
+        registry: NodeRegistry,
+        secrets: SecretBox,
+        limits: RuntimeLimits,
+        mq: Option<Arc<RabbitMq>>,
+    ) -> Self {
         let registry = Arc::new(registry);
         let events = EventBus::default();
         let scheduler = Arc::new(Scheduler::new(registry.clone(), events.clone(), limits));
@@ -49,6 +77,8 @@ impl AppState {
             scheduler,
             secrets,
             active_runs: Arc::new(RwLock::new(HashMap::new())),
+            cache: RuntimeCache::new(),
+            mq,
         }
     }
 
@@ -57,7 +87,14 @@ impl AppState {
     }
 
     pub async fn get_workflow(&self, id: &str) -> Result<Option<WorkflowDoc>> {
-        storage::get_workflow(&self.db, id).await
+        if let Some(cached) = self.cache.get_workflow(id).await {
+            return Ok(Some((*cached).clone()));
+        }
+        let wf = storage::get_workflow(&self.db, id).await?;
+        if let Some(ref doc) = wf {
+            self.cache.put_workflow(doc.clone()).await;
+        }
+        Ok(wf)
     }
 
     pub async fn create_workflow(&self, wf: WorkflowDoc) -> Result<WorkflowDoc> {
@@ -513,7 +550,9 @@ impl AppState {
             .await?
             .and_then(|w| serde_json::to_value(&w).ok());
         let saved = storage::update_workflow(&self.db, id, wf).await?;
+        self.cache.invalidate_workflow(id).await;
         if let Some(ref wf) = saved {
+            self.cache.put_workflow(wf.clone()).await;
             let after = serde_json::to_value(wf).unwrap_or_else(|_| json!({ "id": id }));
             let _ = storage::record_change(
                 &self.db,
@@ -562,7 +601,9 @@ impl AppState {
             .ok_or_else(|| anyhow!("workflow not found"))?;
 
         let mut schedule_json = Value::Null;
-        let has_schedule = saved.nodes.iter().any(|n| n.node_type == "schedule");
+        let has_schedule = saved.nodes.iter().any(|n| {
+            n.node_type == "schedule" || n.node_type == "interval"
+        });
         if has_schedule {
             let mut crons = crons_from_workflow(&saved);
             if let Some(c) = cron.filter(|s| !s.trim().is_empty()) {
@@ -584,6 +625,13 @@ impl AppState {
             let s = storage::upsert_schedule(&self.db, doc).await?;
             schedule_json = serde_json::to_value(s)?;
         }
+
+        // Fire activationTrigger asynchronously after enable.
+        let activation_state = self.clone();
+        let activation_id = id.to_string();
+        tokio::spawn(async move {
+            fire_activation_trigger(&activation_state, &activation_id).await;
+        });
 
         Ok(json!({
             "workflow": saved,
@@ -690,13 +738,53 @@ impl AppState {
     }
 
     pub async fn run_workflow(&self, id: &str, input: Value) -> Result<RunDoc> {
-        let wf = storage::get_workflow(&self.db, id)
+        self.run_workflow_at_depth(id, input, 0).await
+    }
+
+    /// Enqueue a workflow run on RabbitMQ when configured; otherwise run in-process.
+    pub async fn enqueue_or_run_workflow(&self, id: &str, input: Value) -> Result<Value> {
+        if let Some(mq) = &self.mq {
+            let msg_id = mq
+                .publish_job(&JobMessage {
+                    workflow_id: id.to_string(),
+                    run_id: None,
+                    input: input.clone(),
+                    attempts: 0,
+                })
+                .await?;
+            let _ = storage::enqueue_job(&self.db, &msg_id, id).await;
+            return Ok(json!({
+                "queued": true,
+                "workflowId": id,
+                "messageId": msg_id,
+                "queue": JOBS_QUEUE,
+            }));
+        }
+        let run = self.run_workflow(id, input).await?;
+        Ok(json!({ "queued": false, "run": run }))
+    }
+
+    pub async fn run_workflow_at_depth(
+        &self,
+        id: &str,
+        input: Value,
+        subworkflow_depth: u32,
+    ) -> Result<RunDoc> {
+        let wf = self
+            .get_workflow(id)
             .await?
             .ok_or_else(|| anyhow!("workflow not found"))?;
         let credentials = self.resolve_credentials_for_nodes(&wf.nodes).await;
+        let services = self.runtime_services_owned();
         let handle = self
             .scheduler
-            .execute_with_credentials(wf, input, credentials)
+            .execute_with_credentials_and_services(
+                wf,
+                input,
+                credentials,
+                Some(services),
+                subworkflow_depth,
+            )
             .await
             .map_err(|e| anyhow!(e))?;
         let mut run = handle.run.lock().await.clone();
@@ -712,15 +800,27 @@ impl AppState {
         let active = self.active_runs.clone();
         let finished = handle.finished.clone();
         let run_arc = handle.run.clone();
+        let err_state = self.clone();
         tokio::spawn(async move {
             finished.notified().await;
             let final_run = run_arc.lock().await.clone();
             let redacted = RunDoc {
                 output: final_run.output.as_ref().map(redact_value),
-                ..final_run
+                ..final_run.clone()
             };
             let _ = storage::update_run(&db, &redacted).await;
             active.write().await.remove(&run_id);
+            if matches!(
+                final_run.status,
+                botflow_workflow_model::RunStatus::Failed
+            ) {
+                // Offload to a blocking thread so this future stays Send even if
+                // nested run_workflow futures are not (RuntimeServices recursion).
+                let handle = tokio::runtime::Handle::current();
+                std::thread::spawn(move || {
+                    let _ = handle.block_on(fire_error_triggers(&err_state, &final_run));
+                });
+            }
         });
 
         Ok(run)
@@ -733,13 +833,32 @@ impl AppState {
         input: Value,
         timeout: Duration,
     ) -> Result<RunDoc> {
-        let wf = storage::get_workflow(&self.db, id)
+        self.run_workflow_and_wait_at_depth(id, input, timeout, 0)
+            .await
+    }
+
+    pub async fn run_workflow_and_wait_at_depth(
+        &self,
+        id: &str,
+        input: Value,
+        timeout: Duration,
+        subworkflow_depth: u32,
+    ) -> Result<RunDoc> {
+        let wf = self
+            .get_workflow(id)
             .await?
             .ok_or_else(|| anyhow!("workflow not found"))?;
         let credentials = self.resolve_credentials_for_nodes(&wf.nodes).await;
+        let services = self.runtime_services_owned();
         let handle = self
             .scheduler
-            .execute_with_credentials(wf, input, credentials)
+            .execute_with_credentials_and_services(
+                wf,
+                input,
+                credentials,
+                Some(services),
+                subworkflow_depth,
+            )
             .await
             .map_err(|e| anyhow!(e))?;
         let mut run = handle.run.lock().await.clone();
@@ -811,9 +930,14 @@ impl AppState {
 
         let mut out = HashMap::new();
         for id in ids {
+            if let Some(cached) = self.cache.get_credential(&id).await {
+                out.insert(id, (*cached).clone());
+                continue;
+            }
             match storage::get_credential(&self.db, &id).await {
                 Ok(Some(c)) => {
                     let data = decrypt_credential_data(&self.secrets, &c.data);
+                    self.cache.put_credential(&id, data.clone()).await;
                     out.insert(id, data);
                 }
                 Ok(None) => {
@@ -825,6 +949,10 @@ impl AppState {
             }
         }
         out
+    }
+
+    pub async fn invalidate_credential_cache(&self, id: &str) {
+        self.cache.invalidate_credential(id).await;
     }
 
     /// Execute a single node (UI “Execute step”) — parity with TS `/execute-node`.
@@ -839,7 +967,8 @@ impl AppState {
         use std::time::Duration;
         use tokio_util::sync::CancellationToken;
 
-        let wf = storage::get_workflow(&self.db, workflow_id)
+        let wf = self
+            .get_workflow(workflow_id)
             .await?
             .ok_or_else(|| anyhow!("workflow not found"))?;
         let mut node = wf
@@ -850,7 +979,10 @@ impl AppState {
         if let Some(params) = parameters {
             node.parameters = params;
         }
-        let credentials = self.resolve_credentials_for_nodes(std::slice::from_ref(&node)).await;
+        let credentials = Arc::new(
+            self.resolve_credentials_for_nodes(std::slice::from_ref(&node))
+                .await,
+        );
         let executor = self
             .registry
             .resolve_for_node(&node)
@@ -873,6 +1005,7 @@ impl AppState {
             Some(Value::Array(arr)) => arr,
             Some(v) => vec![v],
         };
+        let services = self.runtime_services_owned();
         let ctx = ExecutionContext {
             run_id: format!("step-{}", uuid::Uuid::new_v4()),
             workflow_id: workflow_id.to_string(),
@@ -883,6 +1016,9 @@ impl AppState {
             timeout: Duration::from_secs(60),
             credentials,
             variables: Default::default(),
+            services: Some(services),
+            subworkflow_depth: 0,
+            run_trigger: "studio".into(),
         };
         match executor.execute(ctx).await {
             Ok(result) => {

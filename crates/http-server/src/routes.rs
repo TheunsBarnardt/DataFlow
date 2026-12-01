@@ -9,7 +9,7 @@ use axum::{
     routing::{get, patch, post},
     Json, Router,
 };
-use botflow_application_services::AppState;
+use botflow_application_services::{ApprovalStore, AppState, McpRateLimiter};
 use botflow_security::{credentials, JwtAuth};
 use botflow_workflow_model::WorkflowDoc;
 use futures::stream::Stream;
@@ -28,6 +28,8 @@ pub struct HttpState {
     pub app: AppState,
     pub jwt: JwtAuth,
     pub auth_disabled: bool,
+    pub mcp_rate_limiter: McpRateLimiter,
+    pub approval_store: ApprovalStore,
 }
 
 pub fn router(app: AppState, cfg: crate::HttpConfig) -> Router {
@@ -35,6 +37,8 @@ pub fn router(app: AppState, cfg: crate::HttpConfig) -> Router {
         app,
         jwt: cfg.jwt,
         auth_disabled: cfg.auth_disabled,
+        mcp_rate_limiter: McpRateLimiter::default(),
+        approval_store: ApprovalStore::default(),
     };
     Router::new()
         .route("/api/v1/health", get(health))
@@ -1221,11 +1225,15 @@ async fn delete_variable_by_id(
     }
 }
 
-async fn health() -> Json<Value> {
+async fn health(State(state): State<HttpState>) -> Json<Value> {
     Json(json!({
         "ok": true,
         "service": "botflow-server",
         "version": env!("CARGO_PKG_VERSION"),
+        "rabbitmq": {
+            "configured": state.app.mq.is_some(),
+            "queue": botflow_application_services::JOBS_QUEUE,
+        },
     }))
 }
 
@@ -1768,21 +1776,28 @@ async fn webhook_ingress(
     };
     let payload = body.map(|b| b.0).unwrap_or(json!({}));
     for wf in workflows {
-        let matches = wf.nodes.iter().any(|n| {
-            n.node_type == "webhook"
-                && n.parameters
-                    .get("path")
-                    .and_then(|v| v.as_str())
-                    .map(|p| p == path || p.trim_matches('/') == path.trim_matches('/'))
-                    .unwrap_or(false)
+        let matched = wf.nodes.iter().find(|n| {
+            matches!(
+                n.node_type.as_str(),
+                "webhook" | "formTrigger" | "whatsappTrigger"
+            ) && n
+                .parameters
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|p| p == path || p.trim_matches('/') == path.trim_matches('/'))
+                .unwrap_or(false)
         });
-        if matches {
+        if let Some(node) = matched {
             if let Some(id) = &wf.id {
+                let trigger = node.node_type.as_str();
                 return match state
                     .app
                     .run_workflow(
                         id,
-                        json!({ "webhook": { "path": path, "body": payload } }),
+                        json!({
+                            trigger: { "path": path, "body": payload },
+                            "form": payload,
+                        }),
                     )
                     .await
                 {
@@ -1899,6 +1914,9 @@ async fn create_credential(
     };
     match botflow_storage::upsert_credential(&state.app.db, doc).await {
         Ok(c) => {
+            if let Some(ref rid) = c.id {
+                state.app.invalidate_credential_cache(rid).await;
+            }
             let (aid, alabel) = audit_actor(&user);
             let pubj = credential_public_json(&c);
             let rid = c.id.clone().unwrap_or_default();
@@ -1997,6 +2015,7 @@ async fn update_credential(
     };
     match botflow_storage::upsert_credential(&state.app.db, doc).await {
         Ok(c) => {
+            state.app.invalidate_credential_cache(&id).await;
             let (aid, alabel) = audit_actor(&user);
             let pubj = credential_public_json(&c);
             let _ = botflow_storage::record_change(
@@ -2034,6 +2053,7 @@ async fn delete_credential(
         .to_string();
     match botflow_storage::delete_credential(&state.app.db, &id).await {
         Ok(true) => {
+            state.app.invalidate_credential_cache(&id).await;
             let (aid, alabel) = audit_actor(&user);
             let _ = botflow_storage::record_change(
                 &state.app.db,

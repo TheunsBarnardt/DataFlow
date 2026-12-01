@@ -37,7 +37,34 @@ pub struct PortDef {
     pub name: String,
 }
 
-#[derive(Debug, Clone)]
+/// Services the host injects so nodes can start child workflows or call MCP tools.
+#[async_trait]
+pub trait RuntimeServices: Send + Sync {
+    async fn run_child_workflow(
+        &self,
+        workflow_id: &str,
+        input: Value,
+        wait: bool,
+        depth: u32,
+    ) -> Result<Value, NodeError>;
+
+    async fn call_mcp_tool(
+        &self,
+        server_url: &str,
+        tool: &str,
+        arguments: Value,
+        headers: HashMap<String, String>,
+    ) -> Result<Value, NodeError>;
+
+    fn max_subworkflow_depth(&self) -> u32 {
+        std::env::var("BOTFLOW_MAX_SUBWORKFLOW_DEPTH")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(5)
+    }
+}
+
+#[derive(Clone)]
 pub struct ExecutionContext {
     pub run_id: String,
     pub workflow_id: String,
@@ -46,8 +73,15 @@ pub struct ExecutionContext {
     pub input_items: Vec<Value>,
     pub cancel: CancellationToken,
     pub timeout: Duration,
-    pub credentials: HashMap<String, Value>,
+    /// Shared per-run credential map (Arc avoids cloning decrypted blobs per node).
+    pub credentials: Arc<HashMap<String, Value>>,
     pub variables: HashMap<String, Value>,
+    /// Host-provided services (child runs, MCP client). None in unit tests.
+    pub services: Option<Arc<dyn RuntimeServices>>,
+    /// Nesting depth for sub-workflow calls (0 = top-level).
+    pub subworkflow_depth: u32,
+    /// Run origin: `studio` | `mcp` | `api` | `schedule` | `webhook` (default studio).
+    pub run_trigger: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

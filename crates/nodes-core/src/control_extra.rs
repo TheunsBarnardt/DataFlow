@@ -208,12 +208,30 @@ impl NodeExecutor for ExecuteWorkflowNode {
             .parameters
             .get("workflowId")
             .and_then(|v| v.as_str())
-            .unwrap_or("");
-        Ok(NodeResult::single(vec![json!({
-            "workflowId": id,
-            "items": ctx.input_items,
-            "note": "sub-workflow dispatch is handled by application-services when wired",
-        })]))
+            .unwrap_or("")
+            .to_string();
+        if id.is_empty() {
+            return Err(NodeError::Config("workflowId is required".into()));
+        }
+        let wait = ctx
+            .node
+            .parameters
+            .get("wait")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let services = ctx
+            .services
+            .as_ref()
+            .ok_or_else(|| NodeError::msg("executeWorkflow requires host RuntimeServices"))?;
+        let input = if ctx.input_items.len() == 1 {
+            ctx.input_items[0].clone()
+        } else {
+            json!(ctx.input_items.clone())
+        };
+        let result = services
+            .run_child_workflow(&id, input, wait, ctx.subworkflow_depth)
+            .await?;
+        Ok(NodeResult::single(vec![result]))
     }
 }
 
@@ -237,11 +255,69 @@ impl NodeExecutor for McpCallNode {
             .parameters
             .get("tool")
             .and_then(|v| v.as_str())
-            .unwrap_or("");
+            .unwrap_or("")
+            .to_string();
+        if tool.is_empty() {
+            return Err(NodeError::Config("tool is required".into()));
+        }
+        let args = ctx
+            .node
+            .parameters
+            .get("arguments")
+            .cloned()
+            .unwrap_or(json!({}));
+        let mut url = ctx
+            .node
+            .parameters
+            .get("serverUrl")
+            .or_else(|| ctx.node.parameters.get("url"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut headers = std::collections::HashMap::new();
+        if let Some(cid) = ctx
+            .node
+            .parameters
+            .get("credentialId")
+            .and_then(|v| v.as_str())
+        {
+            if let Some(cred) = ctx.credentials.get(cid) {
+                if url.is_empty() {
+                    url = cred
+                        .get("url")
+                        .or_else(|| cred.get("serverUrl"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                }
+                if let Some(token) = cred
+                    .get("token")
+                    .or_else(|| cred.get("apiKey"))
+                    .or_else(|| cred.get("accessToken"))
+                    .and_then(|v| v.as_str())
+                {
+                    headers.insert("Authorization".into(), format!("Bearer {token}"));
+                }
+            }
+        }
+        if url.is_empty() {
+            url = std::env::var("BOTFLOW_MCP_SERVER_URL").unwrap_or_default();
+        }
+        if url.is_empty() {
+            return Err(NodeError::Config(
+                "serverUrl or credentialId with url required for mcpCall".into(),
+            ));
+        }
+        let services = ctx
+            .services
+            .as_ref()
+            .ok_or_else(|| NodeError::msg("mcpCall requires host RuntimeServices"))?;
+        let result = services
+            .call_mcp_tool(&url, &tool, args, headers)
+            .await?;
         Ok(NodeResult::single(vec![json!({
             "tool": tool,
-            "args": ctx.node.parameters.get("arguments").cloned().unwrap_or(json!({})),
-            "stub": true,
+            "result": result,
         })]))
     }
 }

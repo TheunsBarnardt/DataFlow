@@ -1,8 +1,10 @@
 use dioxus::prelude::*;
 
+use crate::components::icons::Copy;
 use crate::components::ui::{
-    Alert, AlertDescription, AlertVariant, Button, Card, CardContent, ConfirmPasswordHint,
-    EmailValidationHint, Input, Label, PasswordRequirementsChecklist, Skeleton,
+    Alert, AlertDescription, AlertVariant, Button, ButtonSize, ButtonVariant, Card, CardContent,
+    ConfirmPasswordHint, EmailValidationHint, Input, Label, PasswordRequirementsChecklist,
+    Skeleton,
 };
 
 fn json_str(v: &serde_json::Value, key: &str) -> String {
@@ -25,6 +27,8 @@ pub fn ProfilePanel() -> Element {
     let mut ok = use_signal(|| None::<String>);
     let mut busy = use_signal(|| false);
     let mut loading = use_signal(|| true);
+    let mut jwt_copied = use_signal(|| false);
+    let mut show_jwt = use_signal(|| false);
 
     let reload = move || {
         spawn(async move {
@@ -143,6 +147,17 @@ pub fn ProfilePanel() -> Element {
         .map(|x| json_str(x, "role"))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "—".into());
+    let jwt_token = crate::api::auth_token()
+        .filter(|t| !t.is_empty())
+        .unwrap_or_default();
+    let jwt_display = if jwt_token.is_empty() {
+        "Not signed in — no session token".to_string()
+    } else if show_jwt() {
+        jwt_token.clone()
+    } else {
+        let keep = jwt_token.len().min(12);
+        format!("{}…", &jwt_token[..keep])
+    };
 
     rsx! {
         div { class: "flex h-full min-h-0 flex-1 flex-col overflow-auto",
@@ -205,6 +220,56 @@ pub fn ProfilePanel() -> Element {
                                 value: company_name(),
                                 placeholder: Some("Optional".into()),
                                 oninput: move |e: FormEvent| company_name.set(e.value()),
+                            }
+                        }
+
+                        div { class: "border-t pt-3 space-y-2",
+                            p { class: "text-sm font-medium", "Session JWT" }
+                            p { class: "text-xs text-muted-foreground",
+                                "Copy this token into Swagger Authorize (Bearer) or append ?token=… to the Swagger URL."
+                            }
+                            div { class: "flex items-stretch gap-1",
+                                code { class: "min-w-0 flex-1 break-all rounded border bg-muted/40 px-2 py-1.5 font-mono text-xs",
+                                    "{jwt_display}"
+                                }
+                                if !jwt_token.is_empty() {
+                                    Button {
+                                        variant: ButtonVariant::Outline,
+                                        size: ButtonSize::IconSm,
+                                        class: Some("h-8 w-8 shrink-0".into()),
+                                        title: Some(if show_jwt() { "Hide token".into() } else { "Show token".into() }),
+                                        onclick: move |_| show_jwt.set(!show_jwt()),
+                                        span { class: "text-[10px] font-semibold",
+                                            if show_jwt() { "Hide" } else { "Show" }
+                                        }
+                                    }
+                                    Button {
+                                        variant: ButtonVariant::Outline,
+                                        size: ButtonSize::IconSm,
+                                        class: Some("h-8 w-8 shrink-0".into()),
+                                        title: Some("Copy JWT".into()),
+                                        onclick: {
+                                            let jwt_token = jwt_token.clone();
+                                            move |_| {
+                                                if !crate::clipboard::copy_text(&jwt_token) {
+                                                    err.set(Some("Could not copy JWT to clipboard.".into()));
+                                                    return;
+                                                }
+                                                jwt_copied.set(true);
+                                                ok.set(Some("JWT copied — paste into Swagger Authorize as Bearer.".into()));
+                                                spawn(async move {
+                                                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                                                    jwt_copied.set(false);
+                                                });
+                                            }
+                                        },
+                                        if jwt_copied() {
+                                            span { class: "text-xs font-semibold", "✓" }
+                                        } else {
+                                            Copy { class: Some("h-3.5 w-3.5".into()) }
+                                        }
+                                    }
+                                }
                             }
                         }
 

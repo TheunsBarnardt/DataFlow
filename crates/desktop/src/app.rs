@@ -445,9 +445,9 @@ pub fn App() -> Element {
                                                 run_logs.set(logs);
                                             }
                                             if let Some(run_id) = run_id {
-                                                for _ in 0..60 {
+                                                for _ in 0..40 {
                                                     tokio::time::sleep(
-                                                        std::time::Duration::from_millis(250),
+                                                        std::time::Duration::from_millis(500),
                                                     )
                                                     .await;
                                                     let Ok(detail) = crate::api::get_json(

@@ -1,13 +1,30 @@
 //! Types safe to include in activated (enabled) durable flows.
 
 /// Allowlist of node types with real executors suitable for activated runs.
-/// PassThrough stubs, execute-noop event triggers, and AI Transform stub are excluded.
 pub const RUNTIME_READY_TYPES: &[&str] = &[
-    // Triggers that the engine/poller can actually fire
+    // Triggers
     "manual",
     "webhook",
     "schedule",
     "apiEndpoint",
+    "interval",
+    "rabbitmqTrigger",
+    "redisTrigger",
+    "outlookTrigger",
+    "teamsTrigger",
+    "whatsappTrigger",
+    "formTrigger",
+    "errorTrigger",
+    "localFileTrigger",
+    "sseTrigger",
+    "rssFeedTrigger",
+    "emailTriggerImap",
+    "executeWorkflowTrigger",
+    "workflowTrigger",
+    "activationTrigger",
+    "simulateTrigger",
+    "mcpServerTrigger",
+    "evaluationTrigger",
     // Core graph
     "httpRequest",
     "set",
@@ -19,7 +36,10 @@ pub const RUNTIME_READY_TYPES: &[&str] = &[
     "noOp",
     "stopAndError",
     "stickyNote",
-    // Data helpers with real logic
+    "executeCommand",
+    "executeWorkflow",
+    "mcpCall",
+    // Data helpers
     "filter",
     "sort",
     "limit",
@@ -27,6 +47,7 @@ pub const RUNTIME_READY_TYPES: &[&str] = &[
     "splitOut",
     "aggregate",
     "summarize",
+    "itemLists",
     "renameKeys",
     "removeDuplicates",
     "compareDatasets",
@@ -36,21 +57,58 @@ pub const RUNTIME_READY_TYPES: &[&str] = &[
     "htmlExtract",
     "markdown",
     "code",
-    // Integrations (credential/env backed)
+    "aiTransform",
+    "totp",
+    "timeSaved",
+    "dataTable",
+    "executionData",
+    "simulate",
+    "debugHelper",
+    "evaluation",
+    // Integrations
     "llm",
     "approval",
     "sendEmail",
     "mssql",
+    "mssqlStoredProc",
     "postgres",
+    "postgresStoredProc",
     "readFile",
     "writeFile",
-    // Microsoft (Graph token / credentialId)
+    "listFiles",
+    "moveFile",
+    "copyFile",
+    "deleteFile",
+    "csv",
+    "json",
+    "xml",
+    "excel",
+    "zip",
+    "compression",
+    "convertToFile",
+    "extractFromFile",
+    "readPdf",
+    "moveBinaryData",
+    "editImage",
+    "icalendar",
+    // API
+    "graphql",
+    "jwt",
+    "rssRead",
+    "form",
+    "ftp",
+    "ssh",
+    "git",
+    "ldap",
+    "webhookRespond",
+    "apiRespond",
+    // Microsoft
     "outlook",
     "microsoftGraph",
     "dynamics",
+    "excelOnline",
+    "sharepoint",
     "cmCom",
-    "webhookRespond",
-    "apiRespond",
 ];
 
 /// AI / generative node types (allowed only when the task needs them).
@@ -76,9 +134,15 @@ mod tests {
     }
 
     #[test]
-    fn stubs_not_ready() {
-        for t in ["outlookTrigger", "mcpCall", "aiTransform", "ftp", "rabbitmqTrigger"] {
-            assert!(!is_runtime_ready(t), "{t} should not be runtime ready");
+    fn former_stubs_now_ready() {
+        for t in ["outlookTrigger", "mcpCall", "aiTransform", "ftp", "rabbitmqTrigger", "excel"] {
+            assert!(is_runtime_ready(t), "{t} should be runtime ready");
         }
+    }
+
+    #[test]
+    fn n8n_removed() {
+        assert!(!is_runtime_ready("n8nApi"));
+        assert!(!is_runtime_ready("n8nTrigger"));
     }
 }

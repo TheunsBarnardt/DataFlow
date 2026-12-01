@@ -95,7 +95,7 @@ impl BootConfig {
                 .unwrap_or_else(|_| "botflow-dev-jwt-secret".into()),
             auth_disabled: std::env::var("BOTFLOW_AUTH_DISABLED")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(true),
+                .unwrap_or(false),
             credentials_key: std::env::var("CREDENTIALS_KEY").ok(),
         }
     }
@@ -128,7 +128,17 @@ async fn build_state(boot: &BootConfig) -> Result<(AppState, HttpConfig, usize)>
     };
 
     let node_count = registry.list_metadata().len();
-    let state = AppState::new(db, registry, secrets, limits);
+    let mq = match botflow_application_services::RabbitMq::from_env().await {
+        Ok(mq) => mq.map(std::sync::Arc::new),
+        Err(e) => {
+            tracing::warn!(error = %e, "RabbitMQ unavailable; schedule/worker queue disabled");
+            None
+        }
+    };
+    if mq.is_some() {
+        tracing::info!("RabbitMQ job queue enabled (RABBITMQ_URL)");
+    }
+    let state = AppState::new_with_mq(db, registry, secrets, limits, mq);
     let cfg = HttpConfig {
         host: boot.host.clone(),
         port: boot.port,
@@ -144,7 +154,9 @@ async fn build_state(boot: &BootConfig) -> Result<(AppState, HttpConfig, usize)>
 }
 
 fn start_background_jobs(state: &AppState) {
-    botflow_application_services::spawn_schedule_poller(std::sync::Arc::new(state.clone()));
+    let shared = std::sync::Arc::new(state.clone());
+    botflow_application_services::spawn_schedule_poller(shared.clone());
+    botflow_application_services::spawn_event_poller(shared);
 }
 
 /// Headless API/server process (no desktop window).

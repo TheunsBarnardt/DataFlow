@@ -31,12 +31,30 @@ impl AppState {
             "permissionNotes": [
                 "MCP inherits the authenticated user or API Integration client's roles — there is no separate mcp.invoke grant.",
                 "Auth: Bearer <JWT|API key>, X-Api-Key, or X-Client-Id + X-Client-Password (from Settings → API Integration).",
-                "workflows.read → search_workflows, get_workflow_details, list_api_projects, get_api_project, list_variables, list_credentials, list_node_types, get_node_schema",
-                "workflows.write → create/update_workflow, create/update_api_project, create_api_endpoints (any runtime-ready steps), bind_credential",
+                "workflows.read → search_workflows, get_workflow_details, list_api_projects, get_api_project, list_variables (keys only), list_credentials, list_node_types, get_node_schema",
+                "workflows.write → create/update_workflow, create/update_api_project, create_api_endpoints (any runtime-ready steps)",
+                "credentials.manage → bind_credential (also requires workflows.write)",
                 "execute → execute_workflow (workflow must be Available in MCP)",
+                "execute.sql / execute.sql.write → MCP workflows containing pure SQL / mutating SQL",
                 "api.invoke → call published API projects (same as /apis/{slug})",
-                "settings.manage → Context preferences; upsert/delete variables"
+                "settings.manage → Context preferences; list_variables values; upsert/delete variables",
+                "allowThirdPartyEgress defaults false — opt in before sending tool results to external model hosts"
             ],
+            "toolRegistry": crate::mcp_capability::builtin_tool_specs()
+                .into_iter()
+                .map(|t| json!({
+                    "name": t.name,
+                    "permission": t.permission,
+                    "risk": t.risk,
+                    "egress": t.egress,
+                    "defaultEnabled": t.default_enabled,
+                    "timeoutMs": t.timeout_ms
+                }))
+                .collect::<Vec<_>>(),
+            "corsOrigins": raw.get("corsOrigins").cloned().unwrap_or(json!([])),
+            "rateLimitPerMinute": raw.get("rateLimitPerMinute").cloned().unwrap_or(json!(60)),
+            "tools": raw.get("tools").cloned().unwrap_or(json!({})),
+            "allowThirdPartyEgress": raw.get("allowThirdPartyEgress").cloned().unwrap_or(json!(false)),
         }))
     }
 
@@ -66,6 +84,16 @@ impl AppState {
         actor_id: &str,
         actor: &str,
     ) -> Result<Option<WorkflowDoc>> {
+        if available {
+            if let Some(wf) = self.get_workflow(id).await? {
+                let risk = crate::mcp_capability::workflow_sql_risk(&wf.nodes);
+                tracing::info!(
+                    workflow_id = %id,
+                    sql_risk = %risk,
+                    "marking workflow availableInMcp"
+                );
+            }
+        }
         self.patch_workflow_as(
             id,
             json!({ "availableInMcp": available }),
@@ -100,6 +128,8 @@ impl AppState {
                     "availableInMCP": w.available_in_mcp.unwrap_or(false),
                     "enabled": w.enabled,
                     "tags": w.tags,
+                    "apiProjectId": w.api_project_id,
+                    "kind": w.kind,
                 })
             })
             .collect();
@@ -146,6 +176,22 @@ impl AppState {
     }
 
     pub async fn mcp_execute_workflow(&self, id: &str, input: Value) -> Result<Value> {
+        self.mcp_execute_workflow_for(id, input, &[], None).await
+    }
+
+    /// Execute an MCP-exposed workflow with optional permission checks for SQL risk.
+    pub async fn mcp_execute_workflow_for(
+        &self,
+        id: &str,
+        input: Value,
+        caller_permissions: &[String],
+        max_output_bytes: Option<usize>,
+    ) -> Result<Value> {
+        use crate::mcp_capability::{
+            with_mcp_trigger, workflow_sql_risk, TRIGGER_MCP,
+        };
+        use botflow_storage::permissions_include;
+
         let wf = self
             .get_workflow(id)
             .await?
@@ -155,15 +201,65 @@ impl AppState {
                 "workflow is not Available in MCP; enable it in Settings → Instance-level MCP"
             ));
         }
+        if !wf.enabled {
+            return Err(anyhow!("workflow is disabled"));
+        }
+
+        let risk = workflow_sql_risk(&wf.nodes);
+        let has_star = permissions_include(caller_permissions, "*");
+        if risk
+            .get("requiresExecuteSqlWrite")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            && !(has_star || permissions_include(caller_permissions, "execute.sql.write"))
+        {
+            return Err(anyhow!(
+                "workflow contains mutating SQL; requires execute.sql.write permission"
+            ));
+        }
+        if risk
+            .get("requiresExecuteSql")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            && !(has_star
+                || permissions_include(caller_permissions, "execute.sql")
+                || permissions_include(caller_permissions, "execute.sql.write"))
+        {
+            return Err(anyhow!(
+                "workflow contains pure SQL nodes; requires execute.sql permission (prefer stored-procedure nodes for MCP)"
+            ));
+        }
+
+        let input = with_mcp_trigger(input);
+        let _ = TRIGGER_MCP;
         let run = self
             .run_workflow_and_wait(id, input, Duration::from_secs(120))
             .await?;
+
+        let mut output = run.output.clone();
+        if let Some(max) = max_output_bytes {
+            if let Some(ref out) = output {
+                let bytes = serde_json::to_vec(out).map(|b| b.len()).unwrap_or(0);
+                if bytes > max {
+                    output = Some(json!({
+                        "_truncated": true,
+                        "message": "Output omitted because it exceeded the MCP size limit",
+                        "approxBytes": bytes,
+                        "dataStatus": "partial"
+                    }));
+                }
+            }
+        }
+
         Ok(json!({
             "executionId": run.id,
             "status": run.status,
             "finishedAt": run.finished_at,
-            "error": run.error,
-            "output": run.output,
+            "error": run.error.as_ref().map(|e| crate::mcp_capability::safe_error_message(e)),
+            "output": output,
+            "sqlRisk": risk,
+            "dataStatus": "complete",
+            "trigger": "mcp"
         }))
     }
 
@@ -472,21 +568,36 @@ impl AppState {
         }
     }
 
-    pub async fn mcp_list_variables(&self) -> Result<Value> {
+    /// List instance variables. Values are included only when `include_values` is true
+    /// (callers must have `settings.manage`); otherwise only id/key/ref metadata is returned.
+    pub async fn mcp_list_variables(&self, include_values: bool) -> Result<Value> {
         let vars = storage::list_variables(&self.db).await?;
         let variables: Vec<Value> = vars
             .iter()
             .map(|v| {
-                json!({
-                    "id": v.id,
-                    "key": v.key,
-                    "value": v.value,
-                    "ref": format!("$vars.{}", v.key),
-                })
+                if include_values {
+                    json!({
+                        "id": v.id,
+                        "key": v.key,
+                        "value": v.value,
+                        "ref": format!("$vars.{}", v.key),
+                    })
+                } else {
+                    json!({
+                        "id": v.id,
+                        "key": v.key,
+                        "ref": format!("$vars.{}", v.key),
+                        "valueRedacted": true,
+                    })
+                }
             })
             .collect();
         let count = variables.len();
-        Ok(json!({ "variables": variables, "count": count }))
+        Ok(json!({
+            "variables": variables,
+            "count": count,
+            "valuesIncluded": include_values,
+        }))
     }
 
     pub async fn mcp_upsert_variable(
@@ -651,6 +762,7 @@ fn workflow_mcp_summary(w: &WorkflowDoc) -> Value {
         "description": w.description,
         "enabled": w.enabled,
         "availableInMcp": w.available_in_mcp.unwrap_or(false),
+        "sqlRisk": crate::mcp_capability::workflow_sql_risk(&w.nodes),
     })
 }
 

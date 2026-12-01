@@ -329,6 +329,51 @@ pub async fn record_audit(db: &Db, rec: AuditRecord<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Record an MCP `tools/call` invocation (redacted args hash only).
+pub async fn record_mcp_invocation(
+    db: &Db,
+    actor_id: &str,
+    actor: &str,
+    request_id: &str,
+    tool_name: &str,
+    permission: &str,
+    args_hash: &str,
+    outcome: &str,
+    result_count: Option<i64>,
+    duration_ms: u64,
+    error_code: Option<&str>,
+    resource_id: Option<&str>,
+) -> Result<()> {
+    let detail = format!(
+        "mcp tools/call tool={tool_name} outcome={outcome} durationMs={duration_ms}"
+    );
+    let after = json!({
+        "requestId": request_id,
+        "tool": tool_name,
+        "permission": permission,
+        "argumentsHash": args_hash,
+        "outcome": outcome,
+        "resultCount": result_count,
+        "durationMs": duration_ms,
+        "errorCode": error_code,
+    });
+    record_audit(
+        db,
+        AuditRecord {
+            actor_id,
+            actor,
+            action: "mcp.tools_call",
+            resource_type: "mcp_tool",
+            resource_id: resource_id.unwrap_or(tool_name),
+            resource_name: tool_name,
+            before: None,
+            after: Some(after),
+            detail: &detail,
+        },
+    )
+    .await
+}
+
 /// Convenience: record create/update/delete with JSON before/after.
 pub async fn record_change(
     db: &Db,

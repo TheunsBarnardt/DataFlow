@@ -25,6 +25,7 @@
         "BOTFLOW_AUTH_DISABLED": "0",
         "HTTP_ALLOW_PRIVATE": "true",
         "MONGODB_URI": "mongodb://127.0.0.1:27017/botflow",
+        "RABBITMQ_URL": "amqp://guest:guest@127.0.0.1:5672/%2f",
         "RUST_LOG": "info,botflow=debug,botflow_desktop=debug"
       }
     },
@@ -52,6 +53,7 @@
         "BOTFLOW_AUTH_DISABLED": "1",
         "HTTP_ALLOW_PRIVATE": "true",
         "MONGODB_URI": "mongodb://127.0.0.1:27017/botflow",
+        "RABBITMQ_URL": "amqp://guest:guest@127.0.0.1:5672/%2f",
         "RUST_LOG": "info,botflow=debug"
       }
     },
@@ -75,6 +77,7 @@
       "env": {
         "CARGO_HTTP_CHECK_REVOKE": "false",
         "MONGODB_URI": "mongodb://127.0.0.1:27017/botflow",
+        "RABBITMQ_URL": "amqp://guest:guest@127.0.0.1:5672/%2f",
         "RUST_LOG": "info,botflow=debug"
       }
     },
@@ -102,6 +105,7 @@
         "BOTFLOW_AUTH_DISABLED": "1",
         "HTTP_ALLOW_PRIVATE": "true",
         "MONGODB_URI": "mongodb://127.0.0.1:27017/botflow",
+        "RABBITMQ_URL": "amqp://guest:guest@127.0.0.1:5672/%2f",
         "RUST_LOG": "info,botflow=debug"
       }
     },

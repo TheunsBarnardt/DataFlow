@@ -5,10 +5,19 @@ edition.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
+async-trait = { workspace = true }
 chrono = { workspace = true }
+cron = { workspace = true }
+futures = { workspace = true }
+hex = { workspace = true }
+async-reactor-trait = { workspace = true }
+lapin = { workspace = true }
+tokio-executor-trait = { workspace = true }
+moka = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
@@ -22,4 +31,6 @@ botflow-runtime-scheduler = { workspace = true }
 botflow-events = { workspace = true }
 botflow-storage = { workspace = true }
 botflow-security = { workspace = true }
-cron = { workspace = true }
+botflow-integrations = { workspace = true }
+feed-rs = { workspace = true }
+redis = { workspace = true }

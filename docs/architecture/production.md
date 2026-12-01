@@ -3,10 +3,17 @@
 ## Binaries
 - `botflow` (`botflow-desktop`) — desktop app: native window + embedded engine
 - `botflow-server` (`botflow-app`) — headless API / engine only
-- `botflow-worker` — optional leased job worker
+- `botflow-worker` — RabbitMQ consumer (requires `RABBITMQ_URL`)
+
+## Deploy dependencies (not bundled)
+- **MongoDB** — `MONGODB_URI` (workflows, runs, credentials)
+- **RabbitMQ** — `RABBITMQ_URL` (optional for server/desktop in-process runs; **required** for `botflow-worker`). Install the broker on the host or point at an existing AMQP endpoint. BotFlow embeds only the AMQP **client** (`lapin`); there is no docker-compose RabbitMQ in this repo.
+- Job queue name: `botflow.jobs` (durable). Worker **acks** only after the run is persisted to Mongo.
+
+See also [performance.md](./performance.md) for Debug vs release baselines.
 
 ## Health
-`GET /api/v1/health` (and `/api/health`) on the local engine port
+`GET /api/v1/health` (and `/api/health`) on the local engine port — includes `rabbitmq.configured`
 
 ## Metrics / tracing
 Set `RUST_LOG=info,botflow=debug`. Export via `OTEL` can be added; audit events land in Mongo `audit_events`.
@@ -46,12 +53,13 @@ From VS Code / Cursor: Run and Debug → **Build Production MSI — Desktop / Se
 4. Start/restart: `sc start BotFlowServer` (or Services MMC). Console/debug: `botflow-server.exe --console`.
 5. Health: `GET http://127.0.0.1:8788/api/v1/health` (or the `HOST`/`PORT` you configured).
 
-MongoDB is **not** bundled; install locally or point `MONGODB_URI` at Atlas.
+MongoDB and RabbitMQ are **not** bundled; install locally or point env URLs at managed services.
 
 ## Headless engine (no MSI)
 ```powershell
 cargo build --release -p botflow-app
 $env:MONGODB_URI="mongodb://127.0.0.1:27017/botflow"
+$env:RABBITMQ_URL="amqp://guest:guest@127.0.0.1:5672/%2f"  # optional for server; required for worker
 $env:PORT="8788"
 .\target\release\botflow-server.exe
 ```
@@ -60,5 +68,5 @@ $env:PORT="8788"
 | Binary | Start | Notes |
 |--------|-------|-------|
 | Desktop | `dx serve --desktop` (dev) / `cargo run -p botflow-desktop` | Native app + loopback engine |
-| Headless | `cargo run -p botflow-app` | API (default 8788) |
-| Worker | `cargo run -p botflow-worker` | Optional leased jobs |
+| Headless | `cargo run -p botflow-app` | API (default 8788); schedule uses RabbitMQ when `RABBITMQ_URL` set |
+| Worker | `cargo run -p botflow-worker` | Consumes `botflow.jobs`; requires `RABBITMQ_URL` |

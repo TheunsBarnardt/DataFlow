@@ -1,5 +1,5 @@
 use botflow_events::{EventBus, RunEvent, RunEventKind};
-use botflow_node_api::{ExecutionContext, NodeError, NodeRegistry, NodeResult};
+use botflow_node_api::{ExecutionContext, NodeError, NodeRegistry, NodeResult, RuntimeServices};
 use botflow_runtime_core::{NodeOutputStore, RunHandle, RuntimeLimits};
 use botflow_workflow_model::{RunStatus, WorkflowDoc};
 use chrono::Utc;
@@ -7,8 +7,8 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
-use tracing::{error, info};
+use tokio::task::JoinSet;
+use tracing::{error, info, warn};
 
 pub struct Scheduler {
     pub registry: Arc<NodeRegistry>,
@@ -39,6 +39,18 @@ impl Scheduler {
         workflow: WorkflowDoc,
         input: Value,
         credentials: HashMap<String, Value>,
+    ) -> Result<RunHandle, NodeError> {
+        self.execute_with_credentials_and_services(workflow, input, credentials, None, 0)
+            .await
+    }
+
+    pub async fn execute_with_credentials_and_services(
+        &self,
+        workflow: WorkflowDoc,
+        input: Value,
+        credentials: HashMap<String, Value>,
+        services: Option<Arc<dyn RuntimeServices>>,
+        subworkflow_depth: u32,
     ) -> Result<RunHandle, NodeError> {
         let handle = RunHandle::new(&workflow, input.clone());
         let run_id = handle
@@ -73,6 +85,7 @@ impl Scheduler {
         let run_arc = handle.run.clone();
         let finished = handle.finished.clone();
         let wf = workflow.clone();
+        let credentials = Arc::new(credentials);
 
         tokio::spawn(async move {
             let result = run_graph(
@@ -84,6 +97,8 @@ impl Scheduler {
                 run_arc.clone(),
                 cancel,
                 credentials,
+                services,
+                subworkflow_depth,
             )
             .await;
             {
@@ -161,8 +176,16 @@ async fn run_graph(
     input: Value,
     run_arc: Arc<tokio::sync::Mutex<botflow_workflow_model::RunDoc>>,
     cancel: tokio_util::sync::CancellationToken,
-    credentials: HashMap<String, Value>,
+    credentials: Arc<HashMap<String, Value>>,
+    services: Option<Arc<dyn RuntimeServices>>,
+    subworkflow_depth: u32,
 ) -> Result<Value, NodeError> {
+    let run_trigger = input
+        .get("_botflowTrigger")
+        .and_then(|v| v.as_str())
+        .unwrap_or("studio")
+        .to_string();
+
     {
         let mut run = run_arc.lock().await;
         run.status = RunStatus::Running;
@@ -177,8 +200,24 @@ async fn run_graph(
         )
     };
 
-    let node_map: HashMap<_, _> = workflow.nodes.iter().map(|n| (n.id.clone(), n.clone())).collect();
-    let mut indegree: HashMap<String, usize> = workflow.nodes.iter().map(|n| (n.id.clone(), 0)).collect();
+    let node_index: Arc<HashMap<String, usize>> = {
+        let run = run_arc.lock().await;
+        Arc::new(
+            run.node_states
+                .iter()
+                .enumerate()
+                .map(|(i, ns)| (ns.node_id.clone(), i))
+                .collect(),
+        )
+    };
+
+    let node_map: HashMap<_, _> = workflow
+        .nodes
+        .iter()
+        .map(|n| (n.id.clone(), n.clone()))
+        .collect();
+    let mut indegree: HashMap<String, usize> =
+        workflow.nodes.iter().map(|n| (n.id.clone(), 0)).collect();
     let mut children: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
     for e in &workflow.edges {
         *indegree.entry(e.target.clone()).or_default() += 1;
@@ -188,7 +227,6 @@ async fn run_graph(
             .push((e.target.clone(), e.source_handle.clone()));
     }
 
-    // Triggers with no inbound edges get the run input
     let mut ready: Vec<String> = indegree
         .iter()
         .filter(|(_, d)| **d == 0)
@@ -197,21 +235,51 @@ async fn run_graph(
 
     let mut remaining: HashSet<String> = workflow.nodes.iter().map(|n| n.id.clone()).collect();
     let mut outputs = NodeOutputStore::default();
-    let sem = Arc::new(Semaphore::new(limits.max_concurrent_nodes));
     let mut last_output = Value::Array(vec![input.clone()]);
+    let mut join_set: JoinSet<(String, Result<NodeResult, NodeError>)> = JoinSet::new();
+    let mut in_flight = 0usize;
+    let max_concurrent = limits.max_concurrent_nodes.max(1);
 
-    while !remaining.is_empty() {
+    loop {
         if cancel.is_cancelled() {
             return Err(NodeError::Cancelled);
         }
-        if ready.is_empty() {
-            return Err(NodeError::msg("deadlock: no ready nodes (unsupported cycle or join)"));
+
+        // Unlock disabled nodes synchronously so dependents can proceed without a wave barrier.
+        let mut i = 0;
+        while i < ready.len() {
+            let node_id = &ready[i];
+            if !remaining.contains(node_id) {
+                ready.remove(i);
+                continue;
+            }
+            let Some(node) = node_map.get(node_id) else {
+                ready.remove(i);
+                continue;
+            };
+            if node.settings.as_ref().and_then(|s| s.disabled) == Some(true) {
+                let node_id = ready.remove(i);
+                remaining.remove(&node_id);
+                let incoming = gather_inputs(&workflow, &node_id, &outputs, &input);
+                outputs.set(&node_id, None, incoming);
+                unlock_children(
+                    &node_id,
+                    None,
+                    &children,
+                    &mut indegree,
+                    &mut ready,
+                    &remaining,
+                );
+                continue;
+            }
+            i += 1;
         }
 
-        let batch: Vec<String> = ready.drain(..).collect();
-        let mut futs = Vec::new();
-
-        for node_id in batch {
+        while in_flight < max_concurrent {
+            let Some(idx) = ready.iter().position(|id| remaining.contains(id)) else {
+                break;
+            };
+            let node_id = ready.remove(idx);
             if !remaining.contains(&node_id) {
                 continue;
             }
@@ -219,17 +287,7 @@ async fn run_graph(
                 .get(&node_id)
                 .ok_or_else(|| NodeError::msg("missing node"))?
                 .clone();
-            if node.settings.as_ref().and_then(|s| s.disabled) == Some(true) {
-                remaining.remove(&node_id);
-                // treat as success with empty pass-through
-                let incoming = gather_inputs(&workflow, &node_id, &outputs, &input);
-                outputs.set(&node_id, None, incoming);
-                unlock_children(&node_id, None, &children, &mut indegree, &mut ready, &remaining);
-                continue;
-            }
-
             let executor = registry.resolve_for_node(&node)?;
-            let permit = sem.clone().acquire_owned().await.map_err(|e| NodeError::msg(e.to_string()))?;
             let cancel_n = cancel.clone();
             let timeout = Duration::from_millis(limits.default_node_timeout_ms);
             let incoming = gather_inputs(&workflow, &node_id, &outputs, &input);
@@ -238,11 +296,24 @@ async fn run_graph(
             let tid = run_meta.2.clone();
             let events_c = events.clone();
             let run_c = run_arc.clone();
+            let idx_map = node_index.clone();
             let creds = credentials.clone();
+            let services_n = services.clone();
+            let max_bytes = limits.max_payload_bytes;
+            let trigger = run_trigger.clone();
 
-            futs.push(tokio::spawn(async move {
-                let _permit = permit;
-                set_node_status(&run_c, &node_id, RunStatus::Running, None, None, None).await;
+            join_set.spawn(async move {
+                let _ = set_node_status(
+                    &run_c,
+                    &idx_map,
+                    &node_id,
+                    RunStatus::Running,
+                    None,
+                    None,
+                    None,
+                    max_bytes,
+                )
+                .await;
                 events_c.publish(RunEvent {
                     run_id: run_id.clone(),
                     workflow_id: wid.clone(),
@@ -266,6 +337,9 @@ async fn run_graph(
                     timeout,
                     credentials: creds,
                     variables: HashMap::new(),
+                    services: services_n,
+                    subworkflow_depth,
+                    run_trigger: trigger,
                 };
 
                 let exec_fut = executor.execute(ctx);
@@ -281,15 +355,17 @@ async fn run_graph(
 
                 match &result {
                     Ok(nr) => {
-                        // UI expects flat item arrays (TS parity), not raw NodeResult.
+                        // Full I/O stays on RunDoc; events carry status only (UI reads run state).
                         let data = Some(ui_output_from_node_result(nr));
-                        set_node_status(
+                        let _ = set_node_status(
                             &run_c,
+                            &idx_map,
                             &node_id,
                             RunStatus::Succeeded,
-                            Some(input_for_log.clone()),
-                            data.clone(),
+                            Some(input_for_log),
+                            data,
                             None,
+                            max_bytes,
                         )
                         .await;
                         events_c.publish(RunEvent {
@@ -301,17 +377,19 @@ async fn run_graph(
                             node_id: Some(node_id.clone()),
                             status: Some(RunStatus::Succeeded),
                             message: None,
-                            data,
+                            data: None,
                         });
                     }
                     Err(e) => {
-                        set_node_status(
+                        let _ = set_node_status(
                             &run_c,
+                            &idx_map,
                             &node_id,
                             RunStatus::Failed,
                             Some(input_for_log),
                             None,
                             Some(e.to_string()),
+                            max_bytes,
                         )
                         .await;
                         events_c.publish(RunEvent {
@@ -329,37 +407,61 @@ async fn run_graph(
                 }
 
                 (node_id, result)
-            }));
+            });
+            in_flight += 1;
         }
 
-        for fut in futs {
-            let (node_id, result) = fut.await.map_err(|e| NodeError::msg(e.to_string()))?;
-            remaining.remove(&node_id);
-            match result {
-                Ok(NodeResult { outputs: outs }) => {
-                    if outs.is_empty() {
-                        outputs.set(&node_id, None, vec![]);
-                        unlock_children(&node_id, None, &children, &mut indegree, &mut ready, &remaining);
-                    } else {
-                        for o in &outs {
-                            let handle = o.output_handle.as_deref();
-                            outputs.set(&node_id, handle, o.items.clone());
-                            last_output = Value::Array(o.items.clone());
-                            unlock_children(
-                                &node_id,
-                                handle,
-                                &children,
-                                &mut indegree,
-                                &mut ready,
-                                &remaining,
-                            );
-                        }
+        if in_flight == 0 {
+            if remaining.is_empty() {
+                break;
+            }
+            if ready.is_empty() {
+                return Err(NodeError::msg(
+                    "deadlock: no ready nodes (unsupported cycle or join)",
+                ));
+            }
+            continue;
+        }
+
+        let Some(joined) = join_set.join_next().await else {
+            break;
+        };
+        in_flight = in_flight.saturating_sub(1);
+        let (node_id, result) = joined.map_err(|e| NodeError::msg(e.to_string()))?;
+        remaining.remove(&node_id);
+        match result {
+            Ok(NodeResult { outputs: outs }) => {
+                if outs.is_empty() {
+                    outputs.set(&node_id, None, vec![]);
+                    unlock_children(
+                        &node_id,
+                        None,
+                        &children,
+                        &mut indegree,
+                        &mut ready,
+                        &remaining,
+                    );
+                } else {
+                    for o in outs {
+                        let handle = o.output_handle.as_deref();
+                        last_output = Value::Array(o.items.clone());
+                        outputs.set(&node_id, handle, o.items);
+                        unlock_children(
+                            &node_id,
+                            handle,
+                            &children,
+                            &mut indegree,
+                            &mut ready,
+                            &remaining,
+                        );
                     }
                 }
-                Err(e) => {
-                    error!(node_id = %node_id, error = %e, "node failed");
-                    return Err(e);
-                }
+            }
+            Err(e) => {
+                error!(node_id = %node_id, error = %e, "node failed");
+                cancel.cancel();
+                while join_set.join_next().await.is_some() {}
+                return Err(e);
             }
         }
     }
@@ -410,7 +512,6 @@ fn unlock_children(
 ) {
     if let Some(list) = children.get(source) {
         for (target, edge_handle) in list {
-            // Branched outputs only follow edges with matching sourceHandle.
             let matches = match (produced_handle, edge_handle.as_deref()) {
                 (Some(p), Some(h)) => p == h,
                 (Some(_), None) => false,
@@ -446,7 +547,6 @@ fn ui_output_from_node_result(nr: &NodeResult) -> Value {
             .unwrap_or_else(|| "main".into());
         map.insert(key, Value::Array(out.items.clone()));
     }
-    // Keep a flat `items` alias from the first port for NDV table/schema.
     let first_items = nr
         .outputs
         .first()
@@ -458,35 +558,65 @@ fn ui_output_from_node_result(nr: &NodeResult) -> Value {
     })
 }
 
+fn maybe_truncate_payload(value: Option<Value>, max_bytes: usize) -> Option<Value> {
+    let Some(v) = value else {
+        return None;
+    };
+    match serde_json::to_vec(&v) {
+        Ok(bytes) if bytes.len() > max_bytes => {
+            warn!(
+                size = bytes.len(),
+                max_bytes,
+                "node payload exceeds max_payload_bytes; truncating in run state"
+            );
+            Some(json!({
+                "_truncated": true,
+                "originalBytes": bytes.len(),
+                "maxBytes": max_bytes,
+            }))
+        }
+        _ => Some(v),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn set_node_status(
     run: &Arc<tokio::sync::Mutex<botflow_workflow_model::RunDoc>>,
+    node_index: &HashMap<String, usize>,
     node_id: &str,
     status: RunStatus,
     input: Option<Value>,
     output: Option<Value>,
     error: Option<String>,
+    max_payload_bytes: usize,
 ) {
+    let input = maybe_truncate_payload(input, max_payload_bytes);
+    let output = maybe_truncate_payload(output, max_payload_bytes);
     let mut run = run.lock().await;
-    if let Some(ns) = run.node_states.iter_mut().find(|n| n.node_id == node_id) {
-        ns.status = status;
-        if matches!(status, RunStatus::Running) {
-            ns.started_at = Some(Utc::now());
-            ns.attempt += 1;
-        }
-        if matches!(
-            status,
-            RunStatus::Succeeded | RunStatus::Failed | RunStatus::Cancelled
-        ) {
-            ns.finished_at = Some(Utc::now());
-        }
-        if input.is_some() {
-            ns.input = input;
-        }
-        if output.is_some() {
-            ns.output = output;
-        }
-        if error.is_some() {
-            ns.error = error;
-        }
+    let Some(&idx) = node_index.get(node_id) else {
+        return;
+    };
+    let Some(ns) = run.node_states.get_mut(idx) else {
+        return;
+    };
+    ns.status = status;
+    if matches!(status, RunStatus::Running) {
+        ns.started_at = Some(Utc::now());
+        ns.attempt += 1;
+    }
+    if matches!(
+        status,
+        RunStatus::Succeeded | RunStatus::Failed | RunStatus::Cancelled
+    ) {
+        ns.finished_at = Some(Utc::now());
+    }
+    if input.is_some() {
+        ns.input = input;
+    }
+    if output.is_some() {
+        ns.output = output;
+    }
+    if error.is_some() {
+        ns.error = error;
     }
 }

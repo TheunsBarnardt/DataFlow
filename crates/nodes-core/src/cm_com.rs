@@ -8,20 +8,25 @@ use botflow_node_api::{
 use serde_json::{json, Value};
 use std::time::Duration;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct CmComNode {
-    client: Option<reqwest::Client>,
+    client: reqwest::Client,
+}
+
+impl Default for CmComNode {
+    fn default() -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .expect("reqwest client"),
+        }
+    }
 }
 
 impl CmComNode {
     fn http(&self) -> Result<reqwest::Client, NodeError> {
-        if let Some(c) = &self.client {
-            return Ok(c.clone());
-        }
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| NodeError::msg(e.to_string()))
+        Ok(self.client.clone())
     }
 }
 

@@ -1603,6 +1603,13 @@ const MCP_SETTINGS_DOC_ID: &str = "mcp";
 pub fn default_mcp_settings() -> serde_json::Value {
     serde_json::json!({
         "enabled": false,
+        "corsOrigins": [],
+        "rateLimitPerMinute": 60,
+        "requestTimeoutSeconds": 120,
+        "maxBodyBytes": 1_048_576,
+        "requireAuthInProduction": true,
+        "tools": {},
+        "allowThirdPartyEgress": false,
     })
 }
 

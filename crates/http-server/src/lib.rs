@@ -80,6 +80,8 @@ pub fn build_router(state: AppState, cfg: &HttpConfig) -> Router {
         app: state.clone(),
         jwt: cfg.jwt.clone(),
         auth_disabled: cfg.auth_disabled,
+        mcp_rate_limiter: botflow_application_services::McpRateLimiter::default(),
+        approval_store: botflow_application_services::ApprovalStore::default(),
     };
     let mut app = Router::new()
         .merge(routes::router(state.clone(), cfg.clone()))

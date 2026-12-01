@@ -20,7 +20,7 @@ members = [
 default-members = ["crates/desktop", "crates/app"]
 
 [workspace.package]
-version = "1.0.20"
+version = "1.0.21"
 edition = "2021"
 license = "UNLICENSED"
 authors = ["BotFlow"]
@@ -57,6 +57,27 @@ tiberius = { version = "0.12", default-features = false, features = ["chrono", "
 bb8 = "0.9"
 tokio-util = { version = "0.7", features = ["rt", "compat"] }
 cron = "0.12"
+lapin = "2"
+tokio-executor-trait = "2.1"
+async-reactor-trait = "1.1"
+moka = { version = "0.12", features = ["future"] }
+calamine = "0.28"
+rust_xlsxwriter = "0.79"
+# Pin <2.3: ZipFile<'a, R> breaks calamine 0.26.
+zip = { version = "=2.2.3", default-features = false, features = ["deflate"] }
+flate2 = "1"
+pdf-extract = "0.7"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+icalendar = "0.16"
+feed-rs = "2"
+rhai = { version = "1", features = ["sync"] }
+totp-rs = { version = "5", features = ["otpauth"] }
+suppaftp = "6"
+ldap3 = { version = "0.11", default-features = false, features = ["sync"] }
+notify = "6"
+redis = { version = "0.27", default-features = false, features = ["tokio-comp"] }
+async-imap = { version = "0.10", default-features = false, features = ["runtime-tokio"] }
+mail-parser = "0.9"
 
 # Workspace crates
 botflow-app = { path = "crates/app" }

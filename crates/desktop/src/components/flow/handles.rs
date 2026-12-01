@@ -122,7 +122,6 @@ pub fn is_trigger_type(ty: &str) -> bool {
             | "rssFeedTrigger"
             | "executeWorkflowTrigger"
             | "workflowTrigger"
-            | "n8nTrigger"
             | "interval"
             | "activationTrigger"
             | "simulateTrigger"
