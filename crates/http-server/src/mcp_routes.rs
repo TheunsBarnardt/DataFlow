@@ -187,8 +187,10 @@ struct McpCaller {
     actor_id: String,
     actor: String,
     permissions: Vec<String>,
-    /// Optional API project ids/slugs from API client projectMappings.
-    /// When non-empty, MCP list/get/execute/update is limited to that scope.
+    /// Full projectMappings from the user/API client (empty = unscoped admin-style).
+    project_mappings: Vec<Value>,
+    /// Project ids/slugs whose accessTypes include `mcp`.
+    /// When `project_mappings` is non-empty, MCP is limited to this set.
     project_scope: Vec<String>,
 }
 
@@ -215,7 +217,11 @@ impl McpCaller {
     }
 
     fn is_scoped(&self) -> bool {
-        !self.project_scope.is_empty()
+        !self.project_mappings.is_empty()
+    }
+
+    fn uses_mcp_mapping(&self) -> bool {
+        !self.project_mappings.is_empty()
     }
 
     fn scope_allows_project_ids(&self, ids: &[Option<&str>]) -> bool {
@@ -230,6 +236,18 @@ impl McpCaller {
                     .iter()
                     .any(|s| s.eq_ignore_ascii_case(id))
         })
+    }
+}
+
+fn mcp_caller_from_principal(actor_id: String, actor: String, permissions: Vec<String>, principal: &Value) -> McpCaller {
+    let project_mappings = storage::principal_project_mappings(principal);
+    let project_scope = storage::mcp_project_scope_from_mappings(&project_mappings);
+    McpCaller {
+        actor_id,
+        actor,
+        permissions,
+        project_mappings,
+        project_scope,
     }
 }
 
@@ -273,20 +291,48 @@ async fn ensure_workflow_in_scope(
             }));
         }
     };
-    let api_project_id = wf.api_project_id.as_deref();
-    if caller.scope_allows_project_ids(&[api_project_id]) {
-        return Ok(());
-    }
-    // Also allow if the parent API project's slug is in scope.
-    if let Some(pid) = api_project_id {
+    let api_project_id = wf.api_project_id.as_deref().unwrap_or("");
+    let flow_id = wf.id.as_deref().or(Some(workflow_id));
+    let mut slug = String::new();
+    let mut project_ok =
+        caller.scope_allows_project_ids(&[Some(api_project_id).filter(|s| !s.is_empty())]);
+    if let Some(pid) = wf.api_project_id.as_deref() {
         if let Ok(Some(project)) = storage::get_api_project(&state.app.db, pid).await {
-            let slug = project.get("slug").and_then(|v| v.as_str());
-            if caller.scope_allows_project_ids(&[Some(pid), slug]) {
-                return Ok(());
+            slug = project
+                .get("slug")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !project_ok {
+                project_ok = caller.scope_allows_project_ids(&[
+                    Some(pid),
+                    Some(slug.as_str()).filter(|s| !s.is_empty()),
+                ]);
             }
         }
     }
-    Err(deny_scope())
+    if !project_ok {
+        return Err(deny_scope());
+    }
+    // Level 3: mcp access type + same allowlist as HTTP Mapping.
+    if !storage::project_mapping_allows_mcp(
+        &caller.project_mappings,
+        api_project_id,
+        slug.as_str(),
+        None,
+        flow_id,
+    ) {
+        return Err(json!({
+            "content": [{
+                "type": "text",
+                "text": serde_json::to_string(&json!({
+                    "error": "Principal mapping does not allow this workflow via MCP. Enable access type mcp and allow the flow (or leave Allow flows empty for all) on the user/API client Mapping page."
+                })).unwrap_or_else(|_| "{\"error\":\"mcp mapping denied\"}".into())
+            }],
+            "isError": true
+        }));
+    }
+    Ok(())
 }
 
 fn filter_api_projects_by_scope(caller: &McpCaller, projects: Value) -> Value {
@@ -874,7 +920,7 @@ fn initialize_result(caller: &McpCaller, prefs_on: bool) -> Value {
         "Permission map:".to_string(),
         "- workflows.read → search_workflows, get_workflow_details, list_api_projects, get_api_project, list_variables, list_credentials, list_node_types, get_node_schema".to_string(),
         "- workflows.write → create/update_workflow, create/update_api_project, create_api_endpoints (any runtime-ready steps), bind_credential".to_string(),
-        "- execute → execute_workflow (target must be marked Available in MCP)".to_string(),
+        "- execute → execute_workflow (Mapping access type mcp + allowlist, or Available in MCP)".to_string(),
         "- settings.manage → Context preferences; upsert/delete variables".to_string(),
         "- api.invoke → published API projects (incl. Data Api /apis/{slug}; branch ACL on each call)".to_string(),
     ];
@@ -1028,7 +1074,13 @@ async fn call_tool(
             }
             match state
                 .app
-                .mcp_execute_workflow_for(id, input, &caller.permissions, Some(256_000))
+                .mcp_execute_workflow_for(
+                    id,
+                    input,
+                    &caller.permissions,
+                    Some(256_000),
+                    caller.uses_mcp_mapping(),
+                )
                 .await
             {
                 Ok(data) => Ok(text_result(true, data)),
@@ -1539,6 +1591,7 @@ fn admin_caller(sub: &str, label: &str) -> McpCaller {
         actor_id: sub.to_string(),
         actor: label.to_string(),
         permissions: vec!["*".into()],
+        project_mappings: vec![],
         project_scope: vec![],
     }
 }
@@ -1655,12 +1708,7 @@ async fn authorize_user(state: &HttpState, user_id: &str) -> Result<McpCaller, R
         .and_then(|v| v.as_str())
         .unwrap_or(user_id)
         .to_string();
-    let caller = McpCaller {
-        actor_id: resolved_id,
-        actor: label,
-        permissions: perms,
-        project_scope: vec![],
-    };
+    let caller = mcp_caller_from_principal(resolved_id, label, perms, &user);
     if !caller.can_use_mcp() {
         return Err(forbidden_no_capability());
     }
@@ -1721,27 +1769,7 @@ async fn mcp_caller_from_api_client(
         .and_then(|v| v.as_str())
         .unwrap_or("api-client")
         .to_string();
-    let project_scope = key
-        .get("projectMappings")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| {
-                    m.get("projectId")
-                        .or_else(|| m.get("apiProjectId"))
-                        .or_else(|| m.get("slug"))
-                        .and_then(|x| x.as_str())
-                        .map(|s| s.to_string())
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let caller = McpCaller {
-        actor_id: id,
-        actor: label,
-        permissions: perms,
-        project_scope,
-    };
+    let caller = mcp_caller_from_principal(id, label, perms, &key);
     if !caller.can_use_mcp() {
         return Err((
             StatusCode::FORBIDDEN,
@@ -1769,11 +1797,25 @@ mod tests {
     use super::*;
 
     fn scoped_caller(scope: &[&str]) -> McpCaller {
+        let project_scope: Vec<String> = scope.iter().map(|s| (*s).to_string()).collect();
+        let project_mappings = project_scope
+            .iter()
+            .map(|id| {
+                json!({
+                    "projectId": id,
+                    "mapped": true,
+                    "accessTypes": ["public", "mcp"],
+                    "allowedEndpointIds": [],
+                    "allowedFlowIds": [],
+                })
+            })
+            .collect();
         McpCaller {
             actor_id: "client".into(),
             actor: "client".into(),
             permissions: vec!["workflows.read".into(), "execute".into()],
-            project_scope: scope.iter().map(|s| (*s).to_string()).collect(),
+            project_mappings,
+            project_scope,
         }
     }
 

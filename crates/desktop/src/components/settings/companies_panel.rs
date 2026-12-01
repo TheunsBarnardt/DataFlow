@@ -5,9 +5,10 @@ use super::company_properties::{
     CompanyStatusPage,
 };
 use super::principal_properties::PropertiesActions;
+use crate::components::icons::Search;
 use crate::components::ui::{
     parse_phone_number, Alert, AlertDescription, AlertVariant, Button, ButtonVariant, Card,
-    CardContent, ConfirmDeleteDialog, Country, Empty, EmptyDescription, PhoneNumber,
+    CardContent, ConfirmDeleteDialog, Country, Empty, EmptyDescription, Input, PhoneNumber,
 };
 
 fn json_str(v: &serde_json::Value, key: &str) -> String {
@@ -24,6 +25,7 @@ pub fn CompaniesPanel() -> Element {
     let mut err = use_signal(|| None::<String>);
     let mut busy = use_signal(|| false);
     let mut confirm_delete = use_signal(|| None::<(String, String)>);
+    let mut query = use_signal(String::new);
 
     let mut editor_open = use_signal(|| false);
     let mut editing_id = use_signal(|| None::<String>);
@@ -166,10 +168,34 @@ pub fn CompaniesPanel() -> Element {
     };
 
     let creating = editing_id().is_none();
+    let q = query().trim().to_lowercase();
+    let filtered_companies: Vec<serde_json::Value> = companies()
+        .into_iter()
+        .filter(|c| {
+            if q.is_empty() {
+                return true;
+            }
+            let hay = [
+                json_str(c, "id"),
+                json_str(c, "name"),
+                json_str(c, "externalRef"),
+                json_str(c, "email"),
+                json_str(c, "phone"),
+                json_str(c, "industry"),
+                json_str(c, "type"),
+                json_str(c, "city"),
+                json_str(c, "country"),
+                json_str(c, "status"),
+            ]
+            .join(" ")
+            .to_lowercase();
+            hay.contains(&q)
+        })
+        .collect();
 
     rsx! {
         div { class: "flex h-full min-h-0 flex-1 flex-col overflow-auto",
-            div { class: "flex items-start justify-between gap-4 border-b px-8 py-5",
+            div { class: "flex flex-wrap items-start justify-between gap-4 border-b px-8 py-5",
                 div {
                     h1 { class: "text-[1.75rem] font-normal leading-[1.25] tracking-normal",
                         "Companies"
@@ -178,7 +204,18 @@ pub fn CompaniesPanel() -> Element {
                         "Tenants that scope users, API keys, and access — with basic CRM company details."
                     }
                 }
-                Button { onclick: open_create, "New company" }
+                div { class: "flex items-center gap-2",
+                    div { class: "relative",
+                        Search { class: Some("pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground".into()) }
+                        Input {
+                            class: Some("w-56 pl-8".into()),
+                            placeholder: Some("Search companies…".into()),
+                            value: query(),
+                            oninput: move |e: FormEvent| query.set(e.value()),
+                        }
+                    }
+                    Button { onclick: open_create, "New company" }
+                }
             }
 
             if !editor_open() {
@@ -275,8 +312,12 @@ pub fn CompaniesPanel() -> Element {
                     Empty { class: Some("border py-10".into()),
                         EmptyDescription { "No companies yet." }
                     }
+                } else if filtered_companies.is_empty() {
+                    Empty { class: Some("border py-10".into()),
+                        EmptyDescription { "No companies match your search." }
+                    }
                 } else {
-                    for c in companies() {
+                    for c in filtered_companies {
                         {
                             let id = json_str(&c, "id");
                             let cname = json_str(&c, "name");
@@ -354,7 +395,9 @@ pub fn CompaniesPanel() -> Element {
             if let Some((id, label)) = confirm_delete() {
                 ConfirmDeleteDialog {
                     title: "Delete company?".to_string(),
-                    description: format!("Delete {label}? This cannot be undone."),
+                    description: format!(
+                        "Delete {label}? Company is cleared from users and API clients that reference it."
+                    ),
                     on_cancel: move |_| confirm_delete.set(None),
                     on_confirm: move |_| {
                         let id = id.clone();

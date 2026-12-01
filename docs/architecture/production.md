@@ -26,36 +26,49 @@ Backup MongoDB (`mongodump` / Atlas snapshots). Workflow JSON export from UI for
 - HTTP SSRF guard (`HTTP_ALLOW_PRIVATE=false` in prod)
 - LLM allowlist `LLM_MODEL_ALLOWLIST`
 
-## Windows MSI installers
+## Windows deploy packages
 
-Prereqs: Rust toolchain, [dioxus-cli](https://dioxuslabs.com/) (`dx`), [WiX Toolset v3](https://wixtoolset.org/docs/wix3/) (`candle` / `light`) for the server MSI.
+Prereqs: Rust toolchain only (no WiX / MSI).
 
 ```powershell
-# Both MSIs → dist\msi\
-.\scripts\build-msi.ps1
+# All roles → dist\desktop\, dist\server\, dist\worker\
+.\scripts\build-deploy.ps1
 
 # Or separately:
-.\scripts\build-msi-desktop.ps1
-.\scripts\build-msi-server.ps1
+.\scripts\build-deploy-desktop.ps1
+.\scripts\build-deploy-server.ps1
+.\scripts\build-deploy-worker.ps1
 ```
 
-From VS Code / Cursor: Run and Debug → **Build Production MSI — Desktop / Server / All**, or Terminal → Run Task → `msi: desktop` / `msi: server` / `msi: all`.
+From VS Code / Cursor: Run and Debug → **Build Production — Desktop / Server / Worker / All**, or Terminal → Run Task → `deploy: desktop` / `deploy: server` / `deploy: worker` / `deploy: all`.
 
-| MSI | Contents | Notes |
-|-----|----------|-------|
-| Desktop (`dx bundle` → MSI) | `botflow.exe` + WebView2 bootstrap | Embedded loopback engine on launch |
-| Server (`packaging/server-wix`) | `botflow-server.exe` | Registers Windows Service **`BotFlowServer`** (display name Otto1890 Flow Server; auto-start, LocalSystem) |
+| Folder | Contents | Notes |
+|--------|----------|-------|
+| `dist\desktop\` | `botflow.exe` + `assets\` | Run from that folder (cwd-relative asset lookup). Embedded loopback engine on launch. |
+| `dist\server\` | `botflow-server.exe` + `server.env.example` | Headless API. Copy example → `server.env` (or set process env). |
+| `dist\worker\` | `botflow-worker.exe` + `worker.env.example` | RabbitMQ consumer. Requires `RABBITMQ_URL` + Mongo + `CREDENTIALS_KEY`. |
 
-### Server service config
-1. Install the Server MSI (elevated).
-2. Copy `%ProgramData%\BotFlow\server.env.example` → `%ProgramData%\BotFlow\server.env` and edit (`MONGODB_URI`, JWT, etc.).
+### Server config
+1. Copy `dist\server\` to the host.
+2. Copy `server.env.example` → `server.env` next to the exe (or to `%ProgramData%\BotFlow\server.env`) and edit (`MONGODB_URI`, JWT, etc.).
 3. `botflow-server` loads `server.env` on startup for any variables not already set in the process environment.
-4. Start/restart: `sc start BotFlowServer` (or Services MMC). Console/debug: `botflow-server.exe --console`.
+4. Console: `.\botflow-server.exe --console`. Optional Windows Service (elevated):
+
+```powershell
+sc create BotFlowServer binPath= "C:\Path\To\botflow-server.exe" start= auto
+sc start BotFlowServer
+```
+
 5. Health: `GET http://127.0.0.1:8788/api/v1/health` (or the `HOST`/`PORT` you configured).
+
+### Worker config
+1. Copy `dist\worker\` to the host.
+2. Copy `worker.env.example` → process env (or load via your process manager) and edit.
+3. Run `.\botflow-worker.exe`.
 
 MongoDB and RabbitMQ are **not** bundled; install locally or point env URLs at managed services.
 
-## Headless engine (no MSI)
+## Headless engine (dev / without staging)
 ```powershell
 cargo build --release -p botflow-app
 $env:MONGODB_URI="mongodb://127.0.0.1:27017/botflow"

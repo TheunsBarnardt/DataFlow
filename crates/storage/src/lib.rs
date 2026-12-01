@@ -11,11 +11,13 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tracing::info;
 
 mod audit;
+mod mongodb_admin;
 mod platform_auth;
 mod preferences;
 mod principals;
 mod threads;
 pub use audit::*;
+pub use mongodb_admin::*;
 pub use platform_auth::*;
 pub use preferences::*;
 pub use principals::*;
@@ -1459,6 +1461,36 @@ pub async fn insert_user(db: &Db, mut doc: Document) -> Result<serde_json::Value
     }
     users_coll(db).insert_one(doc.clone()).await?;
     user_document_to_json(doc)
+}
+
+/// Delete a user and cascade linked identities, refresh tokens, and owned API keys.
+pub async fn delete_user(db: &Db, id: &str) -> Result<bool> {
+    let deleted = users_coll(db)
+        .delete_one(user_id_filter(id))
+        .await?
+        .deleted_count
+        > 0;
+    if !deleted {
+        return Ok(false);
+    }
+    cascade_clear_user_refs(db, id).await?;
+    Ok(true)
+}
+
+async fn cascade_clear_user_refs(db: &Db, user_id: &str) -> Result<()> {
+    let _ = botflow_db(db)
+        .collection::<Document>("linked_identities")
+        .delete_many(doc! { "principalId": user_id })
+        .await?;
+    let _ = botflow_db(db)
+        .collection::<Document>("refresh_tokens")
+        .delete_many(doc! { "principalId": user_id })
+        .await?;
+    // API clients created for / owned by this user.
+    let _ = instance_api_keys_coll(db)
+        .delete_many(doc! { "userId": user_id })
+        .await?;
+    Ok(())
 }
 
 pub async fn upsert_local_user_profile(

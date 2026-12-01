@@ -6,6 +6,7 @@ mod context_panel;
 mod cutover_panel;
 mod dataflow_api_panel;
 mod mcp_panel;
+mod mongodb_panel;
 mod principal_properties;
 mod profile_panel;
 mod roles_panel;

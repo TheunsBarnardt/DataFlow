@@ -37,6 +37,7 @@ pub fn project_access_types() -> Value {
         { "id": "reader", "label": "reader", "description": "Read-only calls: GET, HEAD, OPTIONS" },
         { "id": "writer", "label": "writer", "description": "Invoke any HTTP method on allowed APIs" },
         { "id": "owner", "label": "owner", "description": "Full invoke plus manage project settings" },
+        { "id": "mcp", "label": "mcp", "description": "Same allowed APIs/flows via MCP (execute / api.invoke clients)" },
     ])
 }
 
@@ -148,26 +149,19 @@ fn method_allowed_by_access_types(access_types: &[String], method: &str) -> bool
     false
 }
 
-/// Level 1–3 mapping check for an API call.
-pub fn project_mapping_allows(
-    mappings: &[Value],
+fn find_mapped_project<'a>(
+    mappings: &'a [Value],
     project_id: &str,
     project_slug: &str,
-    method: &str,
-    endpoint_id: Option<&str>,
-    flow_id: Option<&str>,
-) -> bool {
-    let Some(m) = mappings.iter().find(|m| {
+) -> Option<&'a Value> {
+    mappings.iter().find(|m| {
         let pid = m.get("projectId").and_then(|v| v.as_str()).unwrap_or("");
         m.get("mapped").and_then(|v| v.as_bool()).unwrap_or(true)
             && (pid == project_id || pid == project_slug || pid == "*")
-    }) else {
-        return false;
-    };
-    let types = str_vec(m, "accessTypes");
-    if !method_allowed_by_access_types(&types, method) {
-        return false;
-    }
+    })
+}
+
+fn level3_allows(m: &Value, endpoint_id: Option<&str>, flow_id: Option<&str>) -> bool {
     let endpoints = str_vec(m, "allowedEndpointIds");
     let flows = str_vec(m, "allowedFlowIds");
     if endpoints.is_empty() && flows.is_empty() {
@@ -188,6 +182,61 @@ pub fn project_mapping_allows(
         return false;
     }
     true
+}
+
+/// Level 1–3 mapping check for an API call.
+pub fn project_mapping_allows(
+    mappings: &[Value],
+    project_id: &str,
+    project_slug: &str,
+    method: &str,
+    endpoint_id: Option<&str>,
+    flow_id: Option<&str>,
+) -> bool {
+    let Some(m) = find_mapped_project(mappings, project_id, project_slug) else {
+        return false;
+    };
+    let types = str_vec(m, "accessTypes");
+    if !method_allowed_by_access_types(&types, method) {
+        return false;
+    }
+    level3_allows(m, endpoint_id, flow_id)
+}
+
+/// MCP channel check: requires `mcp` access type + same endpoint/flow allowlist as HTTP.
+/// `mcp` is orthogonal to reader/writer/owner (does not grant HTTP by itself).
+pub fn project_mapping_allows_mcp(
+    mappings: &[Value],
+    project_id: &str,
+    project_slug: &str,
+    endpoint_id: Option<&str>,
+    flow_id: Option<&str>,
+) -> bool {
+    let Some(m) = find_mapped_project(mappings, project_id, project_slug) else {
+        return false;
+    };
+    let types = str_vec(m, "accessTypes");
+    if !types.iter().any(|t| t == "mcp") {
+        return false;
+    }
+    level3_allows(m, endpoint_id, flow_id)
+}
+
+/// Project ids/slugs from mappings that include the `mcp` access type.
+pub fn mcp_project_scope_from_mappings(mappings: &[Value]) -> Vec<String> {
+    mappings
+        .iter()
+        .filter(|m| m.get("mapped").and_then(|v| v.as_bool()).unwrap_or(true))
+        .filter(|m| str_vec(m, "accessTypes").iter().any(|t| t == "mcp"))
+        .filter_map(|m| {
+            m.get("projectId")
+                .or_else(|| m.get("apiProjectId"))
+                .or_else(|| m.get("slug"))
+                .and_then(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .collect()
 }
 
 /// Principal status/connect gates.
@@ -786,6 +835,43 @@ mod tests {
         assert!(!project_mapping_allows(
             &mappings, "p2", "other", "GET", None, None
         ));
+    }
+
+    #[test]
+    fn mcp_access_type_is_orthogonal_to_http() {
+        let mappings = vec![json!({
+            "projectId": "p1",
+            "mapped": true,
+            "accessTypes": ["public", "mcp"],
+            "allowedEndpointIds": [],
+            "allowedFlowIds": ["flow-1"],
+        })];
+        // mcp alone does not grant HTTP invoke
+        assert!(!project_mapping_allows(
+            &mappings, "p1", "slug", "GET", None, Some("flow-1")
+        ));
+        assert!(project_mapping_allows_mcp(
+            &mappings, "p1", "slug", None, Some("flow-1")
+        ));
+        assert!(!project_mapping_allows_mcp(
+            &mappings, "p1", "slug", None, Some("flow-2")
+        ));
+        assert_eq!(mcp_project_scope_from_mappings(&mappings), vec!["p1".to_string()]);
+    }
+
+    #[test]
+    fn mcp_scope_empty_without_mcp_type() {
+        let mappings = vec![json!({
+            "projectId": "p1",
+            "mapped": true,
+            "accessTypes": ["writer"],
+            "allowedEndpointIds": [],
+            "allowedFlowIds": [],
+        })];
+        assert!(!project_mapping_allows_mcp(
+            &mappings, "p1", "slug", Some("e1"), None
+        ));
+        assert!(mcp_project_scope_from_mappings(&mappings).is_empty());
     }
 
     #[test]

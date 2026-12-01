@@ -7,27 +7,11 @@ use super::context_panel::ContextPanel;
 use super::cutover_panel::CutoverPanel;
 use super::dataflow_api_panel::DataFlowApiPanel;
 use super::mcp_panel::McpPanel;
+use super::mongodb_panel::MongodbPanel;
 use super::profile_panel::ProfilePanel;
 use super::roles_panel::RolesPanel;
 use super::settings_nav::SettingsPageId;
 use super::users_panel::UsersPanel;
-
-#[component]
-fn StubPage(title: &'static str, description: &'static str) -> Element {
-    rsx! {
-        div { class: "flex h-full min-h-0 flex-1 flex-col overflow-auto",
-            div { class: "border-b px-8 py-5",
-                h1 { class: "text-[1.75rem] font-normal leading-[1.25]", "{title}" }
-                p { class: "mt-1 text-sm leading-[1.35] text-muted-foreground", "{description}" }
-            }
-            div { class: "flex min-h-0 flex-1 p-6",
-                div { class: "flex w-full flex-1 items-center justify-center rounded-lg border border-dashed p-6 text-sm text-muted-foreground",
-                    "Coming soon."
-                }
-            }
-        }
-    }
-}
 
 #[component]
 pub fn SettingsPanel(
@@ -60,11 +44,8 @@ pub fn SettingsPanel(
                 ContextPanel {}
             } else if page == SettingsPageId::Api {
                 DataFlowApiPanel {}
-            } else if page == SettingsPageId::Policies {
-                StubPage {
-                    title: "Policies",
-                    description: "Security policies for credentials, sharing, and execution.",
-                }
+            } else if page == SettingsPageId::MongoDb && is_admin {
+                MongodbPanel {}
             } else {
                 ProfilePanel {}
             }

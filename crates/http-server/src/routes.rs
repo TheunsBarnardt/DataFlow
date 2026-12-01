@@ -127,7 +127,10 @@ pub fn router(app: AppState, cfg: crate::HttpConfig) -> Router {
         .route("/api/v1/insights", get(insights))
         .route("/api/me", get(me).patch(patch_me))
         .route("/api/users", get(list_users_handler).post(create_user_handler))
-        .route("/api/users/{id}", patch(patch_user_handler))
+        .route(
+            "/api/users/{id}",
+            patch(patch_user_handler).delete(delete_user_handler),
+        )
         .route(
             "/api/settings/authentication",
             get(get_authentication_settings_handler).patch(patch_authentication_settings_handler),
@@ -174,6 +177,7 @@ pub fn router(app: AppState, cfg: crate::HttpConfig) -> Router {
         .merge(crate::platform_auth_routes::platform_auth_router())
         .merge(crate::agent_routes::router())
         .merge(crate::mcp_routes::router())
+        .merge(crate::mongodb_routes::router())
         .merge(crate::context_routes::router())
         .with_state(state)
 }
@@ -847,6 +851,56 @@ async fn patch_user_handler(
             Json(json!({ "user": updated })).into_response()
         }
         Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+async fn delete_user_handler(
+    State(state): State<HttpState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = require_permission(&state, &user, "roles.manage").await {
+        return r;
+    }
+    if id == user.sub || (id == LOCAL_USER_ID && state.auth_disabled) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "cannot delete the signed-in user" })),
+        )
+            .into_response();
+    }
+    let before = botflow_storage::find_user_by_id(&state.app.db, &id)
+        .await
+        .ok()
+        .flatten();
+    let rname = before
+        .as_ref()
+        .and_then(|u| {
+            u.get("username")
+                .and_then(|v| v.as_str())
+                .or_else(|| u.get("name").and_then(|v| v.as_str()))
+        })
+        .unwrap_or(&id)
+        .to_string();
+    match botflow_storage::delete_user(&state.app.db, &id).await {
+        Ok(true) => {
+            let (aid, alabel) = audit_actor(&user);
+            let _ = botflow_storage::record_change(
+                &state.app.db,
+                aid,
+                alabel,
+                "user",
+                "delete",
+                &id,
+                &rname,
+                before,
+                None,
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
         Err(e) => error_response(e),
     }
 }

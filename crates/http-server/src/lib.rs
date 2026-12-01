@@ -3,6 +3,7 @@ mod auth;
 mod context_routes;
 mod insights;
 mod mcp_routes;
+mod mongodb_routes;
 mod platform_auth_routes;
 mod public_apis;
 mod routes;

@@ -174,9 +174,9 @@
       "problemMatcher": []
     },
     {
-      "label": "msi: desktop",
+      "label": "deploy: desktop",
       "type": "shell",
-      "command": ".\\scripts\\build-msi-desktop.ps1",
+      "command": ".\\scripts\\build-deploy-desktop.ps1",
       "options": {
         "cwd": "${workspaceFolder}",
         "env": {
@@ -187,9 +187,9 @@
       "problemMatcher": []
     },
     {
-      "label": "msi: server",
+      "label": "deploy: server",
       "type": "shell",
-      "command": ".\\scripts\\build-msi-server.ps1",
+      "command": ".\\scripts\\build-deploy-server.ps1",
       "options": {
         "cwd": "${workspaceFolder}",
         "env": {
@@ -200,9 +200,22 @@
       "problemMatcher": []
     },
     {
-      "label": "msi: all",
+      "label": "deploy: worker",
       "type": "shell",
-      "command": ".\\scripts\\build-msi.ps1",
+      "command": ".\\scripts\\build-deploy-worker.ps1",
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": {
+          "CARGO_HTTP_CHECK_REVOKE": "false"
+        }
+      },
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "deploy: all",
+      "type": "shell",
+      "command": ".\\scripts\\build-deploy.ps1",
       "options": {
         "cwd": "${workspaceFolder}",
         "env": {

@@ -9,9 +9,3 @@ title = "Otto1890 Flow"
 identifier = "com.botflow.app"
 publisher = "Otto1890 Flow"
 icon = ["assets/icon.png"]
-
-# Fixed upgrade code — do not regenerate across releases or Windows treats
-# updates as a different product.
-# language defaults to en-US; do not use [["en-US", null]] — TOML has no null.
-[windows.wix]
-upgrade_code = "E59A55AE-14F6-4F86-8F53-DBC25DFEF2AE"

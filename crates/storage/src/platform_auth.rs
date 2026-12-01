@@ -293,11 +293,58 @@ pub async fn update_company(
 }
 
 pub async fn delete_company(db: &Db, id: &str) -> Result<bool> {
-    Ok(companies_coll(db)
+    let deleted = companies_coll(db)
         .delete_one(id_filter(id))
         .await?
         .deleted_count
-        > 0)
+        > 0;
+    if !deleted {
+        return Ok(false);
+    }
+    cascade_clear_company_refs(db, id).await?;
+    Ok(true)
+}
+
+/// Clear company refs on users and API clients after a company is removed.
+async fn cascade_clear_company_refs(db: &Db, company_id: &str) -> Result<()> {
+    let stamp = now();
+    let users = crate::users_coll(db);
+    let _ = users
+        .update_many(
+            doc! { "companyId": company_id },
+            doc! {
+                "$set": { "companyId": "", "companyName": "", "updatedAt": &stamp },
+            },
+        )
+        .await?;
+    let _ = users
+        .update_many(
+            doc! { "companyIds": company_id },
+            doc! {
+                "$pull": { "companyIds": company_id },
+                "$set": { "updatedAt": &stamp },
+            },
+        )
+        .await?;
+
+    let keys = botflow_db(db).collection::<Document>("instance_api_keys");
+    let _ = keys
+        .update_many(
+            doc! { "metadata.companyId": company_id },
+            doc! {
+                "$set": { "metadata.companyId": "", "updatedAt": &stamp },
+            },
+        )
+        .await?;
+    let _ = keys
+        .update_many(
+            doc! { "companyId": company_id },
+            doc! {
+                "$set": { "companyId": "", "updatedAt": &stamp },
+            },
+        )
+        .await?;
+    Ok(())
 }
 
 // --- Roles ---
@@ -441,11 +488,52 @@ pub async fn delete_role(db: &Db, id: &str) -> Result<bool> {
     if doc.get_bool("builtin").unwrap_or(false) {
         anyhow::bail!("cannot delete builtin role");
     }
-    Ok(roles_coll(db)
+    let deleted = roles_coll(db)
         .delete_one(id_filter(id))
         .await?
         .deleted_count
-        > 0)
+        > 0;
+    if !deleted {
+        return Ok(false);
+    }
+    cascade_clear_role_refs(db, id).await?;
+    Ok(true)
+}
+
+/// Remove a role id from users and API clients after the role is deleted.
+async fn cascade_clear_role_refs(db: &Db, role_id: &str) -> Result<()> {
+    let stamp = now();
+    let users = crate::users_coll(db);
+    let _ = users
+        .update_many(
+            doc! { "instanceRoleIds": role_id },
+            doc! {
+                "$pull": { "instanceRoleIds": role_id },
+                "$set": { "updatedAt": &stamp },
+            },
+        )
+        .await?;
+    // Legacy single `role` field — clear when it pointed at the deleted role.
+    let _ = users
+        .update_many(
+            doc! { "role": role_id },
+            doc! {
+                "$set": { "role": "editor", "updatedAt": &stamp },
+            },
+        )
+        .await?;
+
+    let keys = botflow_db(db).collection::<Document>("instance_api_keys");
+    let _ = keys
+        .update_many(
+            doc! { "instanceRoleIds": role_id },
+            doc! {
+                "$pull": { "instanceRoleIds": role_id },
+                "$set": { "updatedAt": &stamp },
+            },
+        )
+        .await?;
+    Ok(())
 }
 
 pub async fn permissions_for_role(db: &Db, role_id: &str) -> Result<Vec<String>> {

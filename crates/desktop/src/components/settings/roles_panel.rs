@@ -1,9 +1,10 @@
 use dioxus::prelude::*;
 
 use super::principal_properties::PropertiesActions;
+use crate::components::icons::Search;
 use crate::components::ui::{
     Alert, AlertDescription, AlertVariant, Button, ButtonVariant, Card, CardContent, Checkbox,
-    Empty, EmptyDescription, Input, Label,
+    ConfirmDeleteDialog, Empty, EmptyDescription, Input, Label,
 };
 
 fn json_str(v: &serde_json::Value, key: &str) -> String {
@@ -31,6 +32,8 @@ pub fn RolesPanel() -> Element {
     let mut loading = use_signal(|| true);
     let mut err = use_signal(|| None::<String>);
     let mut busy = use_signal(|| false);
+    let mut confirm_delete = use_signal(|| None::<(String, String)>);
+    let mut query = use_signal(String::new);
 
     let mut editor_open = use_signal(|| false);
     let mut editing_id = use_signal(|| None::<String>);
@@ -140,10 +143,28 @@ pub fn RolesPanel() -> Element {
     };
 
     let creating = editing_id().is_none();
+    let q = query().trim().to_lowercase();
+    let filtered_roles: Vec<serde_json::Value> = roles()
+        .into_iter()
+        .filter(|r| {
+            if q.is_empty() {
+                return true;
+            }
+            let hay = [
+                json_str(r, "id"),
+                json_str(r, "name"),
+                json_str(r, "description"),
+                perm_ids(r).join(" "),
+            ]
+            .join(" ")
+            .to_lowercase();
+            hay.contains(&q)
+        })
+        .collect();
 
     rsx! {
         div { class: "flex h-full min-h-0 flex-1 flex-col overflow-auto",
-            div { class: "flex items-start justify-between gap-4 border-b px-8 py-5",
+            div { class: "flex flex-wrap items-start justify-between gap-4 border-b px-8 py-5",
                 div {
                     h1 { class: "text-[1.75rem] font-normal leading-[1.25] tracking-normal",
                         "Instance Roles"
@@ -152,7 +173,18 @@ pub fn RolesPanel() -> Element {
                         "Studio-wide permissions (like SQL Server roles). API project access is configured per user or API client under Mapping."
                     }
                 }
-                Button { onclick: open_create, "New role" }
+                div { class: "flex items-center gap-2",
+                    div { class: "relative",
+                        Search { class: Some("pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground".into()) }
+                        Input {
+                            class: Some("w-56 pl-8".into()),
+                            placeholder: Some("Search roles…".into()),
+                            value: query(),
+                            oninput: move |e: FormEvent| query.set(e.value()),
+                        }
+                    }
+                    Button { onclick: open_create, "New role" }
+                }
             }
 
             if !editor_open() {
@@ -277,8 +309,12 @@ pub fn RolesPanel() -> Element {
                     Empty { class: Some("border py-10".into()),
                         EmptyDescription { "No roles yet." }
                     }
+                } else if filtered_roles.is_empty() {
+                    Empty { class: Some("border py-10".into()),
+                        EmptyDescription { "No roles match your search." }
+                    }
                 } else {
-                    for role in roles() {
+                    for role in filtered_roles {
                         {
                             let name = json_str(&role, "name");
                             let id = json_str(&role, "id");
@@ -287,6 +323,8 @@ pub fn RolesPanel() -> Element {
                             let perms = perm_ids(&role);
                             let perm_count = perms.len();
                             let id_edit = id.clone();
+                            let id_del = id.clone();
+                            let name_del = name.clone();
                             let name_edit = name.clone();
                             let desc_edit = desc.clone();
                             let perms_edit = perms.clone();
@@ -316,12 +354,55 @@ pub fn RolesPanel() -> Element {
                                                 },
                                                 "Properties"
                                             }
+                                            if !builtin {
+                                                Button {
+                                                    variant: ButtonVariant::Ghost,
+                                                    class: Some("h-8 text-xs text-destructive".into()),
+                                                    onclick: move |_| {
+                                                        confirm_delete.set(Some((id_del.clone(), name_del.clone())));
+                                                    },
+                                                    "Delete"
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
+                }
+            }
+
+            if let Some((id, label)) = confirm_delete() {
+                ConfirmDeleteDialog {
+                    title: "Delete role?".to_string(),
+                    description: format!(
+                        "Delete {label}? It is removed from every user and API client that had it."
+                    ),
+                    on_cancel: move |_| confirm_delete.set(None),
+                    on_confirm: move |_| {
+                        let id = id.clone();
+                        spawn(async move {
+                            match crate::api::delete_json(&format!("/api/roles/{id}")).await {
+                                Ok(_) => {
+                                    confirm_delete.set(None);
+                                    err.set(None);
+                                    if let Ok(v) = crate::api::get_json("/api/roles").await {
+                                        roles.set(
+                                            v.get("roles")
+                                                .and_then(|x| x.as_array())
+                                                .cloned()
+                                                .unwrap_or_default(),
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    confirm_delete.set(None);
+                                    err.set(Some(e));
+                                }
+                            }
+                        });
+                    },
                 }
             }
         }

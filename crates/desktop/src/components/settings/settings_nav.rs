@@ -11,7 +11,7 @@ pub enum SettingsPageId {
     Context,
     Chat,
     Api,
-    Policies,
+    MongoDb,
     Cutover,
 }
 
@@ -30,7 +30,7 @@ impl SettingsPageId {
             Self::Context => "context",
             Self::Chat => "chat",
             Self::Api => "api",
-            Self::Policies => "policies",
+            Self::MongoDb => "mongodb",
             Self::Cutover => "cutover",
         }
     }
@@ -48,7 +48,7 @@ impl SettingsPageId {
             "context" => Self::Context,
             "chat" => Self::Chat,
             "api" => Self::Api,
-            "policies" => Self::Policies,
+            "mongodb" | "policies" => Self::MongoDb,
             "cutover" => Self::Cutover,
             _ => Self::Profile,
         }
@@ -147,10 +147,10 @@ pub fn visible_settings_nav(is_admin: bool) -> Vec<SettingsNavGroup> {
             ],
         },
         SettingsNavGroup {
-            label: Some("Security"),
+            label: Some("Database"),
             items: vec![SettingsNavItem {
-                id: SettingsPageId::Policies,
-                label: "Policies",
+                id: SettingsPageId::MongoDb,
+                label: "MongoDB Management",
                 badge: None,
                 admin_only: true,
             }],

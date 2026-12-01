@@ -1,7 +1,7 @@
 # Reclaim disk space from Otto1890 Flow / Rust build leftovers.
 # - Stale Rust incremental session folders under target/debug|release/incremental
 # - Duplicate hashed artifacts in target/*/deps (fingerprint churn)
-# - Orphaned MSVC linker / rustc / WiX dirs left in %TEMP% after cancelled builds
+# - Orphaned MSVC linker / rustc dirs left in %TEMP% after cancelled builds
 #
 # Usage:
 #   .\scripts\clean-build-cache.ps1
@@ -46,16 +46,7 @@ foreach ($dir in $incrementalDirs) {
     }
 }
 
-# 2) Orphan WiX staging (server MSI)
-$wixStage = Join-Path $root "target\wix-server"
-if (Test-Path $wixStage) {
-    $mb = Get-DirSizeMB $wixStage
-    Write-Host "Removing $wixStage ($mb MB)..."
-    Remove-Item -LiteralPath $wixStage -Recurse -Force -ErrorAction SilentlyContinue
-    if (-not (Test-Path $wixStage)) { $freed += $mb }
-}
-
-# 3) Stale duplicate deps fingerprints (e.g. 15x libmongodb-*.rlib after rustflags churn)
+# 2) Stale duplicate deps fingerprints (e.g. 15x libmongodb-*.rlib after rustflags churn)
 $depsDirs = @(
     (Join-Path $root "target\debug\deps"),
     (Join-Path $root "target\release\deps")
@@ -91,7 +82,7 @@ foreach ($deps in $depsDirs) {
     }
 }
 
-# 4) %TEMP% leftovers from interrupted rustc / link.exe / cargo / WiX
+# 3) %TEMP% leftovers from interrupted rustc / link.exe / cargo
 $tempRoot = $env:TEMP
 if ($tempRoot -and (Test-Path $tempRoot)) {
     $candidates = Get-ChildItem -LiteralPath $tempRoot -Directory -ErrorAction SilentlyContinue |
@@ -105,14 +96,14 @@ if ($tempRoot -and (Test-Path $tempRoot)) {
             Select-Object -First 20
         $looksLikeBuild = $false
         foreach ($f in $sample) {
-            if ($f.Extension -match '^\.(pdb|obj|o|rcgu|exe|lib|rlib|dll|exp|ilk|wixobj|cab|msi)$' -or
-                $f.Name -match 'rustc|cargo|botflow|link\.exe|candle|light') {
+            if ($f.Extension -match '^\.(pdb|obj|o|rcgu|exe|lib|rlib|dll|exp|ilk)$' -or
+                $f.Name -match 'rustc|cargo|botflow|link\.exe') {
                 $looksLikeBuild = $true
                 break
             }
         }
         if (-not $looksLikeBuild) {
-            # Empty / near-empty rustc or WiX tempfile dirs
+            # Empty / near-empty rustc tempfile dirs
             $any = Get-ChildItem -LiteralPath $dir.FullName -Recurse -File -ErrorAction SilentlyContinue |
                 Select-Object -First 1
             if ($null -eq $any -and $dir.LastWriteTime -lt (Get-Date).AddHours(-1)) {

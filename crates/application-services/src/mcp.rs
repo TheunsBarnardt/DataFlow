@@ -176,16 +176,21 @@ impl AppState {
     }
 
     pub async fn mcp_execute_workflow(&self, id: &str, input: Value) -> Result<Value> {
-        self.mcp_execute_workflow_for(id, input, &[], None).await
+        self.mcp_execute_workflow_for(id, input, &[], None, false)
+            .await
     }
 
     /// Execute an MCP-exposed workflow with optional permission checks for SQL risk.
+    /// When `mapping_authorized` is true, the caller already passed user/API client
+    /// Mapping (`mcp` access type + allowlist), so the instance Available-in-MCP flag
+    /// is not required.
     pub async fn mcp_execute_workflow_for(
         &self,
         id: &str,
         input: Value,
         caller_permissions: &[String],
         max_output_bytes: Option<usize>,
+        mapping_authorized: bool,
     ) -> Result<Value> {
         use crate::mcp_capability::{
             with_mcp_trigger, workflow_sql_risk, TRIGGER_MCP,
@@ -196,9 +201,9 @@ impl AppState {
             .get_workflow(id)
             .await?
             .ok_or_else(|| anyhow!("workflow not found"))?;
-        if !wf.available_in_mcp.unwrap_or(false) {
+        if !mapping_authorized && !wf.available_in_mcp.unwrap_or(false) {
             return Err(anyhow!(
-                "workflow is not Available in MCP; enable it in Settings → Instance-level MCP"
+                "workflow is not Available in MCP; enable access type mcp on the user/API client Mapping page, or mark Available in MCP in Settings → Instance-level MCP"
             ));
         }
         if !wf.enabled {

@@ -69,6 +69,11 @@ fn client_timeout(path: &str) -> std::time::Duration {
     {
         // Credential / assistant probes can take longer than a normal API call.
         std::time::Duration::from_secs(60)
+    } else if path.contains("/settings/mongodb/backup")
+        || path.contains("/settings/mongodb/restore")
+    {
+        // Logical dump / restore can take a while on larger databases.
+        std::time::Duration::from_secs(300)
     } else {
         std::time::Duration::from_secs(15)
     }

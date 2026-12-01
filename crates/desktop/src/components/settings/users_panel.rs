@@ -5,9 +5,10 @@ use super::principal_properties::{
     MappingPage, ProjectMappingDraft, ProjectRow, PropertiesActions, PropertiesPage,
     PropertiesSidebar, StatusPage, UserGeneralPage,
 };
+use crate::components::icons::Search;
 use crate::components::ui::{
-    Alert, AlertDescription, AlertVariant, Button, ButtonVariant, Card, CardContent, Empty,
-    EmptyDescription,
+    Alert, AlertDescription, AlertVariant, Button, ButtonVariant, Card, CardContent,
+    ConfirmDeleteDialog, Empty, EmptyDescription, Input,
 };
 
 fn json_str(v: &serde_json::Value, key: &str) -> String {
@@ -65,6 +66,8 @@ pub fn UsersPanel() -> Element {
     let mut err = use_signal(|| None::<String>);
     let mut busy = use_signal(|| false);
 
+    let mut confirm_delete = use_signal(|| None::<(String, String)>);
+    let mut query = use_signal(String::new);
     let mut editor_open = use_signal(|| false);
     let mut editing_id = use_signal(|| None::<String>);
     let mut page = use_signal(|| PropertiesPage::General);
@@ -322,10 +325,31 @@ pub fn UsersPanel() -> Element {
     };
 
     let creating = editing_id().is_none();
+    let q = query().trim().to_lowercase();
+    let filtered_users: Vec<serde_json::Value> = users()
+        .into_iter()
+        .filter(|u| {
+            if q.is_empty() {
+                return true;
+            }
+            let hay = [
+                json_str(u, "username"),
+                json_str(u, "name"),
+                json_str(u, "email"),
+                json_str(u, "companyName"),
+                json_str(u, "companyId"),
+                json_str(u, "id"),
+                role_ids_from_principal(u).join(" "),
+            ]
+            .join(" ")
+            .to_lowercase();
+            hay.contains(&q)
+        })
+        .collect();
 
     rsx! {
         div { class: "flex h-full min-h-0 flex-1 flex-col overflow-auto",
-            div { class: "flex items-start justify-between gap-4 border-b px-8 py-5",
+            div { class: "flex flex-wrap items-start justify-between gap-4 border-b px-8 py-5",
                 div {
                     h1 { class: "text-[1.75rem] font-normal leading-[1.25] tracking-normal",
                         "Users"
@@ -334,7 +358,18 @@ pub fn UsersPanel() -> Element {
                         "Individuals who sign in with JWT + refresh. Configure instance roles, project mapping, and status like SQL Login Properties."
                     }
                 }
-                Button { onclick: open_create, "New user" }
+                div { class: "flex items-center gap-2",
+                    div { class: "relative",
+                        Search { class: Some("pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground".into()) }
+                        Input {
+                            class: Some("w-56 pl-8".into()),
+                            placeholder: Some("Search users…".into()),
+                            value: query(),
+                            oninput: move |e: FormEvent| query.set(e.value()),
+                        }
+                    }
+                    Button { onclick: open_create, "New user" }
+                }
             }
 
             if !editor_open() {
@@ -437,8 +472,12 @@ pub fn UsersPanel() -> Element {
                     Empty { class: Some("border py-10".into()),
                         EmptyDescription { "No users yet." }
                     }
+                } else if filtered_users.is_empty() {
+                    Empty { class: Some("border py-10".into()),
+                        EmptyDescription { "No users match your search." }
+                    }
                 } else {
-                    for u in users() {
+                    for u in filtered_users {
                         {
                             let id = user_id(&u);
                             let display = {
@@ -453,6 +492,8 @@ pub fn UsersPanel() -> Element {
                                 .count();
                             let active = user_active(&u);
                             let uid_edit = id.clone();
+                            let uid_del = id.clone();
+                            let name_del = display.clone();
                             let u_edit = u.clone();
                             rsx! {
                                 Card { class: Some("p-0".into()),
@@ -485,12 +526,53 @@ pub fn UsersPanel() -> Element {
                                                 },
                                                 "Properties"
                                             }
+                                            Button {
+                                                variant: ButtonVariant::Ghost,
+                                                class: Some("h-8 text-xs text-destructive".into()),
+                                                onclick: move |_| {
+                                                    confirm_delete.set(Some((uid_del.clone(), name_del.clone())));
+                                                },
+                                                "Delete"
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
+                }
+            }
+
+            if let Some((id, label)) = confirm_delete() {
+                ConfirmDeleteDialog {
+                    title: "Delete user?".to_string(),
+                    description: format!(
+                        "Delete {label}? Linked identities, sessions, and owned API clients are removed too."
+                    ),
+                    on_cancel: move |_| confirm_delete.set(None),
+                    on_confirm: move |_| {
+                        let id = id.clone();
+                        spawn(async move {
+                            match crate::api::delete_json(&format!("/api/users/{id}")).await {
+                                Ok(_) => {
+                                    confirm_delete.set(None);
+                                    err.set(None);
+                                    if let Ok(v) = crate::api::get_json("/api/users").await {
+                                        users.set(
+                                            v.get("users")
+                                                .and_then(|x| x.as_array())
+                                                .cloned()
+                                                .unwrap_or_default(),
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    confirm_delete.set(None);
+                                    err.set(Some(e));
+                                }
+                            }
+                        });
+                    },
                 }
             }
         }

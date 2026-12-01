@@ -169,9 +169,11 @@ const ACCESS_TYPES: &[(&str, &str)] = &[
     ("reader", "Read-only calls: GET, HEAD, OPTIONS"),
     ("writer", "Invoke any HTTP method on allowed APIs"),
     ("owner", "Full invoke plus manage project settings"),
+    ("mcp", "Same allowed APIs/flows via MCP"),
 ];
 
 /// Hierarchy rank: higher fully includes lower (owner > writer > reader > public).
+/// `mcp` is orthogonal (channel flag) and is never implied by owner/writer/reader.
 fn access_type_rank(id: &str) -> Option<u8> {
     match id {
         "public" => Some(0),
@@ -383,12 +385,12 @@ pub fn MappingPage(
                     "Access type membership for: {selected_label}"
                 }
                 p { class: "mb-2 text-[11px] text-muted-foreground",
-                    "Higher types include lower ones (owner ⊃ writer ⊃ reader ⊃ public)."
+                    "Higher types include lower ones (owner ⊃ writer ⊃ reader ⊃ public). mcp is separate — same allowed APIs/flows via MCP."
                 }
                 {
                     let implied = implied_access_types(&access);
                     rsx! {
-                        div { class: "grid max-h-36 grid-cols-2 gap-1 overflow-y-auto sm:grid-cols-4",
+                        div { class: "grid max-h-44 grid-cols-2 gap-1 overflow-y-auto sm:grid-cols-3 lg:grid-cols-5",
                             for (tid, desc) in ACCESS_TYPES {
                                 {
                                     let tid_s = (*tid).to_string();

@@ -241,7 +241,7 @@
       }
     },
     {
-      "name": "Build Production MSI \u2014 Desktop",
+      "name": "Build Production \u2014 Desktop",
       "type": "node",
       "request": "launch",
       "runtimeExecutable": "powershell",
@@ -250,7 +250,7 @@
         "-ExecutionPolicy",
         "Bypass",
         "-File",
-        "${workspaceFolder}/scripts/build-msi-desktop.ps1"
+        "${workspaceFolder}/scripts/build-deploy-desktop.ps1"
       ],
       "cwd": "${workspaceFolder}",
       "console": "integratedTerminal",
@@ -260,7 +260,7 @@
       }
     },
     {
-      "name": "Build Production MSI \u2014 Server",
+      "name": "Build Production \u2014 Server",
       "type": "node",
       "request": "launch",
       "runtimeExecutable": "powershell",
@@ -269,7 +269,7 @@
         "-ExecutionPolicy",
         "Bypass",
         "-File",
-        "${workspaceFolder}/scripts/build-msi-server.ps1"
+        "${workspaceFolder}/scripts/build-deploy-server.ps1"
       ],
       "cwd": "${workspaceFolder}",
       "console": "integratedTerminal",
@@ -279,7 +279,7 @@
       }
     },
     {
-      "name": "Build Production MSI \u2014 All",
+      "name": "Build Production \u2014 Worker",
       "type": "node",
       "request": "launch",
       "runtimeExecutable": "powershell",
@@ -288,7 +288,26 @@
         "-ExecutionPolicy",
         "Bypass",
         "-File",
-        "${workspaceFolder}/scripts/build-msi.ps1"
+        "${workspaceFolder}/scripts/build-deploy-worker.ps1"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "internalConsoleOptions": "neverOpen",
+      "env": {
+        "CARGO_HTTP_CHECK_REVOKE": "false"
+      }
+    },
+    {
+      "name": "Build Production \u2014 All",
+      "type": "node",
+      "request": "launch",
+      "runtimeExecutable": "powershell",
+      "runtimeArgs": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/build-deploy.ps1"
       ],
       "cwd": "${workspaceFolder}",
       "console": "integratedTerminal",
