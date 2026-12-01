@@ -220,10 +220,6 @@ impl McpCaller {
         !self.project_mappings.is_empty()
     }
 
-    fn uses_mcp_mapping(&self) -> bool {
-        !self.project_mappings.is_empty()
-    }
-
     fn scope_allows_project_ids(&self, ids: &[Option<&str>]) -> bool {
         if !self.is_scoped() {
             return true;
@@ -920,7 +916,7 @@ fn initialize_result(caller: &McpCaller, prefs_on: bool) -> Value {
         "Permission map:".to_string(),
         "- workflows.read → search_workflows, get_workflow_details, list_api_projects, get_api_project, list_variables, list_credentials, list_node_types, get_node_schema".to_string(),
         "- workflows.write → create/update_workflow, create/update_api_project, create_api_endpoints (any runtime-ready steps), bind_credential".to_string(),
-        "- execute → execute_workflow (Mapping access type mcp + allowlist, or Available in MCP)".to_string(),
+        "- execute → execute_workflow (Mapping access type mcp + allowlist; unscoped needs execute only)".to_string(),
         "- settings.manage → Context preferences; upsert/delete variables".to_string(),
         "- api.invoke → published API projects (incl. Data Api /apis/{slug}; branch ACL on each call)".to_string(),
     ];
@@ -1074,13 +1070,7 @@ async fn call_tool(
             }
             match state
                 .app
-                .mcp_execute_workflow_for(
-                    id,
-                    input,
-                    &caller.permissions,
-                    Some(256_000),
-                    caller.uses_mcp_mapping(),
-                )
+                .mcp_execute_workflow_for(id, input, &caller.permissions, Some(256_000))
                 .await
             {
                 Ok(data) => Ok(text_result(true, data)),

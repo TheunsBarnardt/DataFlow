@@ -118,7 +118,7 @@ fn rate_limit_zero_is_not_unlimited() {
 
 #[test]
 fn otto1890_data_api_tools_are_not_hardcoded_builtins() {
-    // Data Api MCP tools come from API Project endpoints (availableInMcp), not builtins.
+    // Data Api MCP tools come from API Project endpoints (Mapping mcp), not builtins.
     for name in [
         "list_my_branches",
         "search_clients",

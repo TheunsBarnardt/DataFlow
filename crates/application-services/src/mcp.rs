@@ -16,16 +16,10 @@ impl AppState {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let workflows = self.list_workflows().await?;
-        let exposed: Vec<Value> = workflows
-            .iter()
-            .filter(|w| w.available_in_mcp.unwrap_or(false))
-            .map(workflow_mcp_summary)
-            .collect();
         let all: Vec<Value> = workflows.iter().map(workflow_mcp_summary).collect();
         Ok(json!({
             "enabled": enabled,
             "serverPath": "/mcp-server/http",
-            "exposedCount": exposed.len(),
             "workflows": all,
             "permissionModel": "inherited",
             "permissionNotes": [
@@ -34,7 +28,7 @@ impl AppState {
                 "workflows.read → search_workflows, get_workflow_details, list_api_projects, get_api_project, list_variables (keys only), list_credentials, list_node_types, get_node_schema",
                 "workflows.write → create/update_workflow, create/update_api_project, create_api_endpoints (any runtime-ready steps)",
                 "credentials.manage → bind_credential (also requires workflows.write)",
-                "execute → execute_workflow (workflow must be Available in MCP)",
+                "execute → execute_workflow (Mapping access type mcp + allowlist on the user/API client; unscoped principals need execute only)",
                 "execute.sql / execute.sql.write → MCP workflows containing pure SQL / mutating SQL",
                 "api.invoke → call published API projects including Data Api (same as /apis/{slug}; branch ACL per call)",
                 "settings.manage → Context preferences; list_variables values; upsert/delete variables",
@@ -176,21 +170,19 @@ impl AppState {
     }
 
     pub async fn mcp_execute_workflow(&self, id: &str, input: Value) -> Result<Value> {
-        self.mcp_execute_workflow_for(id, input, &[], None, false)
+        self.mcp_execute_workflow_for(id, input, &[], None)
             .await
     }
 
-    /// Execute an MCP-exposed workflow with optional permission checks for SQL risk.
-    /// When `mapping_authorized` is true, the caller already passed user/API client
-    /// Mapping (`mcp` access type + allowlist), so the instance Available-in-MCP flag
-    /// is not required.
+    /// Execute a workflow over MCP with optional permission checks for SQL risk.
+    /// Callers with project mappings must already pass Mapping (`mcp` access type +
+    /// allowlist) at the MCP route; unscoped principals only need `execute`.
     pub async fn mcp_execute_workflow_for(
         &self,
         id: &str,
         input: Value,
         caller_permissions: &[String],
         max_output_bytes: Option<usize>,
-        mapping_authorized: bool,
     ) -> Result<Value> {
         use crate::mcp_capability::{
             with_mcp_trigger, workflow_sql_risk, TRIGGER_MCP,
@@ -201,11 +193,6 @@ impl AppState {
             .get_workflow(id)
             .await?
             .ok_or_else(|| anyhow!("workflow not found"))?;
-        if !mapping_authorized && !wf.available_in_mcp.unwrap_or(false) {
-            return Err(anyhow!(
-                "workflow is not Available in MCP; enable access type mcp on the user/API client Mapping page, or mark Available in MCP in Settings → Instance-level MCP"
-            ));
-        }
         if !wf.enabled {
             return Err(anyhow!("workflow is disabled"));
         }

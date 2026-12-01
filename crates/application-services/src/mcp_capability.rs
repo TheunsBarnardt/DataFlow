@@ -205,7 +205,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "execute_workflow",
-            description: "Run a workflow marked Available in MCP and wait up to 120s (requires execute).",
+            description: "Run a workflow allowed by Mapping access type mcp (or unscoped execute) and wait up to 120s (requires execute).",
             permission: "execute",
             risk: ToolRisk::Execute,
             egress: EgressClass::Restricted,
@@ -486,7 +486,7 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
             alt_permission: None,
         },
         // Data Api tools are API Project endpoints (accessFilter → mssqlStoredProc → popiaScrub)
-        // with availableInMcp — not hardcoded builtins.
+        // via Mapping access type mcp — not hardcoded builtins.
     ]
 }
 

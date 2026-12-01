@@ -19,7 +19,7 @@ Each endpoint workflow:
 1. Create an API project (any slug) with optional `kind: "dataApi"` + settings seed (domains, POPIA lists, principalPaths, …).
 2. Bind an MSSQL credential (database e.g. `Otto1890_DataApi`).
 3. Add endpoints with the three steps above (or run the seed helper).
-4. Serve via `/apis/{your-slug}/…` + Swagger; MCP via `availableInMcp`.
+4. Serve via `/apis/{your-slug}/…` + Swagger; MCP via Mapping access type `mcp` (+ allowlists).
 
 Seed helper:
 

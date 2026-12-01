@@ -2,59 +2,8 @@ use dioxus::prelude::*;
 
 use crate::components::ui::{
     Alert, AlertDescription, AlertVariant, Button, ButtonSize, ButtonVariant, Card, CardContent,
-    Empty, EmptyDescription, Input, Label, Switch,
+    Input, Label, Switch,
 };
-
-#[derive(Clone, PartialEq)]
-struct McpWorkflowRow {
-    id: String,
-    name: String,
-    description: String,
-    available: bool,
-    enabled: bool,
-}
-
-fn parse_workflows(v: &serde_json::Value) -> Vec<McpWorkflowRow> {
-    v.get("workflows")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|w| {
-            let id = w
-                .get("id")
-                .and_then(|x| x.as_str())
-                .or_else(|| w.get("_id").and_then(|x| x.as_str()))?
-                .to_string();
-            let name = w
-                .get("name")
-                .and_then(|x| x.as_str())
-                .unwrap_or("Untitled")
-                .to_string();
-            let description = w
-                .get("description")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string();
-            let available = w
-                .get("availableInMcp")
-                .or_else(|| w.get("availableInMCP"))
-                .and_then(|x| x.as_bool())
-                .unwrap_or(false);
-            let enabled = w
-                .get("enabled")
-                .and_then(|x| x.as_bool())
-                .unwrap_or(true);
-            Some(McpWorkflowRow {
-                id,
-                name,
-                description,
-                available,
-                enabled,
-            })
-        })
-        .collect()
-}
 
 fn server_url() -> String {
     format!(
@@ -84,12 +33,10 @@ fn cursor_snippet(url: &str) -> String {
 #[component]
 pub fn McpPanel() -> Element {
     let mut enabled = use_signal(|| false);
-    let mut workflows = use_signal(Vec::<McpWorkflowRow>::new);
     let mut loading = use_signal(|| true);
     let mut busy = use_signal(|| false);
     let mut err = use_signal(|| None::<String>);
     let mut ok_msg = use_signal(|| None::<String>);
-    let mut toggling_id = use_signal(|| None::<String>);
 
     let reload = move || {
         spawn(async move {
@@ -102,7 +49,6 @@ pub fn McpPanel() -> Element {
                             .and_then(|x| x.as_bool())
                             .unwrap_or(false),
                     );
-                    workflows.set(parse_workflows(&root));
                     err.set(None);
                 }
                 Err(e) => err.set(Some(e)),
@@ -117,7 +63,6 @@ pub fn McpPanel() -> Element {
 
     let url = server_url();
     let snippet = cursor_snippet(&url);
-    let exposed = workflows().iter().filter(|w| w.available).count();
 
     rsx! {
         div { class: "flex h-full min-h-0 flex-1 flex-col overflow-auto",
@@ -146,7 +91,7 @@ pub fn McpPanel() -> Element {
                             div { class: "min-w-0 flex-1",
                                 div { class: "text-sm font-medium", "MCP access" }
                                 p { class: "mt-1 text-xs text-muted-foreground",
-                                    "When enabled, authenticated clients get tools matching their permissions: read/search flows & API projects, create/edit flows & endpoints, bind credentials, manage $vars, execute (Available in MCP), and Context prefs."
+                                    "When enabled, authenticated clients get tools matching their permissions. Enable access type mcp on Mapping — it reuses that project's checked Allow API calls / Allow flows."
                                 }
                             }
                             Switch {
@@ -165,7 +110,6 @@ pub fn McpPanel() -> Element {
                                                         .and_then(|x| x.as_bool())
                                                         .unwrap_or(next),
                                                 );
-                                                workflows.set(parse_workflows(&root));
                                                 err.set(None);
                                                 ok_msg.set(Some(if next {
                                                     "MCP access enabled.".into()
@@ -203,9 +147,11 @@ pub fn McpPanel() -> Element {
                                             ". They are not shown again."
                                         }
                                         li {
-                                            "Below, mark workflows "
-                                            span { class: "font-medium text-foreground", "Available in MCP" }
-                                            " if the agent should run them (still requires the execute permission)."
+                                            "On the client's "
+                                            span { class: "font-medium text-foreground", "Mapping" }
+                                            " page, map the API project(s), enable access type "
+                                            span { class: "font-medium text-foreground", "mcp" }
+                                            ", and leave Allow flows / endpoints empty for all or list the ones the agent may use."
                                         }
                                         li {
                                             "In Cursor or Claude Desktop, open "
@@ -224,7 +170,7 @@ pub fn McpPanel() -> Element {
                                             ". MCP inherits that client's roles; there is no separate MCP grant."
                                         }
                                         li {
-                                            "Reload MCP in the agent (or restart Cursor/Claude). The agent can then search, create/update workflows, and execute allowed flows without Studio UI."
+                                            "Reload MCP in the agent (or restart Cursor/Claude). The agent can then search, create/update workflows, and execute flows allowed by Mapping without Studio UI."
                                         }
                                     }
                                     p { class: "text-xs text-muted-foreground",
@@ -285,91 +231,6 @@ pub fn McpPanel() -> Element {
                                     p { class: "text-xs text-muted-foreground",
                                         { "Prefer env vars for secrets (e.g. ${env:BOTFLOW_API_KEY}) instead of hardcoding keys in mcp.json." }
                                     }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Card {
-                    CardContent { class: Some("space-y-3 p-5".into()),
-                        div { class: "flex items-baseline justify-between gap-3",
-                            div {
-                                div { class: "text-sm font-medium", "Executable via MCP" }
-                                p { class: "mt-0.5 text-xs text-muted-foreground",
-                                    "{exposed} workflow(s) marked Available in MCP (clients still need the execute permission)"
-                                }
-                            }
-                        }
-
-                        if loading() {
-                            p { class: "text-sm text-muted-foreground", "Loading workflows…" }
-                        } else if workflows().is_empty() {
-                            Empty {
-                                EmptyDescription { "No workflows yet. Create a workflow, then enable Available in MCP here." }
-                            }
-                        } else {
-                            div { class: "divide-y rounded-md border",
-                                for w in workflows() {
-                                    {
-                                        let wid = w.id.clone();
-                                        let name = w.name.clone();
-                                        let desc = w.description.clone();
-                                        let available = w.available;
-                                        let wf_enabled = w.enabled;
-                                        let toggling = toggling_id().as_deref() == Some(wid.as_str());
-                                        rsx! {
-                                            div { class: "flex items-start justify-between gap-4 px-4 py-3",
-                                                div { class: "min-w-0 flex-1",
-                                                    div { class: "truncate text-sm font-medium",
-                                                        "{name}"
-                                                        if !wf_enabled {
-                                                            span { class: "ml-2 text-xs font-normal text-muted-foreground", "(disabled)" }
-                                                        }
-                                                    }
-                                                    if !desc.is_empty() {
-                                                        p { class: "mt-0.5 line-clamp-2 text-xs text-muted-foreground", "{desc}" }
-                                                    } else {
-                                                        p { class: "mt-0.5 font-mono text-[11px] text-muted-foreground", "{wid}" }
-                                                    }
-                                                }
-                                                div { class: "flex shrink-0 items-center gap-2",
-                                                    span { class: "text-xs text-muted-foreground", "Available in MCP" }
-                                                    Switch {
-                                                        checked: available,
-                                                        disabled: !enabled() || busy() || toggling,
-                                                        size: Some("sm".into()),
-                                                        on_checked_change: move |next: bool| {
-                                                            let id = wid.clone();
-                                                            toggling_id.set(Some(id.clone()));
-                                                            ok_msg.set(None);
-                                                            spawn(async move {
-                                                                let path = format!("/api/workflows/{id}/mcp");
-                                                                let body = serde_json::json!({ "availableInMcp": next });
-                                                                match crate::api::patch_json(&path, body).await {
-                                                                    Ok(_) => {
-                                                                        workflows.with_mut(|list| {
-                                                                            if let Some(row) = list.iter_mut().find(|r| r.id == id) {
-                                                                                row.available = next;
-                                                                            }
-                                                                        });
-                                                                        err.set(None);
-                                                                    }
-                                                                    Err(e) => err.set(Some(e)),
-                                                                }
-                                                                toggling_id.set(None);
-                                                            });
-                                                        },
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if !enabled() {
-                                p { class: "text-xs text-muted-foreground",
-                                    "Enable MCP access above before clients can use these workflows."
                                 }
                             }
                         }

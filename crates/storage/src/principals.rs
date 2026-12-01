@@ -37,7 +37,7 @@ pub fn project_access_types() -> Value {
         { "id": "reader", "label": "reader", "description": "Read-only calls: GET, HEAD, OPTIONS" },
         { "id": "writer", "label": "writer", "description": "Invoke any HTTP method on allowed APIs" },
         { "id": "owner", "label": "owner", "description": "Full invoke plus manage project settings" },
-        { "id": "mcp", "label": "mcp", "description": "Same allowed APIs/flows via MCP (execute / api.invoke clients)" },
+        { "id": "mcp", "label": "mcp", "description": "Reuse Allow API calls / Allow flows via MCP (execute / api.invoke clients)" },
     ])
 }
 
@@ -164,24 +164,28 @@ fn find_mapped_project<'a>(
 fn level3_allows(m: &Value, endpoint_id: Option<&str>, flow_id: Option<&str>) -> bool {
     let endpoints = str_vec(m, "allowedEndpointIds");
     let flows = str_vec(m, "allowedFlowIds");
+    // Empty both lists = all in project (within access types / mcp).
     if endpoints.is_empty() && flows.is_empty() {
         return true;
     }
-    if let Some(eid) = endpoint_id.filter(|s| !s.is_empty()) {
-        if endpoints.iter().any(|id| id == "*" || id == eid) {
+    // HTTP and MCP share the same checked Allow API calls + Allow flows lists.
+    // Match either resource id against the union (registry endpoint id and/or workflow id).
+    let mut allowed = endpoints;
+    allowed.extend(flows);
+    if allowed.iter().any(|id| id == "*") {
+        return true;
+    }
+    for id in [endpoint_id, flow_id]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if allowed.iter().any(|a| a == id) {
             return true;
         }
     }
-    if let Some(fid) = flow_id.filter(|s| !s.is_empty()) {
-        if flows.iter().any(|id| id == "*" || id == fid) {
-            return true;
-        }
-    }
-    // Level 3 partially set but this call's id not listed.
-    if endpoint_id.is_some() || flow_id.is_some() {
-        return false;
-    }
-    true
+    false
 }
 
 /// Level 1–3 mapping check for an API call.
@@ -843,7 +847,7 @@ mod tests {
             "projectId": "p1",
             "mapped": true,
             "accessTypes": ["public", "mcp"],
-            "allowedEndpointIds": [],
+            "allowedEndpointIds": ["ep-wf"],
             "allowedFlowIds": ["flow-1"],
         })];
         // mcp alone does not grant HTTP invoke
@@ -852,6 +856,10 @@ mod tests {
         ));
         assert!(project_mapping_allows_mcp(
             &mappings, "p1", "slug", None, Some("flow-1")
+        ));
+        // mcp reuses Allow API calls as well as Allow flows
+        assert!(project_mapping_allows_mcp(
+            &mappings, "p1", "slug", None, Some("ep-wf")
         ));
         assert!(!project_mapping_allows_mcp(
             &mappings, "p1", "slug", None, Some("flow-2")

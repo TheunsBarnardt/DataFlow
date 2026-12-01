@@ -53,7 +53,7 @@ pub fn default_permission_catalog() -> Value {
         { "id": "workflows.read", "label": "View workflows (Studio + MCP search/details)", "group": "studio" },
         { "id": "workflows.write", "label": "Create and edit workflows / API projects (Studio + MCP)", "group": "studio" },
         { "id": "credentials.manage", "label": "Manage credentials (including MCP bind_credential)", "group": "studio" },
-        { "id": "execute", "label": "Execute workflows (Studio + MCP when Available in MCP)", "group": "studio" },
+        { "id": "execute", "label": "Execute workflows (Studio + MCP when Mapping has access type mcp)", "group": "studio" },
         { "id": "execute.sql", "label": "Execute MCP workflows that contain pure SQL nodes", "group": "studio" },
         { "id": "execute.sql.write", "label": "Execute MCP workflows with mutating SQL", "group": "studio" },
         { "id": "api.invoke", "label": "Call API projects (HTTP + same rights via MCP clients)", "group": "api" },

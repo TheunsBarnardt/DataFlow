@@ -81,6 +81,113 @@ pub struct FlowRow {
     pub project_id: String,
 }
 
+/// Split linked workflows into Allow API calls (`kind=apiEndpoint`) vs Allow flows.
+/// Prefer registry endpoint rows when present; use workflow id for allowlist matching (MCP + HTTP).
+pub fn classify_project_resources(
+    project_id: &str,
+    registry_endpoints: &[serde_json::Value],
+    workflows: &[serde_json::Value],
+) -> (Vec<EndpointRow>, Vec<FlowRow>) {
+    let mut endpoint_ids = std::collections::HashSet::new();
+    let mut endpoints = Vec::new();
+
+    for ep in registry_endpoints {
+        let workflow_id = ep
+            .get("workflowId")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let registry_id = ep
+            .get("_id")
+            .and_then(|x| x.as_str())
+            .or_else(|| ep.get("id").and_then(|x| x.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        // Prefer workflow id so MCP execute + HTTP flow_id checks hit the same allowlist entry.
+        let id = workflow_id.or(registry_id).unwrap_or("").to_string();
+        if id.is_empty() {
+            continue;
+        }
+        let method = ep
+            .get("method")
+            .and_then(|x| x.as_str())
+            .unwrap_or("GET");
+        let path = ep.get("path").and_then(|x| x.as_str()).unwrap_or("");
+        let label = if path.is_empty() {
+            ep.get("summary")
+                .and_then(|x| x.as_str())
+                .unwrap_or(id.as_str())
+                .to_string()
+        } else {
+            format!("{method} {path}")
+        };
+        if endpoint_ids.insert(id.clone()) {
+            endpoints.push(EndpointRow {
+                id,
+                project_id: project_id.to_string(),
+                label,
+            });
+        }
+    }
+
+    let mut flows = Vec::new();
+    for w in workflows {
+        let id = w
+            .get("id")
+            .and_then(|x| x.as_str())
+            .or_else(|| w.get("_id").and_then(|x| x.as_str()))
+            .unwrap_or("")
+            .to_string();
+        let pid = w
+            .get("apiProjectId")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        if id.is_empty() || pid != project_id {
+            continue;
+        }
+        let kind = w
+            .get("kind")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let wname = w
+            .get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        if kind == "apiEndpoint" {
+            if endpoint_ids.insert(id.clone()) {
+                let label = if wname.is_empty() {
+                    id.clone()
+                } else {
+                    wname
+                };
+                endpoints.push(EndpointRow {
+                    id,
+                    project_id: pid,
+                    label,
+                });
+            }
+            continue;
+        }
+        let label = if wname.is_empty() {
+            id.clone()
+        } else {
+            wname
+        };
+        flows.push(FlowRow {
+            id,
+            project_id: pid,
+            label,
+        });
+    }
+
+    endpoints.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+    flows.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+    (endpoints, flows)
+}
+
 #[derive(Clone, PartialEq)]
 pub struct ProjectMappingDraft {
     pub project_id: String,
@@ -169,7 +276,7 @@ const ACCESS_TYPES: &[(&str, &str)] = &[
     ("reader", "Read-only calls: GET, HEAD, OPTIONS"),
     ("writer", "Invoke any HTTP method on allowed APIs"),
     ("owner", "Full invoke plus manage project settings"),
-    ("mcp", "Same allowed APIs/flows via MCP"),
+    ("mcp", "Reuse Allow API calls / Allow flows via MCP"),
 ];
 
 /// Hierarchy rank: higher fully includes lower (owner > writer > reader > public).
@@ -273,10 +380,11 @@ pub fn MappingPage(
         .filter(|f| f.project_id == selected_id)
         .cloned()
         .collect();
-    let all_eps_checked = !eps_for_sel.is_empty()
-        && eps_for_sel
-            .iter()
-            .all(|ep| allowed_eps.iter().any(|id| id == &ep.id));
+    // Endpoint rows may still sit in allowedFlowIds from the old swapped UI.
+    let ep_is_allowed = |id: &str| {
+        allowed_eps.iter().any(|x| x == id) || allowed_flows.iter().any(|x| x == id)
+    };
+    let all_eps_checked = !eps_for_sel.is_empty() && eps_for_sel.iter().all(|ep| ep_is_allowed(&ep.id));
     let all_flows_checked = !flows_for_sel.is_empty()
         && flows_for_sel
             .iter()
@@ -385,7 +493,7 @@ pub fn MappingPage(
                     "Access type membership for: {selected_label}"
                 }
                 p { class: "mb-2 text-[11px] text-muted-foreground",
-                    "Higher types include lower ones (owner ⊃ writer ⊃ reader ⊃ public). mcp is separate — same allowed APIs/flows via MCP."
+                    "Higher types include lower ones (owner ⊃ writer ⊃ reader ⊃ public). mcp is a separate channel flag — it reuses the Allow API calls / Allow flows checks below."
                 }
                 {
                     let implied = implied_access_types(&access);
@@ -459,7 +567,7 @@ pub fn MappingPage(
                     div { class: "border-b px-3 py-2",
                         Label { class: Some("text-xs font-medium".into()), "Allow API calls" }
                         p { class: "text-[11px] text-muted-foreground",
-                            "None checked = all in project (within access types)."
+                            "API endpoint workflows. None checked = all in project (HTTP + mcp)."
                         }
                     }
                     div { class: "min-h-0 flex-1 space-y-0.5 overflow-y-auto p-2",
@@ -484,10 +592,13 @@ pub fn MappingPage(
                                                 mappings.with_mut(|list| {
                                                     if let Some(m) = list.iter_mut().find(|m| m.project_id == id) {
                                                         if next {
-                                                            m.allowed_endpoint_ids = ids;
+                                                            m.allowed_endpoint_ids = ids.clone();
                                                         } else {
                                                             m.allowed_endpoint_ids.clear();
                                                         }
+                                                        // Drop legacy misplaced endpoint ids from Allow flows.
+                                                        m.allowed_flow_ids
+                                                            .retain(|fid| !ids.iter().any(|eid| eid == fid));
                                                     }
                                                 });
                                             },
@@ -500,7 +611,7 @@ pub fn MappingPage(
                                 {
                                     let eid = ep.id.clone();
                                     let eid_h = ep.id.clone();
-                                    let checked = allowed_eps.iter().any(|id| id == &eid);
+                                    let checked = ep_is_allowed(&eid);
                                     let disabled = !is_mapped;
                                     let sid = selected_id.clone();
                                     let elabel = ep.label.clone();
@@ -518,10 +629,12 @@ pub fn MappingPage(
                                                         if let Some(m) = list.iter_mut().find(|m| m.project_id == id) {
                                                             if next {
                                                                 if !m.allowed_endpoint_ids.iter().any(|x| x == &eid) {
-                                                                    m.allowed_endpoint_ids.push(eid);
+                                                                    m.allowed_endpoint_ids.push(eid.clone());
                                                                 }
+                                                                m.allowed_flow_ids.retain(|x| x != &eid);
                                                             } else {
                                                                 m.allowed_endpoint_ids.retain(|x| x != &eid);
+                                                                m.allowed_flow_ids.retain(|x| x != &eid);
                                                             }
                                                         }
                                                     });
@@ -539,7 +652,7 @@ pub fn MappingPage(
                     div { class: "border-b px-3 py-2",
                         Label { class: Some("text-xs font-medium".into()), "Allow flows" }
                         p { class: "text-[11px] text-muted-foreground",
-                            "Workflows linked to the selected project."
+                            "Non-endpoint workflows linked to this project. Shared with mcp."
                         }
                     }
                     div { class: "min-h-0 flex-1 space-y-0.5 overflow-y-auto p-2",

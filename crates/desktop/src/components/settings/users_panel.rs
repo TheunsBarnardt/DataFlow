@@ -1,9 +1,9 @@
 use dioxus::prelude::*;
 
 use super::principal_properties::{
-    mappings_from_principal, role_ids_from_principal, EndpointRow, FlowRow, InstanceRolesPage,
-    MappingPage, ProjectMappingDraft, ProjectRow, PropertiesActions, PropertiesPage,
-    PropertiesSidebar, StatusPage, UserGeneralPage,
+    classify_project_resources, mappings_from_principal, role_ids_from_principal, EndpointRow,
+    FlowRow, InstanceRolesPage, MappingPage, ProjectMappingDraft, ProjectRow, PropertiesActions,
+    PropertiesPage, PropertiesSidebar, StatusPage, UserGeneralPage,
 };
 use crate::components::icons::Search;
 use crate::components::ui::{
@@ -133,76 +133,28 @@ pub fn UsersPanel() -> Element {
                         .collect(),
                 );
             }
+            let all_workflows = workflows_res
+                .ok()
+                .and_then(|v| v.get("workflows").and_then(|x| x.as_array()).cloned())
+                .unwrap_or_default();
             let mut all_eps = Vec::new();
+            let mut flow_rows = Vec::new();
             for p in &project_rows {
-                if let Ok(eps) =
-                    crate::api::get_json(&format!("/api/api-projects/{}/endpoints", p.id)).await
+                let registry = match crate::api::get_json(&format!("/api/api-projects/{}", p.id)).await
                 {
-                    let arr = eps
+                    Ok(detail) => detail
                         .get("endpoints")
                         .and_then(|x| x.as_array())
                         .cloned()
-                        .unwrap_or_else(|| eps.as_array().cloned().unwrap_or_default());
-                    for ep in arr {
-                        let id = ep
-                            .get("id")
-                            .and_then(|x| x.as_str())
-                            .or_else(|| ep.get("_id").and_then(|x| x.as_str()))
-                            .unwrap_or("")
-                            .to_string();
-                        if id.is_empty() {
-                            continue;
-                        }
-                        let method = ep.get("method").and_then(|x| x.as_str()).unwrap_or("GET");
-                        let path = ep.get("path").and_then(|x| x.as_str()).unwrap_or("");
-                        all_eps.push(EndpointRow {
-                            id,
-                            project_id: p.id.clone(),
-                            label: format!("{method} /{path}"),
-                        });
-                    }
-                }
+                        .unwrap_or_default(),
+                    Err(_) => Vec::new(),
+                };
+                let (eps, flows_for_p) =
+                    classify_project_resources(&p.id, &registry, &all_workflows);
+                all_eps.extend(eps);
+                flow_rows.extend(flows_for_p);
             }
             endpoints.set(all_eps);
-            let mut flow_rows = Vec::new();
-            if let Ok(v) = workflows_res {
-                let arr = v
-                    .get("workflows")
-                    .and_then(|x| x.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                for w in arr {
-                    let id = w
-                        .get("id")
-                        .and_then(|x| x.as_str())
-                        .or_else(|| w.get("_id").and_then(|x| x.as_str()))
-                        .unwrap_or("")
-                        .to_string();
-                    let wname = w
-                        .get("name")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let label = if wname.is_empty() {
-                        id.clone()
-                    } else {
-                        wname
-                    };
-                    let pid = w
-                        .get("apiProjectId")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    if id.is_empty() || pid.is_empty() {
-                        continue;
-                    }
-                    flow_rows.push(FlowRow {
-                        id,
-                        project_id: pid,
-                        label,
-                    });
-                }
-            }
             flows.set(flow_rows);
             loading.set(false);
         });
