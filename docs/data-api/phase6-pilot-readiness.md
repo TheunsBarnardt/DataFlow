@@ -10,14 +10,14 @@ Closes remaining gates after Phases 0–5 so a single-tenant pilot can run witho
 | Pilot allowlist | API project `dataApi.pilotPrincipals` (empty = unrestricted) |
 | POPIA scrubber | `deniedSubstrings` / optional `allowedKeys` on project or node (seeded) |
 | ShareType | **Deferred** — not on DataMart; EmployeeLookup `Share Scheme` is blank/advisor-level. Live calls with `shareType` → `INVALID_ARGS`. Taxonomy: `securityTypeGroup`. Opt-in: project `shareTypeEnabled` |
-| OAuth MCP spike | `GET /.well-known/oauth-protected-resource` (+ `/mcp`) documents BotFlow Bearer / API key auth for connectors |
+| OAuth MCP spike | `GET /.well-known/oauth-protected-resource` (+ `/mcp`) documents Otto1890 Flow Bearer / API key auth for connectors |
 
 ## Pilot enable checklist
 
 1. DBA: `sql/data_api/apply_all.ps1` → create `Otto1890_DataApi`, refresh valuations.
 2. Set vaulted `ai_executor` password; set API project `dataApi.database` / credential (not env hardcoding).
 3. Enable API project (`kind=dataApi` + credential on nodes) and set pilot principals / domains in `dataApi` settings.
-4. BotFlow user(s) / API clients with `api.invoke` (and `execute` if using MCP `availableInMcp` tools). Domain enablement is on the API project `dataApi.domains`; branch ACL is per call.
+4. Otto1890 Flow user(s) / API clients with `api.invoke` (and `execute` if using MCP `availableInMcp` tools). Domain enablement is on the API project `dataApi.domains`; branch ACL is per call.
 5. HTTPS `/mcp` + connector using Session JWT or API Integration client.
 6. Walk [pilot-questions.md](./pilot-questions.md); confirm [alerts.md](./alerts.md) destinations.
 

@@ -179,7 +179,7 @@ fn apply_docs_security_schemes(doc: &mut Value, project: &Value, all_endpoints: 
                 "type": "http",
                 "scheme": "bearer",
                 "bearerFormat": "JWT",
-                "description": "Paste a BotFlow session JWT (Profile → Session JWT) or API key.",
+                "description": "Paste a Otto1890 Flow session JWT (Profile → Session JWT) or API key.",
             })
         });
     }
@@ -313,7 +313,7 @@ pub fn build_openapi_document(project: &Value, endpoints: &[Value]) -> Value {
                     "type": "http",
                     "scheme": "bearer",
                     "bearerFormat": "JWT",
-                    "description": "Paste a BotFlow session JWT (Profile → Session JWT) or API key.",
+                    "description": "Paste a Otto1890 Flow session JWT (Profile → Session JWT) or API key.",
                 }),
             );
         }
@@ -350,7 +350,7 @@ pub fn build_openapi_document(project: &Value, endpoints: &[Value]) -> Value {
         },
         "servers": [{
             "url": format!("{}/apis/{}", public_base_url(), slug),
-            "description": "BotFlow API Integration",
+            "description": "Otto1890 Flow API Integration",
         }],
         "paths": paths,
         "components": components,
@@ -1014,7 +1014,7 @@ async fn authorize_endpoint(
                     Ok(Some(merged))
                 }
                 Err(_) => {
-                    // Also accept studio-issued BotFlow JWTs (instance secret).
+                    // Also accept studio-issued Otto1890 Flow JWTs (instance secret).
                     if let Ok(claims) = state.jwt.verify(&token) {
                         let ctx = botflow_storage::build_auth_context(
                             &state.app.db,

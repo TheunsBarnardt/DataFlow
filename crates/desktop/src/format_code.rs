@@ -37,7 +37,7 @@ pub fn format_json_text(source: &str) -> Option<String> {
 }
 
 /// Lightweight SQL pretty-printer. Protects string literals, comments, and
-/// BotFlow `={{…}}` / `{{…}}` expression islands so they survive reformatting.
+/// Otto1890 Flow `={{…}}` / `{{…}}` expression islands so they survive reformatting.
 pub fn format_sql_text(source: &str) -> String {
     let trimmed = source.trim();
     if trimmed.is_empty() {
@@ -86,7 +86,7 @@ fn mask_sql_protected(source: &str) -> (String, Vec<String>) {
     let mut i = 0;
 
     while i < bytes.len() {
-        // BotFlow expressions: ={{ … }} or {{ … }}
+        // Otto1890 Flow expressions: ={{ … }} or {{ … }}
         if bytes[i] == b'=' && i + 2 < bytes.len() && &bytes[i..i + 3] == b"={{" {
             if let Some(end) = find_expr_end(bytes, i + 3) {
                 push_token(&mut out, &mut tokens, &source[i..end]);

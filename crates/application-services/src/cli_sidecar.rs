@@ -1,5 +1,5 @@
 //! Local Cursor Agent CLI (`agent`) and Claude Code (`claude`) sidecars.
-//! Uses subscription login on the machine; BotFlow owns tool execution.
+//! Uses subscription login on the machine; Otto1890 Flow owns tool execution.
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
@@ -341,7 +341,7 @@ pub async fn start_cli_login(kind: CliKind) -> Result<Value> {
 
     match kind {
         CliKind::Cursor => {
-            // Prefer detaching so the browser flow can complete outside BotFlow.
+            // Prefer detaching so the browser flow can complete outside Otto1890 Flow.
             let mut cmd = Command::new(&bin);
             cmd.arg("login")
                 .stdin(Stdio::null())
@@ -381,7 +381,7 @@ pub async fn start_cli_login(kind: CliKind) -> Result<Value> {
             Ok(json!({
                 "ok": true,
                 "provider": kind.as_str(),
-                "message": "Open a terminal and run `claude` (or `claude auth login` if available), complete browser sign-in, then Refresh status in BotFlow.",
+                "message": "Open a terminal and run `claude` (or `claude auth login` if available), complete browser sign-in, then Refresh status in Otto1890 Flow.",
             }))
         }
     }
@@ -505,9 +505,9 @@ fn protocol_system_suffix(tools_json: &Value) -> String {
     format!(
         r#"
 
-## BotFlow response protocol (required)
+## Otto1890 Flow response protocol (required)
 You are running as a headless sidecar. Do NOT edit files or run shell commands yourself.
-BotFlow will execute tools. Reply with ONE JSON object only (no markdown fences), either:
+Otto1890 Flow will execute tools. Reply with ONE JSON object only (no markdown fences), either:
 
 1) Final answer:
 {{"type":"message","content":"your reply to the user"}}
@@ -540,7 +540,7 @@ pub fn build_round_prompt(
         prompt.push_str("\n\n");
     }
     prompt.push_str(
-        "Respond now with a single JSON object as specified in the BotFlow response protocol.\n",
+        "Respond now with a single JSON object as specified in the Otto1890 Flow response protocol.\n",
     );
     prompt
 }
@@ -576,7 +576,7 @@ pub async fn complete_round(
             cmd.arg(prompt);
         }
         CliKind::Claude => {
-            // Headless print; prompt instructs the model not to mutate files — BotFlow owns tools.
+            // Headless print; prompt instructs the model not to mutate files — Otto1890 Flow owns tools.
             cmd.arg("-p");
             cmd.arg("--output-format");
             cmd.arg("text");

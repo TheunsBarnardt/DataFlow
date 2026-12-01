@@ -555,7 +555,7 @@ async fn cutover_status(_user: AuthUser) -> Response {
     Json(botflow_storage::cutover_checklist()).into_response()
 }
 
-/// Contract for dumb client shells: one BotFlow call per screen action.
+/// Contract for dumb client shells: one Otto1890 Flow call per screen action.
 async fn bff_contract(_user: AuthUser) -> Response {
     Json(json!({
         "version": 1,

@@ -1,3 +1,4 @@
+use base64::Engine;
 use dioxus::prelude::*;
 
 use crate::components::icons::{
@@ -9,6 +10,15 @@ use crate::components::ui::{
     Avatar, AvatarFallback, Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Separator,
 };
 use crate::theme::Theme;
+
+fn menu_icon_src(theme: Theme) -> String {
+    let bytes: &[u8] = match theme {
+        Theme::Dark => include_bytes!("../../../assets/brand/menu-icon-dark.png"),
+        Theme::Light => include_bytes!("../../../assets/brand/menu-icon-light.png"),
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    format!("data:image/png;base64,{b64}")
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum NavSection {
@@ -53,13 +63,14 @@ pub fn MainSidebar(
         let parts: Vec<_> = actor_name.split_whitespace().collect();
         let s: String = parts.iter().filter_map(|p| p.chars().next()).take(2).collect();
         if s.is_empty() {
-            "DF".into()
+            "OF".into()
         } else {
             s.to_uppercase()
         }
     };
 
     let width = if collapsed { "w-[52px]" } else { "w-[220px]" };
+    let menu_icon = menu_icon_src(theme);
 
     rsx! {
         aside {
@@ -71,15 +82,15 @@ pub fn MainSidebar(
                     "flex items-center justify-between border-b px-3 py-3"
                 },
                 div {
-                    class: if collapsed { "flex flex-col items-center gap-2" } else { "flex items-center gap-2" },
-                    div {
-                        class: "flex h-7 w-7 items-center justify-center rounded-md text-[11px] font-bold text-white",
-                        style: "background: var(--brand)",
-                        title: "DataFlow",
-                        "DF"
+                    class: if collapsed { "flex flex-col items-center gap-2" } else { "flex items-center gap-2 min-w-0" },
+                    img {
+                        src: "{menu_icon}",
+                        alt: "Otto1890 Flow",
+                        title: "Otto1890 Flow",
+                        class: "h-7 w-7 shrink-0 rounded-md object-cover",
                     }
                     if !collapsed {
-                        span { class: "text-sm font-semibold tracking-tight", "DataFlow" }
+                        span { class: "truncate text-sm font-semibold tracking-tight", "Otto1890 Flow" }
                     }
                 }
                 Button {

@@ -253,7 +253,7 @@ async function main() {
       updated += 1;
       console.log(`  ~ ${ep.method} ${ep.path} (${existing._id})`);
     } else {
-      // create minimal workflow doc matching BotFlow shape
+      // create minimal workflow doc matching Otto1890 Flow shape
       const id = new ObjectId().toString();
       const { nodes, edges } = buildGraph({}, ep, steps);
       const now = new Date().toISOString();

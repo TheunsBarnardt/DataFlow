@@ -101,7 +101,7 @@ impl NodeExecutor for CmComNode {
             .parameters
             .get("from")
             .and_then(|v| v.as_str())
-            .unwrap_or("BotFlow");
+            .unwrap_or("Otto1890 Flow");
 
         let to = ctx
             .node

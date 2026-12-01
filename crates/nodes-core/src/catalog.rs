@@ -1,4 +1,4 @@
-//! Full BotFlow node catalog mirrored from TypeScript `DAY_ONE_NODE_TYPES`.
+//! Full Otto1890 Flow node catalog mirrored from TypeScript `DAY_ONE_NODE_TYPES`.
 
 use crate::{
     api_extra, cm_com, control_extra, data, files_extra, http, logic, microsoft, triggers,
@@ -186,7 +186,7 @@ pub fn fill_missing_from_catalog(registry: &mut NodeRegistry) {
     }
 }
 
-/// Register every BotFlow node (specialized + catalog fill).
+/// Register every Otto1890 Flow node (specialized + catalog fill).
 pub fn register_all_nodes(registry: &mut NodeRegistry) {
     register_specialized(registry);
     fill_missing_from_catalog(registry);

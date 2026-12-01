@@ -1,4 +1,4 @@
-﻿use crate::auth::AuthUser;
+use crate::auth::AuthUser;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -1311,7 +1311,7 @@ async fn issue_user_session(
         return (
             StatusCode::FORBIDDEN,
             Json(json!({
-                "error": "This account can call APIs only; it cannot open BotFlow Studio.",
+                "error": "This account can call APIs only; it cannot open Otto1890 Flow Studio.",
                 "code": "studio_access_required",
             })),
         )

@@ -1,4 +1,4 @@
-﻿//! Instance-level MCP: settings API + streamable HTTP MCP endpoint.
+//! Instance-level MCP: settings API + streamable HTTP MCP endpoint.
 //!
 //! Auth inherits the user / API Integration client's roles. There is no separate
 //! `mcp.invoke` grant — tools are filtered and enforced by the same permissions
@@ -46,7 +46,7 @@ pub fn router() -> Router<HttpState> {
             "/mcp",
             post(mcp_http).get(mcp_http_get).options(mcp_http_options),
         )
-        // RFC 9728-style protected resource metadata for MCP connectors (BotFlow auth spike)
+        // RFC 9728-style protected resource metadata for MCP connectors (Otto1890 Flow auth spike)
         .route(
             "/.well-known/oauth-protected-resource",
             get(oauth_protected_resource),
@@ -58,7 +58,7 @@ pub fn router() -> Router<HttpState> {
 }
 
 /// OAuth protected-resource metadata for Claude/ChatGPT MCP connectors.
-/// Authorization is BotFlow JWT / API Integration — Azure AD federation is a later phase.
+/// Authorization is Otto1890 Flow JWT / API Integration — Azure AD federation is a later phase.
 async fn oauth_protected_resource(headers: HeaderMap) -> Response {
     let host = headers
         .get(header::HOST)
@@ -85,7 +85,7 @@ async fn oauth_protected_resource(headers: HeaderMap) -> Response {
                 "X-Api-Key",
                 "X-Client-Id + X-Client-Password"
             ],
-            "note": "Phase 6 spike uses BotFlow-issued credentials. Azure AD IdP federation is deferred."
+            "note": "Phase 6 spike uses Otto1890 Flow-issued credentials. Azure AD IdP federation is deferred."
         }
     }))
     .into_response()
@@ -869,7 +869,7 @@ async fn audit_tool_call(
 
 fn initialize_result(caller: &McpCaller, prefs_on: bool) -> Value {
     let mut lines = vec![
-        "BotFlow instance MCP. Tools inherit the authenticated user or API Integration client's roles — you may only perform actions those roles allow.".to_string(),
+        "Otto1890 Flow instance MCP. Tools inherit the authenticated user or API Integration client's roles — you may only perform actions those roles allow.".to_string(),
         "Auth: Bearer <JWT|API key>, X-Api-Key, or X-Client-Id + X-Client-Password.".to_string(),
         "Permission map:".to_string(),
         "- workflows.read → search_workflows, get_workflow_details, list_api_projects, get_api_project, list_variables, list_credentials, list_node_types, get_node_schema".to_string(),
@@ -1746,7 +1746,7 @@ async fn mcp_caller_from_api_client(
         return Err((
             StatusCode::FORBIDDEN,
             Json(json!({
-                "error": "API client has no BotFlow capabilities to use via MCP. Assign roles with workflows.read, workflows.write, execute, and/or api.invoke in API Integration."
+                "error": "API client has no Otto1890 Flow capabilities to use via MCP. Assign roles with workflows.read, workflows.write, execute, and/or api.invoke in API Integration."
             })),
         )
             .into_response());
@@ -1758,7 +1758,7 @@ fn forbidden_no_capability() -> Response {
     (
         StatusCode::FORBIDDEN,
         Json(json!({
-            "error": "Principal has no BotFlow capabilities usable via MCP. MCP inherits user/API Integration roles (workflows.read/write, execute, api.invoke, …)."
+            "error": "Principal has no Otto1890 Flow capabilities usable via MCP. MCP inherits user/API Integration roles (workflows.read/write, execute, api.invoke, …)."
         })),
     )
         .into_response()

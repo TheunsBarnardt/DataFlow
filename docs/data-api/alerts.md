@@ -1,6 +1,6 @@
 # Data Api — operational alerts (Phase 5)
 
-Wire these against `ai.AuditLog` + BotFlow MCP invocation audit:
+Wire these against `ai.AuditLog` + Otto1890 Flow MCP invocation audit:
 
 | Signal | Threshold (starter) | Action |
 |---|---|---|

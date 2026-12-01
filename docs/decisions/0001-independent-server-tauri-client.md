@@ -4,7 +4,7 @@
 Accepted
 
 ## Context
-BotFlow needs a self-hostable automation engine. Operators run the API/runtime on a server; users manage workflows from a desktop app.
+Otto1890 Flow needs a self-hostable automation engine. Operators run the API/runtime on a server; users manage workflows from a desktop app.
 
 ## Decision
 - Ship `botflow-server` as a headless Axum process (API + SSE + engine).

@@ -290,7 +290,7 @@ function modifyEntityLogicalName(name) {
   return `${n}s`;
 }
 
-/** Resolve credential ids from BotFlow API once per reimport. */
+/** Resolve credential ids from Otto1890 Flow API once per reimport. */
 async function loadCredentialResolver() {
   const listed = await api("GET", "/api/credentials");
   const existing = listed.credentials || listed || [];

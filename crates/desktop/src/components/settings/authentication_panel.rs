@@ -115,7 +115,7 @@ pub fn AuthenticationPanel() -> Element {
                 if !api_available() {
                     Card { class: Some("border-dashed bg-muted/20".into()),
                         CardContent { class: Some("space-y-2 p-4 text-sm text-muted-foreground".into()),
-                            p { class: "font-medium text-foreground", "Embedded BotFlow server" }
+                            p { class: "font-medium text-foreground", "Embedded Otto1890 Flow server" }
                             p {
                                 "This desktop build uses local JWT login ("
                                 code { class: "rounded bg-muted px-1 text-xs", "/api/v1/auth/login" }

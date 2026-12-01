@@ -5,20 +5,27 @@ use crate::components::ui::{
     Alert, AlertDescription, Button, Card, CardContent, CardDescription, CardFooter, CardHeader,
     Input, Label,
 };
+use crate::theme::Theme;
 
-fn logo_src() -> String {
-    const BYTES: &[u8] = include_bytes!("../../../assets/dataflow-logo.png");
-    let b64 = base64::engine::general_purpose::STANDARD.encode(BYTES);
+fn logo_src(theme: Theme) -> String {
+    let bytes: &[u8] = match theme {
+        Theme::Dark => include_bytes!("../../../assets/brand/wordmark-dark.png"),
+        Theme::Light => include_bytes!("../../../assets/brand/wordmark-light.png"),
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
     format!("data:image/png;base64,{b64}")
 }
 
 #[component]
-pub fn LoginPage(on_logged_in: EventHandler<(String, String)>) -> Element {
+pub fn LoginPage(
+    theme: Theme,
+    on_logged_in: EventHandler<(String, String)>,
+) -> Element {
     let mut email = use_signal(|| "admin".to_string());
     let mut password = use_signal(String::new);
     let mut busy = use_signal(|| false);
     let mut err = use_signal(|| None::<String>);
-    let logo = use_memo(logo_src);
+    let logo = use_memo(move || logo_src(theme));
 
     rsx! {
         div {
@@ -32,8 +39,8 @@ pub fn LoginPage(on_logged_in: EventHandler<(String, String)>) -> Element {
                 CardHeader { class: Some("items-center gap-3 pb-2 text-center".into()),
                     img {
                         src: "{logo()}",
-                        alt: "DATAFLOW — Workflow & API Automation",
-                        class: "mx-auto h-auto w-full max-w-[280px] bg-transparent object-contain select-none",
+                        alt: "Otto1890 Flow",
+                        class: "mx-auto h-auto w-full max-w-[280px] rounded-md object-contain select-none",
                     }
                     CardDescription { class: Some("pt-1".into()),
                         "Sign in with your username and password"

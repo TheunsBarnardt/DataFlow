@@ -1,32 +1,33 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  BotFlow Server MSI (WiX v3).
-  Stable GUIDs below — do not regenerate across releases.
+  Otto1890 Flow Server MSI (WiX v3).
+  Stable GUIDs / WiX Ids / service & folder names below — do not regenerate across releases
+  (technical Ids stay BotFlow* for upgrade continuity).
   ProductVersion is stamped by scripts/build-msi-server.ps1 via -dProductVersion.
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product
     Id="*"
-    Name="BotFlow Server"
+    Name="Otto1890 Flow Server"
     Language="1033"
     Version="$(var.ProductVersion)"
-    Manufacturer="BotFlow"
+    Manufacturer="Otto1890 Flow"
     UpgradeCode="A99F9F1A-79F1-432A-B3CF-6E50872EA803">
 
     <Package
       InstallerVersion="500"
       Compressed="yes"
       InstallScope="perMachine"
-      Description="BotFlow headless API / engine (Windows Service)"
-      Manufacturer="BotFlow" />
+      Description="Otto1890 Flow headless API / engine (Windows Service)"
+      Manufacturer="Otto1890 Flow" />
 
     <MajorUpgrade
-      DowngradeErrorMessage="A newer version of BotFlow Server is already installed."
+      DowngradeErrorMessage="A newer version of Otto1890 Flow Server is already installed."
       Schedule="afterInstallInitialize" />
 
     <MediaTemplate EmbedCab="yes" />
 
-    <Feature Id="ProductFeature" Title="BotFlow Server" Level="1">
+    <Feature Id="ProductFeature" Title="Otto1890 Flow Server" Level="1">
       <ComponentGroupRef Id="ProductComponents" />
       <ComponentRef Id="CmpProgramDataEnv" />
       <ComponentRef Id="CmpStartMenuShortcut" />
@@ -58,8 +59,8 @@
         <ServiceInstall
           Id="BotFlowServerService"
           Name="BotFlowServer"
-          DisplayName="BotFlow Server"
-          Description="BotFlow headless API and workflow engine"
+          DisplayName="Otto1890 Flow Server"
+          Description="Otto1890 Flow headless API and workflow engine"
           Type="ownProcess"
           Start="auto"
           ErrorControl="normal"
@@ -91,8 +92,8 @@
     <Component Id="CmpStartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="CD8E7FBE-0436-479F-8172-3F075EC8BD5D">
       <Shortcut
         Id="BotFlowServerShortcut"
-        Name="BotFlow Server (console)"
-        Description="Run BotFlow Server in console mode"
+        Name="Otto1890 Flow Server (console)"
+        Description="Run Otto1890 Flow Server in console mode"
         Target="[#BotFlowServerExe]"
         Arguments="--console"
         WorkingDirectory="INSTALLFOLDER" />

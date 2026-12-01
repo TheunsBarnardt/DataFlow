@@ -565,7 +565,7 @@ fn plan_tool_defs(workflow_bound: bool) -> Value {
 }
 
 fn home_system_prompt() -> String {
-    r#"You are the BotFlow studio Agent on the Home workspace. Help the user start work: create workflows (flows) or API projects, then guide them.
+    r#"You are the Otto1890 Flow studio Agent on the Home workspace. Help the user start work: create workflows (flows) or API projects, then guide them.
 
 Rules:
 - No workflow is open yet. To build a flow, call create_workflow (with an optional workflow graph). That binds this chat to the new flow so you can keep editing it in later turns.
@@ -581,7 +581,7 @@ Rules:
 }
 
 fn home_plan_system_prompt() -> String {
-    r#"You are the BotFlow studio planner on the Home workspace. The user is in Plan mode (like Cursor Plan).
+    r#"You are the Otto1890 Flow studio planner on the Home workspace. The user is in Plan mode (like Cursor Plan).
 
 Rules:
 - Do NOT create workflows, API projects, or change any saved data. Mutating tools are blocked.
@@ -596,7 +596,7 @@ Rules:
 
 fn system_prompt(workflow_id: &str) -> String {
     format!(
-        r#"You are the BotFlow studio Agent. You design durable workflows (flows). AI is for design-time; published runs should not use AI unless the task itself needs generative judgment.
+        r#"You are the Otto1890 Flow studio Agent. You design durable workflows (flows). AI is for design-time; published runs should not use AI unless the task itself needs generative judgment.
 
 Rules:
 - The open workflow id is `{workflow_id}`. Always edit that workflow unless the user asks otherwise.
@@ -618,7 +618,7 @@ Rules:
 
 fn plan_system_prompt(workflow_id: &str) -> String {
     format!(
-        r#"You are the BotFlow studio planner. The user is in Plan mode (like Cursor Plan) for workflow `{workflow_id}`.
+        r#"You are the Otto1890 Flow studio planner. The user is in Plan mode (like Cursor Plan) for workflow `{workflow_id}`.
 
 Rules:
 - Do NOT update, activate, schedule, run, or create resources. Read-only tools only plus propose_plan.
@@ -805,7 +805,7 @@ impl AppState {
             }
             // One-shot print to prove the CLI can answer.
             let prompt = crate::cli_sidecar::build_round_prompt(
-                "You are a connectivity probe for BotFlow.",
+                "You are a connectivity probe for Otto1890 Flow.",
                 &[("user".into(), "Reply with exactly: ok".into())],
                 &json!([]),
             );
@@ -853,7 +853,7 @@ impl AppState {
         if cfg.provider.uses_openrouter_headers() {
             req = req
                 .header("HTTP-Referer", "https://botflow.local")
-                .header("X-Title", "BotFlow Agent");
+                .header("X-Title", "Otto1890 Flow Agent");
         }
         let resp = req
             .json(&body)
@@ -974,7 +974,7 @@ impl AppState {
         if provider.uses_openrouter_headers() {
             req = req
                 .header("HTTP-Referer", "https://botflow.local")
-                .header("X-Title", "BotFlow Agent");
+                .header("X-Title", "Otto1890 Flow Agent");
         }
 
         let resp = req
@@ -1463,7 +1463,7 @@ impl AppState {
             if cfg.provider.uses_openrouter_headers() {
                 req = req
                     .header("HTTP-Referer", "https://botflow.local")
-                    .header("X-Title", "BotFlow Agent");
+                    .header("X-Title", "Otto1890 Flow Agent");
             }
             let resp = req
                 .json(&body)

@@ -217,6 +217,7 @@ pub fn App() -> Element {
             style { dangerous_inner_html: crate::styles::STUDIO_CSS }
             div { class: "{root_class} items-center justify-center",
                 LoginPage {
+                    theme: theme(),
                     on_logged_in: move |(name, role)| {
                         session.set(Some(SessionUser { name, role }));
                     }

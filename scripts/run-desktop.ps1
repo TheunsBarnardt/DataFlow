@@ -24,15 +24,15 @@ if (-not $dx) {
 
 Push-Location (Join-Path $root "crates\desktop")
 if ($useHotPatch) {
-    Write-Host "Starting BotFlow desktop with RSX + Rust hot-patch (dx serve --desktop --hot-patch)..."
+    Write-Host "Starting Otto1890 Flow desktop with RSX + Rust hot-patch (dx serve --desktop --hot-patch)..."
     Write-Host "Note: --hot-patch needs MSVC lib paths (run from 'x64 Native Tools' if link fails)."
     dx serve --desktop --hot-patch -p botflow-desktop
 } elseif ($useHotReload) {
-    Write-Host "Starting BotFlow desktop with RSX hot reload (dx serve --desktop)..."
+    Write-Host "Starting Otto1890 Flow desktop with RSX hot reload (dx serve --desktop)..."
     Write-Host "Tip: omit BOTFLOW_HOT_RELOAD for full auto-restart on every change."
     dx serve --desktop -p botflow-desktop
 } else {
-    Write-Host "Starting BotFlow desktop with auto-restart on every change (dx serve --desktop --hot-reload false)..."
+    Write-Host "Starting Otto1890 Flow desktop with auto-restart on every change (dx serve --desktop --hot-reload false)..."
     Write-Host "Tip: set BOTFLOW_HOT_RELOAD=1 for RSX-only hot reload, or BOTFLOW_HOT_PATCH=1 for Rust hot-patch."
     dx serve --desktop --hot-reload false -p botflow-desktop
 }

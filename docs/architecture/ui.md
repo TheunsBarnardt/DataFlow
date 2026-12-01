@@ -1,6 +1,6 @@
 # Management UI
 
-BotFlow desktop is a **native Dioxus 0.7 studio** (shadcn-style tokens, sidebar, panels, dioxus-flow canvas).
+Otto1890 Flow desktop is a **native Dioxus 0.7 studio** (shadcn-style tokens, sidebar, panels, dioxus-flow canvas).
 
 | Layer | Implementation |
 |-------|----------------|

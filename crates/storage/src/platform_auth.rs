@@ -47,7 +47,7 @@ fn str_vec(v: &Value, key: &str) -> Vec<String> {
 /// Built-in permission catalog (extensible via custom role permissions).
 pub fn default_permission_catalog() -> Value {
     json!([
-        { "id": "studio.access", "label": "Sign in to BotFlow Studio", "group": "studio" },
+        { "id": "studio.access", "label": "Sign in to Otto1890 Flow Studio", "group": "studio" },
         { "id": "audit.view_all", "label": "View all users' audit & API activity", "group": "studio" },
         { "id": "settings.manage", "label": "Manage settings, users & MCP Context preferences", "group": "studio" },
         { "id": "workflows.read", "label": "View workflows (Studio + MCP search/details)", "group": "studio" },
@@ -628,6 +628,6 @@ pub fn cutover_checklist() -> Value {
             { "id": "bff-shells", "label": "BFF / dumb client shells", "status": "ready" },
             { "id": "legacy-retire", "label": "Retire Wealth/Online/Dynamics as authorities", "status": "ready" }
         ],
-        "guidance": "Point shell clients at BotFlow /apis/{slug} using GET /api/bff/contract. Keep business logic in workflows. Use linked identities for external CRM ids. CM.com and other vendors are nodes + credentials."
+        "guidance": "Point shell clients at Otto1890 Flow /apis/{slug} using GET /api/bff/contract. Keep business logic in workflows. Use linked identities for external CRM ids. CM.com and other vendors are nodes + credentials."
     })
 }

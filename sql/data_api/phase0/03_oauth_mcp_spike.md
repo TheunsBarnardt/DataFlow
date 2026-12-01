@@ -1,24 +1,24 @@
 # OAuth / MCP connector spike
 
-**Status:** Phase 6 — BotFlow exposes protected-resource metadata; run connectors against HTTPS `/mcp`.
+**Status:** Phase 6 — Otto1890 Flow exposes protected-resource metadata; run connectors against HTTPS `/mcp`.
 
 ## Metadata
 
 - `GET /.well-known/oauth-protected-resource`
 - `GET /.well-known/oauth-protected-resource/mcp`
 
-Documents resource URL (`/mcp`), BotFlow as authorization server, Bearer header, and scopes (`api.invoke`, `execute`, `workflows.read`).
+Documents resource URL (`/mcp`), Otto1890 Flow as authorization server, Bearer header, and scopes (`api.invoke`, `execute`, `workflows.read`).
 
-Auth remains **BotFlow JWT / API Integration** (not Azure AD yet).
+Auth remains **Otto1890 Flow JWT / API Integration** (not Azure AD yet).
 
 ## Goal
 
-Prove an authenticated ping works with Claude and ChatGPT MCP connectors before Azure AD federates into BotFlow.
+Prove an authenticated ping works with Claude and ChatGPT MCP connectors before Azure AD federates into Otto1890 Flow.
 
 ## Steps
 
 1. Enable instance MCP (`settings.mcp.enabled`).
-2. Create BotFlow user `AFRICA\<sam>` with `api.invoke` (plus `execute` / `workflows.read` for MCP tools).
+2. Create Otto1890 Flow user `AFRICA\<sam>` with `api.invoke` (plus `execute` / `workflows.read` for MCP tools).
 3. Optionally set API project `dataApi.pilotPrincipals` to that user.
 4. Obtain session JWT (Profile → Session JWT) or API Integration client credentials.
 5. Point Claude / ChatGPT connector at `https://<host>/mcp` with Bearer token.

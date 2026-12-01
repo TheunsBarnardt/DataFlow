@@ -3,7 +3,7 @@
  * Upsert microsoftSql credentials used by Wealth / Wealth Online reimport.
  * Reuses existing Dataverse (dataverseAuth) credentials — does not overwrite them.
  *
- * Uses BotFlow HTTP API so data is encrypted with the server SecretBox.
+ * Uses Otto1890 Flow HTTP API so data is encrypted with the server SecretBox.
  */
 const API = process.env.BOTFLOW_API || "http://127.0.0.1:8788";
 

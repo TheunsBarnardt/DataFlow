@@ -33,7 +33,7 @@ struct ProviderInfo {
     badge: &'static str,
     summary: &'static str,
     howto: &'static str,
-    /// What BotFlow can do today without an org-provided API.
+    /// What Otto1890 Flow can do today without an org-provided API.
     reality: &'static str,
     needs_key: bool,
 }
@@ -55,7 +55,7 @@ fn providers() -> [ProviderInfo; 7] {
             badge: "CLI",
             summary: "Uses your Cursor subscription via the local Agent CLI (`agent`).",
             howto: "Install the Cursor Agent CLI, run `agent login` (or Sign in below), then pick a model.",
-            reality: "BotFlow spawns `agent` in ask/print mode. Usage draws from your Cursor plan — no OpenRouter key.",
+            reality: "Otto1890 Flow spawns `agent` in ask/print mode. Usage draws from your Cursor plan — no OpenRouter key.",
             needs_key: false,
         },
         ProviderInfo {
@@ -64,7 +64,7 @@ fn providers() -> [ProviderInfo; 7] {
             badge: "CLI",
             summary: "Uses your Claude Pro/Max subscription via Claude Code (`claude`).",
             howto: "Install Claude Code, sign in with your Claude account (or Sign in below), then pick a model.",
-            reality: "BotFlow spawns `claude -p`. Keep ANTHROPIC_API_KEY unset so usage stays on your plan.",
+            reality: "Otto1890 Flow spawns `claude -p`. Keep ANTHROPIC_API_KEY unset so usage stays on your plan.",
             needs_key: false,
         },
         ProviderInfo {

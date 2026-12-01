@@ -1,6 +1,6 @@
 # Data Api (Otto1890 holdings)
 
-Wealth-style **API Project** using canvas nodes — not a hardcoded BotFlow operation enum.
+Wealth-style **API Project** using canvas nodes — not a hardcoded Otto1890 Flow operation enum.
 
 ## Flow shape
 

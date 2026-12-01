@@ -4,7 +4,7 @@
 Accepted
 
 ## Context
-The TypeScript BotFlow already uses MongoDB (`botflow` database) with collections for workflows, runs, credentials, etc.
+The TypeScript Otto1890 Flow already uses MongoDB (`botflow` database) with collections for workflows, runs, credentials, etc.
 
 ## Decision
 Use the official `mongodb` Rust driver. Prefer compatible document shapes so Node and Rust can share a database during comparison. Do not introduce SQLite/PostgreSQL as the primary store in this migration.

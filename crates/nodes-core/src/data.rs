@@ -515,7 +515,7 @@ simple_node!(TotpNode, "totp", "TOTP", "Generate or verify time-based one-time p
             .to_bytes()
             .map_err(|e| NodeError::msg(e.to_string()))?,
         None,
-        "BotFlow".into(),
+        "Otto1890 Flow".into(),
     )
     .map_err(|e| NodeError::msg(e.to_string()))?;
     let op = ctx

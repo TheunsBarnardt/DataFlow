@@ -1,5 +1,5 @@
-# Build BotFlow Server release MSI (WiX v3) with Windows Service registration.
-# Output: dist/msi/BotFlowServer_<version>_x64.msi
+# Build Otto1890 Flow Server release MSI (WiX v3) with Windows Service registration.
+# Output: dist/msi/Otto1890FlowServer_<version>_x64.msi
 # Requires: WiX Toolset v3 (candle.exe / light.exe) on PATH, or $env:WIX set.
 
 $ErrorActionPreference = "Stop"
@@ -87,7 +87,7 @@ $outDir = Join-Path $root "dist\msi"
 $stageDir = Join-Path $root "target\wix-server"
 New-Item -ItemType Directory -Force -Path $outDir, $stageDir | Out-Null
 
-$msiName = "BotFlowServer_${version}_x64.msi"
+$msiName = "Otto1890FlowServer_${version}_x64.msi"
 $msiPath = Join-Path $outDir $msiName
 $wixobj = Join-Path $stageDir "Product.wixobj"
 

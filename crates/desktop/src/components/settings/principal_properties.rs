@@ -971,7 +971,7 @@ pub fn ApiClientGeneralPage(
                 }
             }
             p { class: "text-xs text-muted-foreground",
-                "Company API clients use clientId, password, and apiKey/secret. They cannot open BotFlow Studio."
+                "Company API clients use clientId, password, and apiKey/secret. They cannot open Otto1890 Flow Studio."
             }
         }
     }

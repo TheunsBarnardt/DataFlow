@@ -36,7 +36,7 @@ pub fn CutoverPanel() -> Element {
             div { class: "border-b px-8 py-5",
                 h1 { class: "text-[1.75rem] font-normal leading-[1.25]", "Platform cutover" }
                 p { class: "mt-1 text-sm text-muted-foreground",
-                    "BotFlow replaces Wealth/Online/Dynamics as the API and backend. Shell clients should call /apis/{{slug}} only."
+                    "Otto1890 Flow replaces Wealth/Online/Dynamics as the API and backend. Shell clients should call /apis/{{slug}} only."
                 }
             }
 

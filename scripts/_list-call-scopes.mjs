@@ -1,6 +1,6 @@
 /**
  * Build paste-ready Call scopes (METHOD /path) for Roles / Users / API keys.
- * Prefers live BotFlow API endpoints; falls back to C# controller parse + maps.
+ * Prefers live Otto1890 Flow API endpoints; falls back to C# controller parse + maps.
  */
 import { readFileSync, writeFileSync, existsSync, readdirSync, statSync } from "fs";
 import { join, dirname } from "path";
@@ -244,7 +244,7 @@ async function main() {
     const live = await liveScopes(token);
     if (Object.keys(live).length) {
       sections = live;
-      tag = `live BotFlow API @ ${API}`;
+      tag = `live Otto1890 Flow API @ ${API}`;
     }
   } catch (e) {
     console.warn("Live API unavailable:", e.message);

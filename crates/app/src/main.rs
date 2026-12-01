@@ -40,7 +40,7 @@ mod win_service {
 
     fn service_main(_args: Vec<OsString>) {
         if let Err(e) = run_service() {
-            eprintln!("BotFlowServer service failed: {e:#}");
+            eprintln!("Otto1890 Flow Server service failed: {e:#}");
         }
     }
 

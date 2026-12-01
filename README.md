@@ -1,4 +1,4 @@
-# BotFlow
+# Otto1890 Flow
 
 Rust engine + **Dioxus desktop studio** (dioxus-flow canvas, shadcn-style UI).
 

@@ -124,7 +124,7 @@ pub fn McpPanel() -> Element {
             div { class: "border-b px-8 py-5",
                 h1 { class: "text-[1.75rem] font-normal leading-[1.25]", "Instance-level MCP" }
                 p { class: "mt-1 text-sm leading-[1.35] text-muted-foreground",
-                    "Expose BotFlow over MCP. Clients inherit the authenticated user or API Integration roles — they can only do what those roles allow."
+                    "Expose Otto1890 Flow over MCP. Clients inherit the authenticated user or API Integration roles — they can only do what those roles allow."
                 }
             }
 

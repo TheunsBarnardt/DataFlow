@@ -1,4 +1,4 @@
-﻿# Reclaim disk space from BotFlow / Rust build leftovers.
+# Reclaim disk space from Otto1890 Flow / Rust build leftovers.
 # - Stale Rust incremental session folders under target/debug|release/incremental
 # - Duplicate hashed artifacts in target/*/deps (fingerprint churn)
 # - Orphaned MSVC linker / rustc / WiX dirs left in %TEMP% after cancelled builds

@@ -1,5 +1,5 @@
-# Build BotFlow Desktop release MSI via Dioxus (`dx bundle`).
-# Output: dist/msi/BotFlow_*.msi
+# Build Otto1890 Flow Desktop release MSI via Dioxus (`dx bundle`).
+# Output: dist/msi/Otto1890Flow_*.msi (Dioxus bundle name may vary)
 
 $ErrorActionPreference = "Stop"
 
@@ -28,7 +28,7 @@ Ensure-Dx
 $desktop = Join-Path $root "crates\desktop"
 Push-Location $desktop
 try {
-    Write-Host "Bundling BotFlow Desktop MSI (release)..."
+    Write-Host "Bundling Otto1890 Flow Desktop MSI (release)..."
     dx bundle --platform desktop --package-types msi -p botflow-desktop
 }
 finally {

@@ -1,4 +1,4 @@
-Source: live BotFlow API @ http://127.0.0.1:8788
+Source: live Otto1890 Flow API @ http://127.0.0.1:8788
 Format: METHOD /path  (paste into Call scopes; * wildcards OK)
 
 Files:

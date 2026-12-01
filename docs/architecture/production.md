@@ -7,7 +7,7 @@
 
 ## Deploy dependencies (not bundled)
 - **MongoDB** — `MONGODB_URI` (workflows, runs, credentials)
-- **RabbitMQ** — `RABBITMQ_URL` (optional for server/desktop in-process runs; **required** for `botflow-worker`). Install the broker on the host or point at an existing AMQP endpoint. BotFlow embeds only the AMQP **client** (`lapin`); there is no docker-compose RabbitMQ in this repo.
+- **RabbitMQ** — `RABBITMQ_URL` (optional for server/desktop in-process runs; **required** for `botflow-worker`). Install the broker on the host or point at an existing AMQP endpoint. Otto1890 Flow embeds only the AMQP **client** (`lapin`); there is no docker-compose RabbitMQ in this repo.
 - Job queue name: `botflow.jobs` (durable). Worker **acks** only after the run is persisted to Mongo.
 
 See also [performance.md](./performance.md) for Debug vs release baselines.
@@ -44,7 +44,7 @@ From VS Code / Cursor: Run and Debug → **Build Production MSI — Desktop / Se
 | MSI | Contents | Notes |
 |-----|----------|-------|
 | Desktop (`dx bundle` → MSI) | `botflow.exe` + WebView2 bootstrap | Embedded loopback engine on launch |
-| Server (`packaging/server-wix`) | `botflow-server.exe` | Registers Windows Service **`BotFlowServer`** (auto-start, LocalSystem) |
+| Server (`packaging/server-wix`) | `botflow-server.exe` | Registers Windows Service **`BotFlowServer`** (display name Otto1890 Flow Server; auto-start, LocalSystem) |
 
 ### Server service config
 1. Install the Server MSI (elevated).

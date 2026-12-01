@@ -1,4 +1,4 @@
-# Build BotFlow production MSI packages (Desktop and/or Server).
+# Build Otto1890 Flow production MSI packages (Desktop and/or Server).
 # Usage:
 #   .\scripts\build-msi.ps1
 #   .\scripts\build-msi.ps1 -DesktopOnly

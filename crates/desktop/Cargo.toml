@@ -2,7 +2,7 @@
 name = "botflow-desktop"
 version.workspace = true
 edition.workspace = true
-description = "BotFlow desktop — Rust engine + Dioxus studio (Rust/UI / shadcn-style)"
+description = "Otto1890 Flow desktop — Rust engine + Dioxus studio (Rust/UI / shadcn-style)"
 default-run = "botflow"
 
 [[bin]]

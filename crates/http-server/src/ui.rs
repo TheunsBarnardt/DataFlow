@@ -35,12 +35,12 @@ fn layout(title: &str, body: Markup) -> Markup {
             head {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
-                title { (title) " · BotFlow" }
+                title { (title) " · Otto1890 Flow" }
                 style { (PreEscaped(CSS)) }
             }
             body {
                 header class="top" {
-                    a href="/ui" class="brand" { "BotFlow" }
+                    a href="/ui" class="brand" { "Otto1890 Flow" }
                     nav {
                         a href="/ui" { "Dashboard" }
                         a href="/ui/workflows" { "Workflows" }
@@ -125,7 +125,7 @@ async fn dashboard(State(state): State<HttpState>, _user: AuthUser) -> Html<Stri
                 div class="stat" { b { (node_count) } span { "Nodes" } }
             }
             div class="card" {
-                p { "BotFlow runs entirely on the Rust engine. Use Workflows to author JSON graphs, Runs to inspect execution, Nodes for the catalog." }
+                p { "Otto1890 Flow runs entirely on the Rust engine. Use Workflows to author JSON graphs, Runs to inspect execution, Nodes for the catalog." }
                 div class="row" {
                     a class="btn" href="/ui/workflows/new" { "New workflow" }
                     a class="btn secondary" href="/ui/runs" { "View runs" }

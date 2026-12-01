@@ -129,7 +129,7 @@ fn main() -> Result<()> {
 
     let url = format!("http://{addr}");
     api::set_base_url(&url);
-    tracing::info!(%url, "BotFlow engine ready — launching Dioxus studio");
+    tracing::info!(%url, "Otto1890 Flow engine ready — launching Dioxus studio");
 
     for _ in 0..50 {
         if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100))
@@ -170,16 +170,22 @@ fn main() -> Result<()> {
 </script>
 "#;
 
-    let desktop_cfg = dioxus::desktop::Config::new()
+    let mut desktop_cfg = dioxus::desktop::Config::new()
         .with_window(
             dioxus::desktop::WindowBuilder::new()
-                .with_title("BotFlow")
+                .with_title("Otto1890 Flow")
                 .with_inner_size(dioxus::desktop::LogicalSize::new(1440.0, 900.0))
                 .with_min_inner_size(dioxus::desktop::LogicalSize::new(1100.0, 700.0))
                 // Explicit position disables Dioxus debug restore of last coords (often a
                 // disconnected secondary monitor → window opens off-screen).
                 .with_position(dioxus::desktop::LogicalPosition::new(80.0, 80.0)),
-        )
+        );
+    if let Ok(icon) = dioxus::desktop::icon_from_memory::<dioxus::desktop::tao::window::Icon>(
+        include_bytes!("../assets/icon.png"),
+    ) {
+        desktop_cfg = desktop_cfg.with_icon(icon);
+    }
+    let desktop_cfg = desktop_cfg
         .with_on_window(|window, _vdom| {
             // Always place on the primary monitor, centered in its work area.
             let Some(monitor) = window.primary_monitor() else {

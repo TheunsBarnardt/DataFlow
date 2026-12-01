@@ -742,7 +742,7 @@ impl NodeExecutor for IcalendarNode {
                     .parameters
                     .get("summary")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("BotFlow Event");
+                    .unwrap_or("Otto1890 Flow Event");
                 let description = ctx
                     .node
                     .parameters
@@ -750,7 +750,7 @@ impl NodeExecutor for IcalendarNode {
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let ics = format!(
-                    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//BotFlow//EN\r\nBEGIN:VEVENT\r\nSUMMARY:{summary}\r\nDESCRIPTION:{description}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+                    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Otto1890 Flow//EN\r\nBEGIN:VEVENT\r\nSUMMARY:{summary}\r\nDESCRIPTION:{description}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
                 );
                 Ok(NodeResult::single(vec![json!({
                     "ics": ics,

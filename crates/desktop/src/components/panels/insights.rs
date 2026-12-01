@@ -488,7 +488,7 @@ pub fn InsightsPanel(#[props(default)] refresh_key: u32) -> Element {
                 Err(e) => {
                     insights.set(None);
                     let msg = if e == "Not found" || e == "Failed to fetch" {
-                        "Insights API unavailable. Is the BotFlow server running?".into()
+                        "Insights API unavailable. Is the Otto1890 Flow server running?".into()
                     } else {
                         e
                     };
