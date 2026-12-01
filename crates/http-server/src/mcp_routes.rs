@@ -1,4 +1,4 @@
-//! Instance-level MCP: settings API + streamable HTTP MCP endpoint.
+﻿//! Instance-level MCP: settings API + streamable HTTP MCP endpoint.
 //!
 //! Auth inherits the user / API Integration client's roles. There is no separate
 //! `mcp.invoke` grant — tools are filtered and enforced by the same permissions
@@ -26,7 +26,7 @@ use std::time::Instant;
 use uuid::Uuid;
 
 use crate::auth::AuthUser;
-use crate::routes::{audit_actor, error_response, HttpState};
+use crate::routes::{audit_actor, error_response, require_permission, HttpState};
 
 pub fn router() -> Router<HttpState> {
     Router::new()
@@ -46,6 +46,49 @@ pub fn router() -> Router<HttpState> {
             "/mcp",
             post(mcp_http).get(mcp_http_get).options(mcp_http_options),
         )
+        // RFC 9728-style protected resource metadata for MCP connectors (BotFlow auth spike)
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(oauth_protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(oauth_protected_resource),
+        )
+}
+
+/// OAuth protected-resource metadata for Claude/ChatGPT MCP connectors.
+/// Authorization is BotFlow JWT / API Integration — Azure AD federation is a later phase.
+async fn oauth_protected_resource(headers: HeaderMap) -> Response {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("localhost");
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("https");
+    let base = format!("{proto}://{host}");
+    Json(json!({
+        "resource": format!("{base}/mcp"),
+        "authorization_servers": [base],
+        "bearer_methods_supported": ["header"],
+        "scopes_supported": [
+            "api.invoke",
+            "execute",
+            "workflows.read"
+        ],
+        "resource_documentation": format!("{base}/mcp"),
+        "botflow_auth": {
+            "methods": [
+                "Authorization: Bearer <session JWT or API key>",
+                "X-Api-Key",
+                "X-Client-Id + X-Client-Password"
+            ],
+            "note": "Phase 6 spike uses BotFlow-issued credentials. Azure AD IdP federation is deferred."
+        }
+    }))
+    .into_response()
 }
 
 async fn get_mcp_settings(State(state): State<HttpState>, user: AuthUser) -> Response {
@@ -116,52 +159,6 @@ async fn patch_workflow_mcp(
             .into_response(),
         Err(e) => error_response(e),
     }
-}
-
-/// Resolve DB-backed permissions for a studio/JWT user and require `permission`.
-async fn require_permission(
-    state: &HttpState,
-    user: &AuthUser,
-    permission: &str,
-) -> Result<(), Response> {
-    if state.auth_disabled {
-        return Ok(());
-    }
-    let principal = match storage::find_user_by_id(&state.app.db, &user.sub).await {
-        Ok(Some(u)) => u,
-        Ok(None) => match storage::find_user_by_identity(&state.app.db, &user.sub).await {
-            Ok(Some(u)) => u,
-            Ok(None) => {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    Json(json!({
-                        "error": format!("missing permission: {permission}"),
-                        "code": "permission_denied",
-                    })),
-                )
-                    .into_response());
-            }
-            Err(e) => return Err(error_response(e)),
-        },
-        Err(e) => return Err(error_response(e)),
-    };
-    let perms = match storage::permissions_for_principal(&state.app.db, &principal).await {
-        Ok(p) => p,
-        Err(e) => return Err(error_response(e)),
-    };
-    if storage::permissions_include(&perms, "*")
-        || storage::permissions_include(&perms, permission)
-    {
-        return Ok(());
-    }
-    Err((
-        StatusCode::FORBIDDEN,
-        Json(json!({
-            "error": format!("missing permission: {permission}"),
-            "code": "permission_denied",
-        })),
-    )
-        .into_response())
 }
 
 async fn mcp_http_options() -> Response {
@@ -879,6 +876,7 @@ fn initialize_result(caller: &McpCaller, prefs_on: bool) -> Value {
         "- workflows.write → create/update_workflow, create/update_api_project, create_api_endpoints (any runtime-ready steps), bind_credential".to_string(),
         "- execute → execute_workflow (target must be marked Available in MCP)".to_string(),
         "- settings.manage → Context preferences; upsert/delete variables".to_string(),
+        "- api.invoke → published API projects (incl. Data Api /apis/{slug}; branch ACL on each call)".to_string(),
     ];
     if prefs_on && (caller.has("workflows.write") || caller.has("settings.manage") || caller.has("*"))
     {

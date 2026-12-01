@@ -1219,12 +1219,116 @@ const USER_SECRET_FIELDS: &[&str] = &[
     "refreshToken",
 ];
 
-/// Local embedded-server password storage (not Better Auth bcrypt).
-pub fn hash_local_password(password: &str) -> String {
+const LOCAL_PBKDF2_ITERS: u32 = 100_000;
+
+fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+
+    let mut u = {
+        let mut mac = HmacSha256::new_from_slice(password).expect("HMAC accepts any key length");
+        mac.update(salt);
+        mac.update(&[0, 0, 0, 1]);
+        mac.finalize().into_bytes()
+    };
+    let mut t = u;
+    for _ in 1..iterations {
+        let mut mac = HmacSha256::new_from_slice(password).expect("HMAC accepts any key length");
+        mac.update(&u);
+        u = mac.finalize().into_bytes();
+        for (dst, src) in t.iter_mut().zip(u.iter()) {
+            *dst ^= *src;
+        }
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&t);
+    out
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn hash_legacy_sha256(password: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(password.as_bytes());
     let hex: String = digest.iter().map(|b| format!("{:02x}", b)).collect();
     format!("local-sha256:{hex}")
+}
+
+/// Local password hash (PBKDF2-HMAC-SHA256 with per-password salt).
+/// Legacy unsalted `local-sha256:` hashes are still accepted by [`verify_local_password`].
+pub fn hash_local_password(password: &str) -> String {
+    use rand::RngCore;
+    let mut salt = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut salt);
+    let hash = pbkdf2_hmac_sha256(password.as_bytes(), &salt, LOCAL_PBKDF2_ITERS);
+    format!(
+        "local-pbkdf2-sha256:{LOCAL_PBKDF2_ITERS}:{}:{}",
+        hex::encode(salt),
+        hex::encode(hash)
+    )
+}
+
+/// Verify plaintext against a stored local password hash (new or legacy format).
+pub fn verify_local_password(stored: &str, password: &str) -> bool {
+    if stored.is_empty() {
+        return false;
+    }
+    if let Some(rest) = stored.strip_prefix("local-pbkdf2-sha256:") {
+        let mut parts = rest.split(':');
+        let (Some(iters_s), Some(salt_hex), Some(hash_hex), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        let Ok(iters) = iters_s.parse::<u32>() else {
+            return false;
+        };
+        if iters == 0 || iters > 5_000_000 {
+            return false;
+        }
+        let Ok(salt) = hex::decode(salt_hex) else {
+            return false;
+        };
+        let Ok(expected) = hex::decode(hash_hex) else {
+            return false;
+        };
+        let actual = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iters);
+        return ct_eq(&expected, &actual);
+    }
+    // Legacy unsalted SHA-256 (pre-hardening).
+    stored == hash_legacy_sha256(password)
+}
+
+#[cfg(test)]
+mod password_hash_tests {
+    use super::{hash_legacy_sha256, hash_local_password, verify_local_password};
+
+    #[test]
+    fn pbkdf2_round_trip_and_unique_salts() {
+        let a = hash_local_password("P@ssw0rd!");
+        let b = hash_local_password("P@ssw0rd!");
+        assert_ne!(a, b, "salts must differ");
+        assert!(verify_local_password(&a, "P@ssw0rd!"));
+        assert!(verify_local_password(&b, "P@ssw0rd!"));
+        assert!(!verify_local_password(&a, "wrong"));
+    }
+
+    #[test]
+    fn legacy_sha256_still_verifies() {
+        let legacy = hash_legacy_sha256("legacy-pass");
+        assert!(verify_local_password(&legacy, "legacy-pass"));
+        assert!(!verify_local_password(&legacy, "nope"));
+    }
 }
 
 fn user_id_filter(id: &str) -> Document {
@@ -1267,11 +1371,16 @@ pub async fn find_user_by_id(db: &Db, id: &str) -> Result<Option<serde_json::Val
 }
 
 pub async fn find_user_by_identity(db: &Db, identity: &str) -> Result<Option<serde_json::Value>> {
+    let identity = identity.trim();
+    let lowered = identity.to_lowercase();
     let filter = doc! {
       "$or": [
           { "id": identity },
           { "username": identity },
+          { "username": &lowered },
+          { "displayUsername": identity },
           { "email": identity },
+          { "email": &lowered },
       ]
   };
     let Some(doc) = users_coll(db).find_one(filter).await? else {
@@ -1280,23 +1389,18 @@ pub async fn find_user_by_identity(db: &Db, identity: &str) -> Result<Option<ser
     Ok(Some(user_document_to_json(doc)?))
 }
 
-/// Verifies a plaintext password against the stored local-sha256 hash.
+/// Verifies a plaintext password against the stored local password hash.
 pub async fn verify_user_password(db: &Db, identity: &str, password: &str) -> Result<bool> {
-    let filter = doc! {
-        "$or": [
-            { "id": identity },
-            { "username": identity },
-            { "email": identity },
-        ]
+    let Some(user) = find_user_by_identity(db, identity).await? else {
+        return Ok(false);
     };
+    let id = user.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let filter = doc! { "id": id };
     let Some(doc) = users_coll(db).find_one(filter).await? else {
         return Ok(false);
     };
     let stored = doc.get_str("password").unwrap_or("");
-    if stored.is_empty() {
-        return Ok(false);
-    }
-    Ok(stored == hash_local_password(password))
+    Ok(verify_local_password(stored, password))
 }
 
 /// Returns true when another user already owns this email.
@@ -2005,7 +2109,7 @@ pub async fn verify_instance_api_client(
         return Ok(None);
     };
     let stored = doc.get_str("clientPasswordHash").unwrap_or("");
-    if stored.is_empty() || stored != hash_local_password(client_password) {
+    if stored.is_empty() || !verify_local_password(stored, client_password) {
         return Ok(None);
     }
     finalize_verified_api_key_doc(doc)

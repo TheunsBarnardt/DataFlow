@@ -1,4 +1,4 @@
-use crate::auth::AuthUser;
+﻿use crate::auth::AuthUser;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -268,8 +268,13 @@ struct PatchMeBody {
 
 fn env_admin_password_matches(identity: &str, password: &str) -> bool {
     let expected_user = std::env::var("BOTFLOW_ADMIN_USER").unwrap_or_else(|_| "admin".into());
-    let expected_pass =
-        std::env::var("BOTFLOW_ADMIN_PASSWORD").unwrap_or_else(|_| "P@ssw0rd".into());
+    // No hardcoded default password — bootstrap only when BOTFLOW_ADMIN_PASSWORD is set.
+    let Ok(expected_pass) = std::env::var("BOTFLOW_ADMIN_PASSWORD") else {
+        return false;
+    };
+    if expected_pass.is_empty() {
+        return false;
+    }
     (identity == expected_user || identity == "admin" || identity == LOCAL_USER_ID)
         && password == expected_pass
 }
@@ -443,7 +448,10 @@ async fn patch_me(
     }
 }
 
-async fn list_users_handler(State(state): State<HttpState>, _user: AuthUser) -> Response {
+async fn list_users_handler(State(state): State<HttpState>, user: AuthUser) -> Response {
+    if let Err(r) = require_permission(&state, &user, "roles.manage").await {
+        return r;
+    }
     match botflow_storage::list_users(&state.app.db).await {
         Ok(mut users) => {
             if users.is_empty() && state.auth_disabled {
@@ -487,7 +495,7 @@ async fn create_user_handler(
     user: AuthUser,
     Json(body): Json<CreateUserBody>,
 ) -> Response {
-    if let Err(r) = require_studio(&state, &user).await {
+    if let Err(r) = require_permission(&state, &user, "roles.manage").await {
         return r;
     }
     let email = body.email.trim();
@@ -656,7 +664,7 @@ async fn patch_user_handler(
     Path(id): Path<String>,
     Json(body): Json<PatchUserBody>,
 ) -> Response {
-    if let Err(r) = require_studio(&state, &user).await {
+    if let Err(r) = require_permission(&state, &user, "roles.manage").await {
         return r;
     }
     let before = botflow_storage::find_user_by_id(&state.app.db, &id)
@@ -865,9 +873,12 @@ async fn get_agent_settings_handler(State(state): State<HttpState>, _user: AuthU
 
 async fn patch_agent_settings_handler(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Json(body): Json<Value>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "settings.manage").await {
+        return r;
+    }
     match state.app.update_agent_settings(body).await {
         Ok(settings) => Json(json!({ "settings": settings })).into_response(),
         Err(e) => error_response(e),
@@ -924,7 +935,10 @@ async fn agent_cli_login_handler(
     }
 }
 
-async fn list_api_keys_handler(State(state): State<HttpState>, _user: AuthUser) -> Response {
+async fn list_api_keys_handler(State(state): State<HttpState>, user: AuthUser) -> Response {
+    if let Err(r) = require_permission(&state, &user, "keys.manage").await {
+        return r;
+    }
     match botflow_storage::list_instance_api_keys(&state.app.db).await {
         Ok(api_keys) => {
             let total = api_keys.len();
@@ -947,6 +961,9 @@ async fn create_api_key_handler(
     user: AuthUser,
     Json(body): Json<CreateApiKeyBody>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "keys.manage").await {
+        return r;
+    }
     let name = body.name.unwrap_or_default();
     let (aid, alabel) = audit_actor(&user);
     match botflow_storage::create_instance_api_key(
@@ -1019,7 +1036,7 @@ async fn patch_api_key_handler(
     Path(key_id): Path<String>,
     Json(body): Json<PatchApiKeyBody>,
 ) -> Response {
-    if let Err(r) = require_studio(&state, &user).await {
+    if let Err(r) = require_permission(&state, &user, "keys.manage").await {
         return r;
     }
     let before = botflow_storage::list_instance_api_keys(&state.app.db)
@@ -1086,6 +1103,9 @@ async fn delete_api_key_handler(
     user: AuthUser,
     Path(key_id): Path<String>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "keys.manage").await {
+        return r;
+    }
     let before = botflow_storage::list_instance_api_keys(&state.app.db)
         .await
         .ok()
@@ -1129,6 +1149,9 @@ async fn patch_authentication_settings_handler(
     user: AuthUser,
     body: Option<Json<Value>>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "settings.manage").await {
+        return r;
+    }
     let incoming = body.map(|b| b.0).unwrap_or_else(|| json!({}));
     match botflow_storage::get_authentication_settings(&state.app.db).await {
         Ok(current) => {
@@ -1191,6 +1214,9 @@ async fn delete_variable_by_id(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "settings.manage").await {
+        return r;
+    }
     let before = botflow_storage::list_variables(&state.app.db)
         .await
         .ok()
@@ -1328,21 +1354,14 @@ async fn login(State(state): State<HttpState>, Json(body): Json<LoginReq>) -> Re
     if let Ok(Some(u)) =
         botflow_storage::find_user_by_identity(&state.app.db, body.username.trim()).await
     {
-        let db = state.app.db.client.default_database().unwrap_or_else(|| {
-            state.app.db.client.database("botflow")
-        });
-        let coll = db.collection::<mongodb::bson::Document>("user");
-        let filter = mongodb::bson::doc! {
-            "$or": [
-                { "username": body.username.trim() },
-                { "email": body.username.trim() },
-                { "id": body.username.trim() },
-            ]
-        };
-        if let Ok(Some(raw)) = coll.find_one(filter).await {
-            let stored = raw.get_str("password").unwrap_or("");
-            let expected = botflow_storage::hash_local_password(&body.password);
-            if stored == expected {
+        match botflow_storage::verify_user_password(
+            &state.app.db,
+            body.username.trim(),
+            &body.password,
+        )
+        .await
+        {
+            Ok(true) => {
                 let role = botflow_storage::principal_instance_role_ids(&u)
                     .into_iter()
                     .next()
@@ -1358,12 +1377,23 @@ async fn login(State(state): State<HttpState>, Json(body): Json<LoginReq>) -> Re
                     .unwrap_or(body.username.trim());
                 return issue_user_session(&state, sub, &role, for_studio).await;
             }
+            Ok(false) => {}
+            Err(e) => return error_response(e),
         }
     }
+    // Env bootstrap only when BOTFLOW_ADMIN_PASSWORD is explicitly configured (no hardcoded default).
     let expected_user = std::env::var("BOTFLOW_ADMIN_USER").unwrap_or_else(|_| "admin".into());
-    let expected_pass =
-        std::env::var("BOTFLOW_ADMIN_PASSWORD").unwrap_or_else(|_| "P@ssw0rd".into());
-    if body.username != expected_user || body.password != expected_pass {
+    let Ok(expected_pass) = std::env::var("BOTFLOW_ADMIN_PASSWORD") else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid credentials" })),
+        )
+            .into_response();
+    };
+    if expected_pass.is_empty()
+        || body.username != expected_user
+        || body.password != expected_pass
+    {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "invalid credentials" })),
@@ -1477,6 +1507,46 @@ async fn require_studio(state: &HttpState, user: &AuthUser) -> Result<Value, Res
     Ok(auth)
 }
 
+/// Resolve permissions for a studio/JWT user and require `permission`.
+///
+/// Uses the same auth context as Studio (`build_auth_context`) so env-bootstrap
+/// admins whose JWT role is `admin` but who have no Mongo user document still
+/// get role permissions (including `credentials.manage`).
+pub(crate) async fn require_permission(
+    state: &HttpState,
+    user: &AuthUser,
+    permission: &str,
+) -> Result<(), Response> {
+    if state.auth_disabled {
+        return Ok(());
+    }
+    let auth = botflow_storage::build_auth_context(&state.app.db, &user.sub, &user.role)
+        .await
+        .map_err(error_response)?;
+    let perms: Vec<String> = auth
+        .get("permissions")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if botflow_storage::permissions_include(&perms, "*")
+        || botflow_storage::permissions_include(&perms, permission)
+    {
+        return Ok(());
+    }
+    Err((
+        StatusCode::FORBIDDEN,
+        Json(json!({
+            "error": format!("missing permission: {permission}"),
+            "code": "permission_denied",
+        })),
+    )
+        .into_response())
+}
+
 async fn list_nodes(State(state): State<HttpState>, _user: AuthUser) -> Json<Value> {
     let nodes: Vec<Value> = state
         .app
@@ -1500,7 +1570,10 @@ async fn list_nodes(State(state): State<HttpState>, _user: AuthUser) -> Json<Val
     Json(json!({ "nodes": nodes }))
 }
 
-async fn list_workflows(State(state): State<HttpState>, _user: AuthUser) -> Response {
+async fn list_workflows(State(state): State<HttpState>, user: AuthUser) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.read").await {
+        return r;
+    }
     match state.app.list_workflows().await {
         Ok(list) => Json(json!({ "workflows": list })).into_response(),
         Err(e) => error_response(e),
@@ -1509,9 +1582,12 @@ async fn list_workflows(State(state): State<HttpState>, _user: AuthUser) -> Resp
 
 async fn get_workflow(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.read").await {
+        return r;
+    }
     match state.app.get_workflow(&id).await {
         Ok(Some(wf)) => Json(json!({ "workflow": wf })).into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
@@ -1524,6 +1600,9 @@ async fn create_workflow(
     user: AuthUser,
     Json(wf): Json<WorkflowDoc>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.write").await {
+        return r;
+    }
     let (aid, alabel) = audit_actor(&user);
     match state.app.create_workflow_as(wf, aid, alabel).await {
         Ok(wf) => (StatusCode::CREATED, Json(json!({ "workflow": wf }))).into_response(),
@@ -1537,6 +1616,9 @@ async fn update_workflow(
     Path(id): Path<String>,
     Json(wf): Json<WorkflowDoc>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.write").await {
+        return r;
+    }
     let (aid, alabel) = audit_actor(&user);
     match state.app.update_workflow_as(&id, wf, aid, alabel).await {
         Ok(Some(wf)) => Json(json!({ "workflow": wf })).into_response(),
@@ -1551,6 +1633,9 @@ async fn patch_workflow(
     Path(id): Path<String>,
     Json(patch): Json<Value>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.write").await {
+        return r;
+    }
     let (aid, alabel) = audit_actor(&user);
     match state.app.patch_workflow_as(&id, patch, aid, alabel).await {
         Ok(Some(wf)) => {
@@ -1564,9 +1649,12 @@ async fn patch_workflow(
 
 async fn workflow_readiness(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.read").await {
+        return r;
+    }
     match state.app.get_workflow(&id).await {
         Ok(Some(wf)) => {
             let readiness = state.app.workflow_readiness(&wf);
@@ -1589,6 +1677,9 @@ async fn activate_workflow(
     Path(id): Path<String>,
     body: Option<Json<ActivateBody>>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.write").await {
+        return r;
+    }
     let (aid, alabel) = audit_actor(&user);
     let cron = body.and_then(|b| b.0.cron);
     match state.app.activate_workflow(&id, cron, aid, alabel).await {
@@ -1602,6 +1693,9 @@ async fn delete_workflow(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.write").await {
+        return r;
+    }
     let (aid, alabel) = audit_actor(&user);
     match state.app.delete_workflow_as(&id, aid, alabel).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
@@ -1612,9 +1706,12 @@ async fn delete_workflow(
 
 async fn validate_workflow(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.read").await {
+        return r;
+    }
     match state.app.get_workflow(&id).await {
         Ok(Some(wf)) => {
             let result = state.app.validate(&wf).await;
@@ -1638,12 +1735,83 @@ struct RunBody {
     input: Option<Value>,
 }
 
+/// Studio `/run` puts the session token in `headers.Authorization`, but Data Api
+/// resolves the caller from a `jwt` envelope (same shape as public `/apis/...`).
+/// Inject that envelope from the authenticated Studio user when missing.
+async fn inject_studio_principal(state: &HttpState, user: &AuthUser, mut input: Value) -> Value {
+    let me = resolve_me_user(state, user).await;
+    let display = me
+        .get("displayUsername")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| me.get("username").and_then(|v| v.as_str()))
+        .unwrap_or(user.sub.as_str());
+    let username = me
+        .get("username")
+        .and_then(|v| v.as_str())
+        .unwrap_or(display);
+    let email = me
+        .get("email")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let botflow = botflow_storage::build_auth_context(&state.app.db, &user.sub, &user.role)
+        .await
+        .unwrap_or_else(|_| {
+            json!({
+                "sub": user.sub,
+                "role": user.role,
+                "username": username,
+                "displayUsername": display,
+                "permissions": [],
+            })
+        });
+    // Ensure username fields exist even on older auth-context shapes.
+    let mut botflow = botflow;
+    if let Some(obj) = botflow.as_object_mut() {
+        obj.entry("username".to_string())
+            .or_insert_with(|| json!(username));
+        obj.entry("displayUsername".to_string())
+            .or_insert_with(|| json!(display));
+    }
+    let jwt = json!({
+        "sub": user.sub,
+        "role": user.role,
+        "preferred_username": display,
+        "unique_name": display,
+        "upn": email,
+        "botflow": botflow,
+    });
+
+    match input {
+        Value::Null => json!({ "jwt": jwt }),
+        Value::Object(ref mut obj) => {
+            obj.entry("jwt".to_string()).or_insert(jwt);
+            input
+        }
+        Value::Array(ref mut items) => {
+            for item in items.iter_mut() {
+                if let Value::Object(obj) = item {
+                    obj.entry("jwt".to_string()).or_insert_with(|| jwt.clone());
+                }
+            }
+            if items.is_empty() {
+                items.push(json!({ "jwt": jwt }));
+            }
+            input
+        }
+        other => json!({ "payload": other, "jwt": jwt }),
+    }
+}
+
 async fn run_workflow(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
     body: Option<Json<RunBody>>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "execute").await {
+        return r;
+    }
     let input = match body {
         None => json!({ "from": "api" }),
         Some(Json(b)) => match b.input {
@@ -1651,6 +1819,7 @@ async fn run_workflow(
             Some(v) => v,
         },
     };
+    let input = inject_studio_principal(&state, &user, input).await;
     match state.app.run_workflow(&id, input).await {
         Ok(run) => Json(json!({ "run": run.to_ui_json() })).into_response(),
         Err(e) => error_response(e),
@@ -1669,13 +1838,25 @@ struct ExecuteNodeBody {
 
 async fn execute_node(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
     Json(body): Json<ExecuteNodeBody>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "execute").await {
+        return r;
+    }
+    let input = match body.input {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(inject_studio_principal(&state, &user, v).await),
+    };
+    // When the client omits input, still seed a jwt-only item for Data Api.
+    let input = match input {
+        Some(v) => Some(v),
+        None => Some(inject_studio_principal(&state, &user, json!({})).await),
+    };
     match state
         .app
-        .execute_single_node(&id, &body.node_id, body.input, body.parameters)
+        .execute_single_node(&id, &body.node_id, input, body.parameters)
         .await
     {
         Ok(v) => Json(v).into_response(),
@@ -1854,9 +2035,13 @@ struct CredTestBody {
 }
 
 async fn test_credential_connection(
-    _user: AuthUser,
+    State(state): State<HttpState>,
+    user: AuthUser,
     Json(body): Json<CredTestBody>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "credentials.manage").await {
+        return r;
+    }
     let ty = body.cred_type.trim().to_lowercase();
     if ty == "microsoftsql" || ty == "mssql" {
         let result = botflow_integrations::test_mssql_connection(&body.data).await;
@@ -1877,7 +2062,10 @@ async fn test_credential_connection(
         .into_response()
 }
 
-async fn list_credentials(State(state): State<HttpState>, _user: AuthUser) -> Response {
+async fn list_credentials(State(state): State<HttpState>, user: AuthUser) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.read").await {
+        return r;
+    }
     match botflow_storage::list_credentials(&state.app.db).await {
         Ok(list) => {
             let credentials: Vec<Value> = list.iter().map(credential_public_json).collect();
@@ -1900,6 +2088,9 @@ async fn create_credential(
     user: AuthUser,
     Json(body): Json<CredBody>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "credentials.manage").await {
+        return r;
+    }
     let enc = match state.app.secrets.encrypt_json(&body.data) {
         Ok(s) => s,
         Err(e) => return error_response(e),
@@ -1947,9 +2138,12 @@ fn decrypt_credential_data(secrets: &botflow_security::SecretBox, blob: &str) ->
 
 async fn get_credential(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "credentials.manage").await {
+        return r;
+    }
     match botflow_storage::get_credential(&state.app.db, &id).await {
         Ok(Some(c)) => {
             let data = decrypt_credential_data(&state.app.secrets, &c.data);
@@ -1981,6 +2175,9 @@ async fn update_credential(
     Path(id): Path<String>,
     Json(body): Json<CredUpdateBody>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "credentials.manage").await {
+        return r;
+    }
     let name = body.name.trim().to_string();
     if name.is_empty() {
         return (
@@ -2041,6 +2238,9 @@ async fn delete_credential(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "credentials.manage").await {
+        return r;
+    }
     let before = botflow_storage::get_credential(&state.app.db, &id)
         .await
         .ok()
@@ -2074,7 +2274,10 @@ async fn delete_credential(
     }
 }
 
-async fn list_variables(State(state): State<HttpState>, _user: AuthUser) -> Response {
+async fn list_variables(State(state): State<HttpState>, user: AuthUser) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.read").await {
+        return r;
+    }
     match botflow_storage::list_variables(&state.app.db).await {
         Ok(list) => Json(json!({ "variables": list })).into_response(),
         Err(e) => error_response(e),
@@ -2092,6 +2295,9 @@ async fn upsert_variable(
     user: AuthUser,
     Json(body): Json<VarBody>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "settings.manage").await {
+        return r;
+    }
     let before = botflow_storage::list_variables(&state.app.db)
         .await
         .ok()
@@ -2149,6 +2355,9 @@ async fn upsert_webhook(
     user: AuthUser,
     Json(body): Json<WhBody>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.write").await {
+        return r;
+    }
     let before = botflow_storage::list_webhooks(&state.app.db)
         .await
         .ok()
@@ -2211,6 +2420,9 @@ async fn upsert_schedule(
     user: AuthUser,
     Json(body): Json<SchedBody>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.write").await {
+        return r;
+    }
     let before = botflow_storage::list_schedules(&state.app.db)
         .await
         .ok()
@@ -2391,9 +2603,18 @@ struct ApiProjectBody {
     auth: Option<Value>,
     #[serde(default)]
     schemas: Option<Value>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    data_api: Option<Value>,
+    #[serde(default)]
+    enhancements: Option<Value>,
 }
 
-async fn list_api_projects(State(state): State<HttpState>, _user: AuthUser) -> Response {
+async fn list_api_projects(State(state): State<HttpState>, user: AuthUser) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.read").await {
+        return r;
+    }
     match botflow_storage::list_api_projects(&state.app.db).await {
         Ok(projects) => Json(json!({ "projects": projects })).into_response(),
         Err(e) => error_response(e),
@@ -2402,9 +2623,12 @@ async fn list_api_projects(State(state): State<HttpState>, _user: AuthUser) -> R
 
 async fn get_api_project(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.read").await {
+        return r;
+    }
     match botflow_storage::get_api_project(&state.app.db, &id).await {
         Ok(Some(project)) => {
             let endpoints =
@@ -2434,6 +2658,9 @@ async fn create_api_project(
     user: AuthUser,
     Json(body): Json<ApiProjectBody>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.write").await {
+        return r;
+    }
     let name = body
         .name
         .as_deref()
@@ -2469,7 +2696,7 @@ async fn create_api_project(
     {
         auth["jwtSecret"] = json!(random_secret());
     }
-    let doc = json!({
+    let mut doc = json!({
         "name": name,
         "slug": slug,
         "description": body.description.unwrap_or_default(),
@@ -2482,6 +2709,15 @@ async fn create_api_project(
         "createdAt": now,
         "updatedAt": chrono::Utc::now().to_rfc3339(),
     });
+    if let Some(kind) = body.kind {
+        doc["kind"] = json!(kind);
+    }
+    if let Some(data_api) = body.data_api {
+        doc["dataApi"] = data_api;
+    }
+    if let Some(enhancements) = body.enhancements {
+        doc["enhancements"] = enhancements;
+    }
     match botflow_storage::insert_api_project(&state.app.db, doc).await {
         Ok(project) => {
             let (aid, alabel) = audit_actor(&user);
@@ -2520,6 +2756,9 @@ async fn update_api_project(
     Path(id): Path<String>,
     Json(body): Json<ApiProjectBody>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.write").await {
+        return r;
+    }
     let existing = match botflow_storage::get_api_project(&state.app.db, &id).await {
         Ok(Some(p)) => p,
         Ok(None) => {
@@ -2598,6 +2837,15 @@ async fn update_api_project(
     if let Some(schemas) = body.schemas {
         set["schemas"] = schemas;
     }
+    if let Some(kind) = body.kind {
+        set["kind"] = json!(kind);
+    }
+    if let Some(data_api) = body.data_api {
+        set["dataApi"] = data_api;
+    }
+    if let Some(enhancements) = body.enhancements {
+        set["enhancements"] = enhancements;
+    }
     match botflow_storage::update_api_project(&state.app.db, &id, set).await {
         Ok(Some(project)) => {
             let (aid, alabel) = audit_actor(&user);
@@ -2630,6 +2878,9 @@ async fn delete_api_project(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.write").await {
+        return r;
+    }
     let existing = match botflow_storage::get_api_project(&state.app.db, &id).await {
         Ok(Some(p)) => p,
         Ok(None) => {
@@ -2688,6 +2939,20 @@ struct EndpointBody {
     auth: Option<String>,
     #[serde(default)]
     summary: Option<String>,
+    #[serde(default)]
+    steps: Option<Value>,
+    #[serde(default)]
+    nodes: Option<Value>,
+    #[serde(default)]
+    request_query_schema: Option<Value>,
+    #[serde(default)]
+    request_body_schema: Option<Value>,
+    #[serde(default)]
+    respond: Option<Value>,
+    #[serde(default)]
+    response_schema: Option<Value>,
+    #[serde(default)]
+    available_in_mcp: Option<bool>,
 }
 
 async fn create_api_endpoint(
@@ -2696,6 +2961,58 @@ async fn create_api_endpoint(
     Path(id): Path<String>,
     Json(body): Json<EndpointBody>,
 ) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.write").await {
+        return r;
+    }
+    // Prefer full create_api_endpoint_as when steps are provided (Wealth / Data Api seed).
+    if body.steps.is_some() || body.nodes.is_some() {
+        let (aid, alabel) = audit_actor(&user);
+        let mut endpoint = json!({
+            "name": body.name,
+            "path": body.path,
+            "method": body.method,
+            "tag": body.tag,
+            "auth": body.auth,
+            "summary": body.summary,
+        });
+        if let Some(steps) = body.steps {
+            endpoint["steps"] = steps;
+        }
+        if let Some(nodes) = body.nodes {
+            endpoint["nodes"] = nodes;
+        }
+        if let Some(q) = body.request_query_schema {
+            endpoint["requestQuerySchema"] = q;
+        }
+        if let Some(b) = body.request_body_schema {
+            endpoint["requestBodySchema"] = b;
+        }
+        if let Some(r) = body.respond {
+            endpoint["respond"] = r;
+        }
+        if let Some(rs) = body.response_schema {
+            endpoint["responseSchema"] = rs;
+        }
+        return match state
+            .app
+            .create_api_endpoint_as(&id, &endpoint, aid, alabel)
+            .await
+        {
+            Ok(wf) => {
+                if body.available_in_mcp == Some(true) {
+                    if let Some(wid) = wf.id.as_deref() {
+                        let _ = state
+                            .app
+                            .set_workflow_available_in_mcp(wid, true, aid, alabel)
+                            .await;
+                    }
+                }
+                Json(json!({ "workflow": wf })).into_response()
+            }
+            Err(e) => error_response(e),
+        };
+    }
+
     let project = match botflow_storage::get_api_project(&state.app.db, &id).await {
         Ok(Some(p)) => p,
         Ok(None) => {

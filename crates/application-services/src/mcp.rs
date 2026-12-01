@@ -36,7 +36,7 @@ impl AppState {
                 "credentials.manage → bind_credential (also requires workflows.write)",
                 "execute → execute_workflow (workflow must be Available in MCP)",
                 "execute.sql / execute.sql.write → MCP workflows containing pure SQL / mutating SQL",
-                "api.invoke → call published API projects (same as /apis/{slug})",
+                "api.invoke → call published API projects including Data Api (same as /apis/{slug}; branch ACL per call)",
                 "settings.manage → Context preferences; list_variables values; upsert/delete variables",
                 "allowThirdPartyEgress defaults false — opt in before sending tool results to external model hosts"
             ],

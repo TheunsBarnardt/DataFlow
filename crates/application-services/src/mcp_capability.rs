@@ -1,4 +1,4 @@
-//! MCP capability registry, response contracts, approvals, rate limits, and SQL risk helpers.
+﻿//! MCP capability registry, response contracts, approvals, rate limits, and SQL risk helpers.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -485,6 +485,8 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
             requires_context_prefs: false,
             alt_permission: None,
         },
+        // Data Api tools are API Project endpoints (accessFilter → mssqlStoredProc → popiaScrub)
+        // with availableInMcp — not hardcoded builtins.
     ]
 }
 

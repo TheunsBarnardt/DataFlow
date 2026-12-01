@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::auth::AuthUser;
-use crate::routes::{audit_actor, error_response, HttpState};
+use crate::routes::{audit_actor, error_response, require_permission, HttpState};
 
 pub fn platform_auth_router() -> Router<HttpState> {
     Router::new()
@@ -606,24 +606,15 @@ async fn issue_user_token(
         let username = username.trim();
         match botflow_storage::find_user_by_identity(&state.app.db, username).await {
             Ok(Some(u)) => {
-                let stored = u
-                    .get("password")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let expected = botflow_storage::hash_local_password(password);
-                // find_user strips password — need raw lookup for verify.
-                // Re-fetch via identity is stripped; compare using a dedicated path:
-                let _ = stored;
-                let _ = expected;
-                // Password is stripped from public JSON. Use env-admin fallback + role from doc.
+                // Password is stripped from public JSON; verify via dedicated storage path.
                 let role = u.get("role").and_then(|v| v.as_str()).unwrap_or("shell_user");
                 let sub = u
                     .get("id")
                     .and_then(|v| v.as_str())
                     .unwrap_or(username)
                     .to_string();
-                // Verify password via Mongo direct for security.
-                match verify_user_password(&state, username, password).await {
+                match botflow_storage::verify_user_password(&state.app.db, username, password).await
+                {
                     Ok(true) => match state.jwt.issue(&sub, role) {
                         Ok(token) => {
                             let ctx = botflow_storage::build_auth_context(&state.app.db, &sub, role)
@@ -661,36 +652,36 @@ async fn issue_user_token(
         }
     }
 
-    // Admin mint for a principal.
-    if user.role == "admin" || state.auth_disabled {
-        if let Some(pid) = body.principal_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        {
-            match botflow_storage::find_user_by_id(&state.app.db, pid).await {
-                Ok(Some(u)) => {
-                    let role = u.get("role").and_then(|v| v.as_str()).unwrap_or("shell_user");
-                    match state.jwt.issue(pid, role) {
-                        Ok(token) => {
-                            let ctx = botflow_storage::build_auth_context(&state.app.db, pid, role)
-                                .await
-                                .unwrap_or(json!({ "sub": pid, "role": role }));
-                            return Json(json!({ "token": token, "role": role, "auth": ctx }))
-                                .into_response();
-                        }
-                        Err(e) => {
-                            return (
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                Json(json!({ "error": e.to_string() })),
-                            )
-                                .into_response();
-                        }
+    // Mint for a principal — requires DB-backed roles.manage (not JWT role claim alone).
+    if let Some(pid) = body.principal_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Err(r) = require_permission(&state, &user, "roles.manage").await {
+            return r;
+        }
+        match botflow_storage::find_user_by_id(&state.app.db, pid).await {
+            Ok(Some(u)) => {
+                let role = u.get("role").and_then(|v| v.as_str()).unwrap_or("shell_user");
+                match state.jwt.issue(pid, role) {
+                    Ok(token) => {
+                        let ctx = botflow_storage::build_auth_context(&state.app.db, pid, role)
+                            .await
+                            .unwrap_or(json!({ "sub": pid, "role": role }));
+                        return Json(json!({ "token": token, "role": role, "auth": ctx }))
+                            .into_response();
+                    }
+                    Err(e) => {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": e.to_string() })),
+                        )
+                            .into_response();
                     }
                 }
-                Ok(None) => {
-                    return (StatusCode::NOT_FOUND, Json(json!({ "error": "user not found" })))
-                        .into_response();
-                }
-                Err(e) => return error_response(e),
             }
+            Ok(None) => {
+                return (StatusCode::NOT_FOUND, Json(json!({ "error": "user not found" })))
+                    .into_response();
+            }
+            Err(e) => return error_response(e),
         }
     }
 
@@ -699,33 +690,6 @@ async fn issue_user_token(
         Json(json!({ "error": "username/password or principalId required" })),
     )
         .into_response()
-}
-
-async fn verify_user_password(
-    state: &HttpState,
-    identity: &str,
-    password: &str,
-) -> anyhow::Result<bool> {
-    // Password is stripped from public API; verify via update path using hash compare
-    // against a temporary re-read. We store local-sha256 hashes.
-    use mongodb::bson::doc;
-    let db = state.app.db.client.default_database().unwrap_or_else(|| {
-        state.app.db.client.database("botflow")
-    });
-    let coll = db.collection::<mongodb::bson::Document>("user");
-    let filter = doc! {
-        "$or": [
-            { "id": identity },
-            { "username": identity },
-            { "email": identity },
-        ]
-    };
-    let Some(doc) = coll.find_one(filter).await? else {
-        return Ok(false);
-    };
-    let stored = doc.get_str("password").unwrap_or("");
-    let expected = botflow_storage::hash_local_password(password);
-    Ok(stored == expected)
 }
 
 async fn auth_context_me(State(state): State<HttpState>, user: AuthUser) -> Response {

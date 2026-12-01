@@ -1,0 +1,229 @@
+[
+  {
+    "name": "List my branches",
+    "method": "GET",
+    "path": "v1/branches",
+    "tag": "Branches",
+    "auth": "jwt",
+    "summary": "Branches the caller may access (EmployeeLookup)",
+    "procedure": "ai.ListBranchesForEmail",
+    "parameters": {
+      "Email": "={{ $json.email || $json.principal }}"
+    },
+    "availableInMcp": true
+  },
+  {
+    "name": "Search clients",
+    "method": "POST",
+    "path": "v1/clients/search",
+    "tag": "Clients",
+    "auth": "jwt",
+    "summary": "Search clients in allowed branches",
+    "procedure": "ai.SearchClients",
+    "parameters": {
+      "Query": "={{ $json.body.query || $json.body.q }}",
+      "Page": "={{ $json.body.page || 1 }}",
+      "PageSize": "={{ $json.body.pageSize || 50 }}"
+    },
+    "tableParameters": {
+      "Branches": {
+        "typeName": "ai.BranchList",
+        "columns": ["BranchCode"],
+        "rows": "={{ $json.branches }}"
+      }
+    },
+    "availableInMcp": true,
+    "requestBodySchema": {
+      "type": "object",
+      "properties": {
+        "query": { "type": "string", "minLength": 2 },
+        "page": { "type": "integer", "minimum": 1, "default": 1 },
+        "pageSize": { "type": "integer", "minimum": 1, "maximum": 50, "default": 50 },
+        "branches": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["query"]
+    }
+  },
+  {
+    "name": "Get client",
+    "method": "GET",
+    "path": "v1/clients/{clientRef}",
+    "tag": "Clients",
+    "auth": "jwt",
+    "summary": "Client summary by opaque client_ref",
+    "procedure": "ai.GetClient",
+    "parameters": {
+      "ClientRef": "={{ $json.params.clientRef || $json.clientRef }}"
+    },
+    "tableParameters": {
+      "Branches": {
+        "typeName": "ai.BranchList",
+        "columns": ["BranchCode"],
+        "rows": "={{ $json.branches }}"
+      }
+    },
+    "availableInMcp": true
+  },
+  {
+    "name": "Count clients",
+    "method": "GET",
+    "path": "v1/clients/count",
+    "tag": "Clients",
+    "auth": "jwt",
+    "summary": "Count active clients in allowed branches",
+    "procedure": "ai.CountClients",
+    "parameters": {},
+    "tableParameters": {
+      "Branches": {
+        "typeName": "ai.BranchList",
+        "columns": ["BranchCode"],
+        "rows": "={{ $json.branches }}"
+      }
+    },
+    "availableInMcp": true
+  },
+  {
+    "name": "Portfolio summary",
+    "method": "GET",
+    "path": "v1/clients/{clientRef}/portfolio",
+    "tag": "Holdings",
+    "auth": "jwt",
+    "summary": "Portfolio total ZAR and allocation",
+    "procedure": "ai.GetPortfolioSummary",
+    "parameters": {
+      "ClientRef": "={{ $json.params.clientRef || $json.clientRef }}"
+    },
+    "tableParameters": {
+      "Branches": {
+        "typeName": "ai.BranchList",
+        "columns": ["BranchCode"],
+        "rows": "={{ $json.branches }}"
+      }
+    },
+    "availableInMcp": true
+  },
+  {
+    "name": "Client holdings",
+    "method": "GET",
+    "path": "v1/clients/{clientRef}/holdings",
+    "tag": "Holdings",
+    "auth": "jwt",
+    "summary": "Paginated holdings for client_ref",
+    "procedure": "ai.GetClientHoldings",
+    "parameters": {
+      "ClientRef": "={{ $json.params.clientRef || $json.clientRef }}",
+      "SecurityFilter": "={{ $json.query.securityFilter }}",
+      "ShareType": "={{ $json.query.shareType }}",
+      "Page": "={{ $json.query.page || 1 }}",
+      "PageSize": "={{ $json.query.pageSize || 250 }}"
+    },
+    "tableParameters": {
+      "Branches": {
+        "typeName": "ai.BranchList",
+        "columns": ["BranchCode"],
+        "rows": "={{ $json.branches }}"
+      }
+    },
+    "availableInMcp": true,
+    "requestQuerySchema": {
+      "type": "object",
+      "properties": {
+        "securityFilter": { "type": "string" },
+        "page": { "type": "integer", "default": 1 },
+        "pageSize": { "type": "integer", "default": 250, "maximum": 250 }
+      }
+    }
+  },
+  {
+    "name": "Stale valuations",
+    "method": "GET",
+    "path": "v1/valuations/stale",
+    "tag": "Holdings",
+    "auth": "jwt",
+    "summary": "Clients with stale latest valuation",
+    "procedure": "ai.ListStaleValuations",
+    "parameters": {
+      "MaxAgeBusinessDays": "={{ $json.query.maxAgeBusinessDays || 2 }}",
+      "Page": "={{ $json.query.page || 1 }}",
+      "PageSize": "={{ $json.query.pageSize || 50 }}"
+    },
+    "tableParameters": {
+      "Branches": {
+        "typeName": "ai.BranchList",
+        "columns": ["BranchCode"],
+        "rows": "={{ $json.branches }}"
+      }
+    },
+    "availableInMcp": true
+  },
+  {
+    "name": "Search securities",
+    "method": "GET",
+    "path": "v1/securities/search",
+    "tag": "Securities",
+    "auth": "jwt",
+    "summary": "Search securities by ticker/ISIN/name",
+    "procedure": "ai.SearchSecurities",
+    "parameters": {
+      "Query": "={{ $json.query.query || $json.query.q }}",
+      "Page": "={{ $json.query.page || 1 }}",
+      "PageSize": "={{ $json.query.pageSize || 50 }}"
+    },
+    "availableInMcp": true,
+    "requestQuerySchema": {
+      "type": "object",
+      "properties": {
+        "query": { "type": "string", "minLength": 2 },
+        "page": { "type": "integer", "default": 1 },
+        "pageSize": { "type": "integer", "default": 50, "maximum": 50 }
+      },
+      "required": ["query"]
+    }
+  },
+  {
+    "name": "Get security",
+    "method": "GET",
+    "path": "v1/securities/{securityKey}",
+    "tag": "Securities",
+    "auth": "jwt",
+    "summary": "Security metadata by key",
+    "procedure": "ai.GetSecurity",
+    "parameters": {
+      "SecurityKey": "={{ $json.params.securityKey || $json.securityKey }}"
+    },
+    "availableInMcp": true
+  },
+  {
+    "name": "Find clients by security",
+    "method": "POST",
+    "path": "v1/securities/holders",
+    "tag": "Securities",
+    "auth": "jwt",
+    "summary": "Clients in book holding a ticker/ISIN",
+    "procedure": "ai.FindClientsBySecurity",
+    "parameters": {
+      "Ticker": "={{ $json.body.ticker }}",
+      "ISIN": "={{ $json.body.isin }}",
+      "ShareType": "={{ $json.body.shareType }}",
+      "Page": "={{ $json.body.page || 1 }}",
+      "PageSize": "={{ $json.body.pageSize || 50 }}"
+    },
+    "tableParameters": {
+      "Branches": {
+        "typeName": "ai.BranchList",
+        "columns": ["BranchCode"],
+        "rows": "={{ $json.branches }}"
+      }
+    },
+    "availableInMcp": true,
+    "requestBodySchema": {
+      "type": "object",
+      "properties": {
+        "ticker": { "type": "string" },
+        "isin": { "type": "string" },
+        "page": { "type": "integer", "default": 1 },
+        "pageSize": { "type": "integer", "default": 50, "maximum": 50 }
+      }
+    }
+  }
+]

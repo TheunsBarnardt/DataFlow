@@ -1,22 +1,29 @@
+﻿mod access_filter;
 mod email;
 mod files;
 mod llm;
 pub mod mcp_client;
 mod mssql;
+pub mod data_api_mssql;
+mod popia_scrub;
 mod postgres;
 
 use botflow_node_api::NodeRegistry;
 use std::sync::Arc;
 
+pub use access_filter::AccessFilterNode;
 pub use email::SendEmailNode;
 pub use files::{ReadFileNode, WriteFileNode};
 pub use llm::{AiTransformNode, ApprovalNode, LlmNode};
 pub use mssql::{
-    test_mssql_connection, MssqlNode, MssqlStoredProcNode, MssqlTestResult,
+    build_mssql_exec_batch, test_mssql_connection, MssqlNode, MssqlStoredProcNode, MssqlTestResult,
 };
+pub use popia_scrub::PopiaScrubNode;
 pub use postgres::{PostgresNode, PostgresStoredProcNode};
 
 pub fn register_integration_nodes(registry: &mut NodeRegistry) {
+    registry.register(Arc::new(AccessFilterNode));
+    registry.register(Arc::new(PopiaScrubNode));
     registry.register(Arc::new(MssqlNode));
     registry.register(Arc::new(MssqlStoredProcNode));
     registry.register(Arc::new(PostgresNode));

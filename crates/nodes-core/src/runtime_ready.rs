@@ -69,6 +69,8 @@ pub const RUNTIME_READY_TYPES: &[&str] = &[
     "llm",
     "approval",
     "sendEmail",
+    "accessFilter",
+    "popiaScrub",
     "mssql",
     "mssqlStoredProc",
     "postgres",

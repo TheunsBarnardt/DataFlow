@@ -488,6 +488,15 @@ async fn patch_builtin_role_permissions(db: &Db) -> Result<()> {
             "mcp_consumer",
             &["workflows.read", "execute", "api.invoke"],
         ),
+        (
+            "otto1890_advisor",
+            &[
+                "studio.access",
+                "workflows.read",
+                "execute",
+                "api.invoke",
+            ],
+        ),
         ("shell_user", &["bff.invoke", "api.invoke"]),
     ];
     let roles = botflow_db(db).collection::<Document>("roles");
@@ -496,10 +505,17 @@ async fn patch_builtin_role_permissions(db: &Db) -> Result<()> {
             .iter()
             .map(|p| mongodb::bson::Bson::String((*p).to_string()))
             .collect();
+        // Match by id only — older DBs may have dropped `builtin: true`.
         let _ = roles
             .update_one(
-                doc! { "id": *id, "builtin": true },
-                doc! { "$set": { "permissions": arr, "updatedAt": now() } },
+                doc! { "id": *id },
+                doc! {
+                    "$set": {
+                        "permissions": arr,
+                        "builtin": true,
+                        "updatedAt": now()
+                    }
+                },
             )
             .await;
     }
@@ -553,8 +569,23 @@ pub async fn build_principal_auth_context(db: &Db, principal_id: &str) -> Result
         project_mappings_to_api_access(&mappings)
     };
     let links = crate::list_linked_identities(db, Some(&sub)).await?;
+    // Prefer displayUsername (e.g. AFRICA\103762) for Data Api EmployeeLookup matching.
+    let display_username = principal
+        .get("displayUsername")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| principal.get("username").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let username = principal
+        .get("username")
+        .and_then(|v| v.as_str())
+        .unwrap_or(display_username.as_str())
+        .to_string();
     Ok(json!({
         "sub": sub,
+        "username": username,
+        "displayUsername": display_username,
         "kind": principal.get("kind").and_then(|v| v.as_str()).unwrap_or("user"),
         "role": primary_role,
         "instanceRoleIds": role_ids,

@@ -21,7 +21,7 @@ pub fn NodeGlyph(ty: String, class: Option<String>) -> Element {
         "if" | "switch" | "git" => rsx! {
             SvgIcon { class: cls, d: "M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM15 6a9 9 0 0 0-9 9M18 15v6M21 18h-6" }
         },
-        "filter" | "removeDuplicates" => rsx! {
+        "filter" | "removeDuplicates" | "accessFilter" | "popiaScrub" => rsx! {
             SvgIcon { class: cls, d: "M22 3H2l8 9.46V19l4 2v-8.54L22 3z" }
         },
         "merge" | "compareDatasets" => rsx! {
@@ -31,8 +31,8 @@ pub fn NodeGlyph(ty: String, class: Option<String>) -> Element {
             SvgIcon { class: cls, d: "m16 18 6-6-6-6M8 6l-6 6 6 6" }
         },
         "set" | "editFields" | "renameKeys" => rsx! { Pencil { class: Some(cls) } },
-        "mssql" | "postgres" | "mysql" | "mongoDb" | "redis" | "redisTrigger"
-        | "dataTable" | "executionData" => rsx! {
+        "mssql" | "mssqlStoredProc" | "postgres" | "postgresStoredProc" | "mysql" | "mongoDb"
+        | "redis" | "redisTrigger" | "dataTable" | "executionData" => rsx! {
             SvgIcon { class: cls, d: "M12 2C6.48 2 3 3.79 3 6v12c0 2.21 3.48 4 9 4s9-1.79 9-4V6c0-2.21-3.48-4-9-4zM3 12c0 2.21 3.48 4 9 4s9-1.79 9-4" }
         },
         "sendEmail" | "outlook" | "outlookTrigger" | "emailTriggerImap" => rsx! {

@@ -30,9 +30,27 @@ async fn main() -> Result<()> {
     let mut registry = NodeRegistry::new();
     register_core_nodes(&mut registry);
     register_integration_nodes(&mut registry);
-    let secrets = SecretBox::from_passphrase(
-        &std::env::var("CREDENTIALS_KEY").unwrap_or_else(|_| "botflow-dev-credentials-key".into()),
-    );
+    let allow_dev = std::env::var("BOTFLOW_DEV_DEFAULTS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(cfg!(debug_assertions));
+    let credentials_key = std::env::var("CREDENTIALS_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let secrets = match credentials_key.as_deref() {
+        Some(k) => SecretBox::from_key_b64(k).unwrap_or_else(|_| SecretBox::from_passphrase(k)),
+        None if allow_dev => {
+            tracing::warn!(
+                "CREDENTIALS_KEY unset; using insecure development default (set BOTFLOW_DEV_DEFAULTS=0 to require it)"
+            );
+            SecretBox::from_passphrase("botflow-dev-credentials-key")
+        }
+        None => {
+            return Err(anyhow!(
+                "CREDENTIALS_KEY is required (or set BOTFLOW_DEV_DEFAULTS=1 for local development)"
+            ));
+        }
+    };
     let mq = Arc::new(RabbitMq::connect(&mq_url).await?);
     let state = AppState::new_with_mq(
         db,

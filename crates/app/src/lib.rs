@@ -1,4 +1,4 @@
-use anyhow::Result;
+﻿use anyhow::Result;
 use botflow_application_services::AppState;
 use botflow_http_server::{bind, serve, serve_listener, HttpConfig};
 use botflow_integrations::register_integration_nodes;
@@ -76,9 +76,37 @@ pub struct BootConfig {
     pub credentials_key: Option<String>,
 }
 
+fn allow_insecure_dev_defaults() -> bool {
+    std::env::var("BOTFLOW_DEV_DEFAULTS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(cfg!(debug_assertions))
+}
+
+fn resolve_jwt_secret() -> Result<String> {
+    match std::env::var("BOTFLOW_JWT_SECRET") {
+        Ok(s) if !s.trim().is_empty() => {
+            if s == "botflow-dev-jwt-secret" || s == "change-me" {
+                tracing::warn!(
+                    "BOTFLOW_JWT_SECRET is a weak/placeholder value; set a unique secret for production"
+                );
+            }
+            Ok(s)
+        }
+        _ if allow_insecure_dev_defaults() => {
+            tracing::warn!(
+                "BOTFLOW_JWT_SECRET unset; using insecure development default (set BOTFLOW_DEV_DEFAULTS=0 to require it)"
+            );
+            Ok("botflow-dev-jwt-secret".into())
+        }
+        _ => Err(anyhow::anyhow!(
+            "BOTFLOW_JWT_SECRET is required (or set BOTFLOW_DEV_DEFAULTS=1 for local development)"
+        )),
+    }
+}
+
 impl BootConfig {
-    pub fn from_env() -> Self {
-        Self {
+    pub fn from_env() -> Result<Self> {
+        Ok(Self {
             host: std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into()),
             port: std::env::var("PORT")
                 .ok()
@@ -91,20 +119,32 @@ impl BootConfig {
                 // from /vendor/monaco (engine HTTP) without CORS failures.
                 "http://127.0.0.1:8788,http://localhost:8788,http://dioxus.index.html,https://dioxus.index.html,dioxus://index.html,http://dioxus.localhost,https://dioxus.localhost,tauri://localhost,http://tauri.localhost,https://tauri.localhost".into()
             }),
-            jwt_secret: std::env::var("BOTFLOW_JWT_SECRET")
-                .unwrap_or_else(|_| "botflow-dev-jwt-secret".into()),
+            jwt_secret: resolve_jwt_secret()?,
             auth_disabled: std::env::var("BOTFLOW_AUTH_DISABLED")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
-            credentials_key: std::env::var("CREDENTIALS_KEY").ok(),
-        }
+            credentials_key: std::env::var("CREDENTIALS_KEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+        })
     }
 }
 
 async fn build_state(boot: &BootConfig) -> Result<(AppState, HttpConfig, usize)> {
     let secrets = match &boot.credentials_key {
         Some(k) => SecretBox::from_key_b64(k).unwrap_or_else(|_| SecretBox::from_passphrase(k)),
-        None => SecretBox::from_passphrase("botflow-dev-credentials-key"),
+        None if allow_insecure_dev_defaults() => {
+            tracing::warn!(
+                "CREDENTIALS_KEY unset; using insecure development default (set BOTFLOW_DEV_DEFAULTS=0 to require it)"
+            );
+            SecretBox::from_passphrase("botflow-dev-credentials-key")
+        }
+        None => {
+            return Err(anyhow::anyhow!(
+                "CREDENTIALS_KEY is required (or set BOTFLOW_DEV_DEFAULTS=1 for local development)"
+            ));
+        }
     };
 
     let db = match Db::connect(&boot.mongo_uri).await {
@@ -162,7 +202,7 @@ fn start_background_jobs(state: &AppState) {
 /// Headless API/server process (no desktop window).
 pub async fn run_server() -> Result<()> {
     load_programdata_server_env();
-    let boot = BootConfig::from_env();
+    let boot = BootConfig::from_env()?;
     let (state, cfg, node_count) = build_state(&boot).await?;
     start_background_jobs(&state);
     tracing::info!(
@@ -175,7 +215,7 @@ pub async fn run_server() -> Result<()> {
 
 /// Bind loopback server and spawn it on the current Tokio runtime (desktop shell).
 pub async fn spawn_server() -> Result<(SocketAddr, JoinHandle<Result<()>>)> {
-    let boot = BootConfig::from_env();
+    let boot = BootConfig::from_env()?;
     let (state, cfg, node_count) = build_state(&boot).await?;
     start_background_jobs(&state);
     tracing::info!(
@@ -190,7 +230,7 @@ pub async fn spawn_server() -> Result<(SocketAddr, JoinHandle<Result<()>>)> {
 
 /// In-process engine for the native Rust desktop UI (optional loopback API for webhooks).
 pub async fn boot_desktop_engine() -> Result<(AppState, usize, SocketAddr, JoinHandle<Result<()>>)> {
-    let boot = BootConfig::from_env();
+    let boot = BootConfig::from_env()?;
     let (state, cfg, node_count) = build_state(&boot).await?;
     start_background_jobs(&state);
     tracing::info!(

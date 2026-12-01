@@ -192,7 +192,7 @@ struct ParsedServer {
 }
 
 #[derive(Clone)]
-struct MssqlConfig {
+pub(crate) struct MssqlConfig {
     server: String,
     database: String,
     auth: MssqlAuth,
@@ -516,7 +516,7 @@ fn resolve_from_maps(
     })
 }
 
-fn resolve_config(ctx: &ExecutionContext) -> Result<MssqlConfig, NodeError> {
+pub(crate) fn resolve_config(ctx: &ExecutionContext) -> Result<MssqlConfig, NodeError> {
     let cred_id = param_str(ctx, "credentialId");
     let cred = cred_id
         .as_ref()
@@ -769,7 +769,8 @@ async fn run_sqlcmd(
     use std::process::Stdio;
 
     let mut cmd = tokio::process::Command::new("sqlcmd");
-    cmd.args(["-S", &cfg.server, "-d", &cfg.database, "-C"]);
+    // -b: treat SQL errors (e.g. Msg 916) as non-zero exit so we don't parse them as empty rows.
+    cmd.args(["-S", &cfg.server, "-d", &cfg.database, "-C", "-b"]);
     match &cfg.auth {
         MssqlAuth::Windows => {
             cmd.arg("-E");
@@ -813,6 +814,13 @@ async fn run_sqlcmd(
             stderr.trim().to_string()
         };
         return Err(format!("sqlcmd exited: {detail}"));
+    }
+    // Defense in depth: some sqlcmd builds still exit 0 while printing Msg … to stdout.
+    if stdout.lines().any(|l| {
+        let t = l.trim_start();
+        t.starts_with("Msg ") && t.contains("Level")
+    }) {
+        return Err(format!("sqlcmd sql error: {}", stdout.trim()));
     }
     Ok(stdout)
 }
@@ -945,7 +953,7 @@ async fn run_query_tiberius_resolved(
 }
 
 /// Prefer pooled Tiberius when it works; otherwise use sqlcmd and remember that choice.
-async fn run_query(cfg: &MssqlConfig, query: &str) -> Result<Vec<serde_json::Value>, String> {
+pub(crate) async fn run_query(cfg: &MssqlConfig, query: &str) -> Result<Vec<serde_json::Value>, String> {
     // Resolve named instances to host,port before transport preference so we don't
     // sticky-fallback to sqlcmd merely because SQL Browser UDP is blocked.
     let tcp_cfg = match effective_tcp_config(cfg).await {
@@ -1278,63 +1286,241 @@ pub fn enforce_mcp_sql_policy(ctx: &ExecutionContext, authored_query: &str) -> R
     Ok(())
 }
 
-fn validate_proc_name(name: &str) -> Result<String, NodeError> {
+fn validate_sql_ident(name: &str, what: &str) -> Result<String, NodeError> {
     let name = name.trim();
     if name.is_empty() {
-        return Err(NodeError::Config("procedure is required".into()));
+        return Err(NodeError::Config(format!("{what} is required")));
     }
-    // Allow schema.proc and [schema].[proc] style — reject injection characters.
     if name.contains(';')
         || name.contains("--")
         || name.contains("/*")
         || name.contains('\'')
         || name.contains('"')
     {
-        return Err(NodeError::Config("invalid procedure name".into()));
+        return Err(NodeError::Config(format!("invalid {what}")));
     }
     let bare = name.replace(['[', ']'], "");
     if !bare
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '@' || c == '#')
     {
-        return Err(NodeError::Config("invalid procedure name".into()));
+        return Err(NodeError::Config(format!("invalid {what}")));
     }
     Ok(name.to_string())
 }
 
-fn build_mssql_exec_sql(procedure: &str, params: &serde_json::Value) -> Result<String, NodeError> {
+fn validate_proc_name(name: &str) -> Result<String, NodeError> {
+    validate_sql_ident(name, "procedure name")
+}
+
+fn validate_param_name(name: &str) -> Result<String, NodeError> {
+    let key = name.trim().trim_start_matches('@');
+    if key.is_empty()
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(NodeError::Config(format!("invalid parameter name: {name}")));
+    }
+    Ok(key.to_string())
+}
+
+fn validate_type_name(name: &str) -> Result<String, NodeError> {
+    validate_sql_ident(name, "table type name")
+}
+
+fn validate_column_name(name: &str) -> Result<String, NodeError> {
+    let name = name.trim();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(NodeError::Config(format!("invalid column name: {name}")));
+    }
+    Ok(name.to_string())
+}
+
+fn sql_literal(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => "NULL".to_string(),
+        serde_json::Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => format!("N'{}'", s.replace('\'', "''")),
+        other => format!("N'{}'", other.to_string().replace('\'', "''")),
+    }
+}
+
+
+/// Normalize table-parameter rows: array of objects, array of arrays, or array of scalars (single column).
+fn normalize_tvp_rows(
+    rows: &serde_json::Value,
+    columns: &[String],
+) -> Result<Vec<Vec<serde_json::Value>>, NodeError> {
+    let Some(arr) = rows.as_array() else {
+        return Err(NodeError::Config(
+            "tableParameters.rows must be a JSON array".into(),
+        ));
+    };
+    if columns.is_empty() {
+        return Err(NodeError::Config(
+            "tableParameters.columns must be a non-empty array".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, row) in arr.iter().enumerate() {
+        if let Some(obj) = row.as_object() {
+            let mut vals = Vec::with_capacity(columns.len());
+            for col in columns {
+                vals.push(
+                    obj.get(col)
+                        .cloned()
+                        .or_else(|| {
+                            // case-insensitive fallback
+                            obj.iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case(col))
+                                .map(|(_, v)| v.clone())
+                        })
+                        .unwrap_or(serde_json::Value::Null),
+                );
+            }
+            out.push(vals);
+        } else if let Some(cells) = row.as_array() {
+            if cells.len() != columns.len() {
+                return Err(NodeError::Config(format!(
+                    "tableParameters row {i} has {} cells, expected {}",
+                    cells.len(),
+                    columns.len()
+                )));
+            }
+            out.push(cells.clone());
+        } else if columns.len() == 1 {
+            // e.g. branches: ["JHB","CPT"] with columns: ["BranchCode"]
+            out.push(vec![row.clone()]);
+        } else {
+            return Err(NodeError::Config(format!(
+                "tableParameters row {i} must be an object or array"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+/// Build a batch that declares real SQL Server table variables (UDTs) then EXECs the proc.
+/// Tiberius 0.12 has no native TVP RPC bind — DECLARE + INSERT into the UDT + EXEC @tvp=@tvp
+/// is the supported way to pass real table types.
+pub fn build_mssql_exec_batch(
+    procedure: &str,
+    params: &serde_json::Value,
+    table_parameters: &serde_json::Value,
+) -> Result<String, NodeError> {
     let procedure = validate_proc_name(procedure)?;
-    let mut parts = Vec::new();
+    let mut preamble = String::new();
+    let mut parts: Vec<String> = Vec::new();
+
+    if let Some(tables) = table_parameters.as_object() {
+        for (raw_name, spec) in tables {
+            let key = validate_param_name(raw_name)?;
+            let type_name = spec
+                .get("typeName")
+                .or_else(|| spec.get("type"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    NodeError::Config(format!(
+                        "tableParameters.{raw_name}.typeName is required (e.g. ai.BranchList)"
+                    ))
+                })?;
+            let type_name = validate_type_name(type_name)?;
+            let columns_val = spec
+                .get("columns")
+                .ok_or_else(|| {
+                    NodeError::Config(format!("tableParameters.{raw_name}.columns is required"))
+                })?;
+            let columns: Vec<String> = columns_val
+                .as_array()
+                .ok_or_else(|| {
+                    NodeError::Config(format!(
+                        "tableParameters.{raw_name}.columns must be an array"
+                    ))
+                })?
+                .iter()
+                .map(|c| {
+                    c.as_str()
+                        .ok_or_else(|| {
+                            NodeError::Config(format!(
+                                "tableParameters.{raw_name}.columns entries must be strings"
+                            ))
+                        })
+                        .and_then(validate_column_name)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let rows_val = spec.get("rows").unwrap_or(&serde_json::Value::Null);
+            // Allow expression-resolved arrays already in place; also accept string JSON.
+            let rows_parsed: Option<serde_json::Value> = if let Some(s) = rows_val.as_str() {
+                let t = s.trim();
+                if t.is_empty() {
+                    Some(serde_json::Value::Array(vec![]))
+                } else {
+                    Some(serde_json::from_str(t).map_err(|e| {
+                        NodeError::Config(format!(
+                            "tableParameters.{raw_name}.rows JSON parse failed: {e}"
+                        ))
+                    })?)
+                }
+            } else {
+                None
+            };
+            let rows_ref = rows_parsed.as_ref().unwrap_or(rows_val);
+
+            let normalized = normalize_tvp_rows(rows_ref, &columns)?;
+            preamble.push_str(&format!("DECLARE @{key} {type_name};\n"));
+            for row in &normalized {
+                let values: Vec<String> = row.iter().map(sql_literal).collect();
+                preamble.push_str(&format!(
+                    "INSERT INTO @{key} ({cols}) VALUES ({vals});\n",
+                    cols = columns.join(", "),
+                    vals = values.join(", ")
+                ));
+            }
+            parts.push(format!("@{key}=@{key}"));
+        }
+    } else if !table_parameters.is_null() {
+        return Err(NodeError::Config(
+            "tableParameters must be an object of {{ name: {{ typeName, columns, rows }} }}".into(),
+        ));
+    }
+
     if let Some(obj) = params.as_object() {
         for (k, v) in obj {
-            let key = k.trim().trim_start_matches('@');
-            if key.is_empty()
-                || !key
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            let key = validate_param_name(k)?;
+            // Skip scalars that collide with TVP names (TVP wins).
+            if table_parameters
+                .as_object()
+                .map(|t| {
+                    t.keys().any(|tk| {
+                        tk.trim().trim_start_matches('@').eq_ignore_ascii_case(&key)
+                    })
+                })
+                .unwrap_or(false)
             {
-                return Err(NodeError::Config(format!("invalid parameter name: {k}")));
+                continue;
             }
-            let lit = match v {
-                serde_json::Value::Null => "NULL".to_string(),
-                serde_json::Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
-                serde_json::Value::Number(n) => n.to_string(),
-                serde_json::Value::String(s) => {
-                    format!("N'{}'", s.replace('\'', "''"))
-                }
-                other => {
-                    format!("N'{}'", other.to_string().replace('\'', "''"))
-                }
-            };
-            parts.push(format!("@{key}={lit}"));
+            parts.push(format!("@{key}={}", sql_literal(v)));
         }
     } else if !params.is_null() {
         return Err(NodeError::Config("parameters must be an object".into()));
     }
-    if parts.is_empty() {
-        Ok(format!("EXEC {procedure}"))
+
+    let exec = if parts.is_empty() {
+        format!("EXEC {procedure}")
     } else {
-        Ok(format!("EXEC {procedure} {}", parts.join(", ")))
+        format!("EXEC {procedure} {}", parts.join(", "))
+    };
+    if preamble.is_empty() {
+        Ok(exec)
+    } else {
+        Ok(format!("{preamble}{exec}"))
     }
 }
 
@@ -1379,11 +1565,47 @@ impl NodeExecutor for MssqlStoredProcNode {
             .get("parameters")
             .cloned()
             .unwrap_or(json!({}));
+        let mut table_parameters = ctx
+            .node
+            .parameters
+            .get("tableParameters")
+            .cloned()
+            .unwrap_or(json!({}));
         if let Some(item) = ctx.input_items.first() {
             if let Some(obj) = item.get("parameters").and_then(|v| v.as_object()) {
                 if let Some(base) = params.as_object_mut() {
                     for (k, v) in obj {
                         base.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            if let Some(obj) = item.get("tableParameters").and_then(|v| v.as_object()) {
+                if let Some(base) = table_parameters.as_object_mut() {
+                    for (k, v) in obj {
+                        base.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            // Convenience: if Branches TVP rows still look like an expression placeholder
+            // was not resolved, fill from item.branches (filter node output).
+            if let Some(branches) = item.get("branches") {
+                if let Some(base) = table_parameters.as_object_mut() {
+                    for (_name, spec) in base.iter_mut() {
+                        if let Some(obj) = spec.as_object_mut() {
+                            let rows_empty = match obj.get("rows") {
+                                None => true,
+                                Some(serde_json::Value::Null) => true,
+                                Some(serde_json::Value::Array(a)) => a.is_empty(),
+                                Some(serde_json::Value::String(s)) => {
+                                    let t = s.trim();
+                                    t.is_empty() || t.starts_with("={{") || t.starts_with("{{")
+                                }
+                                _ => false,
+                            };
+                            if rows_empty {
+                                obj.insert("rows".into(), branches.clone());
+                            }
+                        }
                     }
                 }
             }
@@ -1400,7 +1622,7 @@ impl NodeExecutor for MssqlStoredProcNode {
             }
         }
 
-        let sql = build_mssql_exec_sql(procedure, &params)?;
+        let sql = build_mssql_exec_batch(procedure, &params, &table_parameters)?;
         let cfg = resolve_config(&ctx)?;
         let work = async {
             let mut out = run_query(&cfg, &sql).await?;
@@ -1452,14 +1674,53 @@ mod tests {
 
     #[test]
     fn build_exec_sql_params() {
-        let sql = build_mssql_exec_sql(
+        let sql = build_mssql_exec_batch(
             "ai.SearchClients",
             &json!({ "SearchText": "Ann", "PageSize": 10 }),
+            &json!({}),
         )
         .unwrap();
         assert!(sql.starts_with("EXEC ai.SearchClients"));
         assert!(sql.contains("@SearchText=N'Ann'"));
         assert!(sql.contains("@PageSize=10"));
+    }
+
+    #[test]
+    fn build_exec_batch_with_tvp() {
+        let sql = build_mssql_exec_batch(
+            "ai.SearchClients",
+            &json!({ "Query": "Ann", "Page": 1, "PageSize": 10 }),
+            &json!({
+                "Branches": {
+                    "typeName": "ai.BranchList",
+                    "columns": ["BranchCode"],
+                    "rows": ["JHB", "CPT"]
+                }
+            }),
+        )
+        .unwrap();
+        assert!(sql.contains("DECLARE @Branches ai.BranchList;"));
+        assert!(sql.contains("INSERT INTO @Branches (BranchCode) VALUES (N'JHB');"));
+        assert!(sql.contains("INSERT INTO @Branches (BranchCode) VALUES (N'CPT');"));
+        assert!(sql.contains("EXEC ai.SearchClients"));
+        assert!(sql.contains("@Branches=@Branches"));
+        assert!(sql.contains("@Query=N'Ann'"));
+    }
+
+    #[test]
+    fn tvp_rejects_bad_type_name() {
+        let err = build_mssql_exec_batch(
+            "ai.SearchClients",
+            &json!({}),
+            &json!({
+                "Branches": {
+                    "typeName": "ai.BranchList; DROP",
+                    "columns": ["BranchCode"],
+                    "rows": []
+                }
+            }),
+        );
+        assert!(err.is_err());
     }
 
     #[test]

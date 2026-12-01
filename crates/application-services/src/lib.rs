@@ -1,9 +1,10 @@
-mod agent;
+﻿mod agent;
 mod cli_sidecar;
 mod context;
 mod event_poller;
 mod mcp;
 pub mod mcp_capability;
+pub mod data_api;
 mod rabbitmq;
 mod readiness;
 mod runtime_cache;
@@ -21,6 +22,7 @@ pub use mcp_capability::{
     ToolSpec, BOTFLOW_TRIGGER_KEY, TRIGGER_API, TRIGGER_MCP, TRIGGER_STUDIO,
 };
 pub use rabbitmq::{run_worker_loop, JobMessage, RabbitMq, JOBS_QUEUE, MAX_JOB_ATTEMPTS};
+pub use data_api::is_data_api_project;
 pub use readiness::{assess_workflow_readiness, WorkflowReadiness};
 pub use runtime_cache::RuntimeCache;
 pub use schedule_poller::{
@@ -301,6 +303,15 @@ impl AppState {
         if let Some(schemas) = patch.get("schemas") {
             set["schemas"] = schemas.clone();
         }
+        if let Some(kind) = patch.get("kind") {
+            set["kind"] = kind.clone();
+        }
+        if let Some(data_api) = patch.get("dataApi") {
+            set["dataApi"] = data_api.clone();
+        }
+        if let Some(enhancements) = patch.get("enhancements") {
+            set["enhancements"] = enhancements.clone();
+        }
         let project = storage::update_api_project(&self.db, id, set)
             .await?
             .ok_or_else(|| anyhow!("API project not found"))?;
@@ -321,6 +332,7 @@ impl AppState {
             Some(project.clone()),
         )
         .await;
+        // Data Api pools resolve from node credential on each call — no boot reload.
         Ok(project)
     }
 
@@ -1409,6 +1421,9 @@ fn build_endpoint_step_node(
 fn normalize_endpoint_step_type(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "sql" | "mssql" | "microsoftsql" | "microsoft_sql" => "mssql".into(),
+        "mssqlstoredproc" | "storedproc" | "stored_proc" => "mssqlStoredProc".into(),
+        "accessfilter" | "access_filter" => "accessFilter".into(),
+        "popiascrub" | "popia_scrub" | "popia" => "popiaScrub".into(),
         "dynamics" | "dataverse" | "crm" | "dynamics365" => "dynamics".into(),
         "postgres" | "postgresql" | "pg" => "postgres".into(),
         "http" | "httprequest" | "http_request" => "httpRequest".into(),
@@ -1427,6 +1442,9 @@ fn normalize_endpoint_step_type(raw: &str) -> String {
 
 fn default_step_display_name(node_type: &str) -> String {
     match node_type {
+        "accessFilter" => "Access Filter".into(),
+        "popiaScrub" => "POPIA Scrub".into(),
+        "mssqlStoredProc" => "MSSQL Stored Procedure".into(),
         "mssql" => "MSSQL".into(),
         "postgres" => "Postgres".into(),
         "dynamics" => "Dataverse".into(),
@@ -1443,6 +1461,27 @@ fn default_step_display_name(node_type: &str) -> String {
 
 fn apply_step_parameter_defaults(node_type: &str, params: &mut serde_json::Map<String, Value>) {
     match node_type {
+        "accessFilter" => {
+            if !params.contains_key("mode") {
+                params.insert("mode".into(), json!("principalBranches"));
+            }
+        }
+        "mssqlStoredProc" => {
+            if !params.contains_key("procedure") {
+                params.insert("procedure".into(), json!("ai.ListBranchesForEmail"));
+            }
+            if !params.contains_key("parameters") {
+                params.insert("parameters".into(), json!({}));
+            }
+        }
+        "popiaScrub" => {
+            if !params.contains_key("deniedSubstrings") {
+                params.insert("deniedSubstrings".into(), json!([]));
+            }
+            if !params.contains_key("allowedKeys") {
+                params.insert("allowedKeys".into(), json!([]));
+            }
+        }
         "mssql" | "postgres" => {
             if !params.contains_key("query") {
                 params.insert(

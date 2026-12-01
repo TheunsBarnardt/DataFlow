@@ -1,5 +1,27 @@
 {
   "version": "2.0.0",
+  "problemMatchers": [
+    {
+      "name": "botflow-rustc",
+      "label": "Rust compiler",
+      "owner": "rust",
+      "source": "rustc",
+      "fileLocation": ["autoDetect", "${workspaceFolder}"],
+      "pattern": [
+        {
+          "regexp": "^(warning|error)(?:\\[.*\\])?: (.*)$",
+          "severity": 1,
+          "message": 2
+        },
+        {
+          "regexp": "^\\s+-->\\s+([^:]+):(\\d+):(\\d+)$",
+          "file": 1,
+          "line": 2,
+          "column": 3
+        }
+      ]
+    }
+  ],
   "tasks": [
     {
       "label": "check: all",
@@ -12,7 +34,7 @@
         }
       },
       "group": "build",
-      "problemMatcher": ["$rustc"]
+      "problemMatcher": ["$botflow-rustc"]
     },
     {
       "label": "build: desktop",
@@ -26,7 +48,7 @@
         }
       },
       "group": "build",
-      "problemMatcher": ["$rustc"]
+      "problemMatcher": ["$botflow-rustc"]
     },
     {
       "label": "build: server",
@@ -40,7 +62,7 @@
         }
       },
       "group": "build",
-      "problemMatcher": ["$rustc"]
+      "problemMatcher": ["$botflow-rustc"]
     },
     {
       "label": "build: worker",
@@ -54,7 +76,7 @@
         }
       },
       "group": "build",
-      "problemMatcher": ["$rustc"]
+      "problemMatcher": ["$botflow-rustc"]
     },
     {
       "label": "build: debug bins",
@@ -67,7 +89,7 @@
         }
       },
       "group": "build",
-      "problemMatcher": ["$rustc"]
+      "problemMatcher": ["$botflow-rustc"]
     },
     {
       "label": "build: all",
@@ -91,7 +113,7 @@
         }
       },
       "group": "build",
-      "problemMatcher": ["$rustc"]
+      "problemMatcher": ["$botflow-rustc"]
     },
     {
       "label": "run: desktop (dx serve)",
@@ -132,7 +154,7 @@
       },
       "group": "none",
       "isBackground": true,
-      "problemMatcher": ["$rustc"]
+      "problemMatcher": ["$botflow-rustc"]
     },
     {
       "label": "run: server + worker",

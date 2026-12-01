@@ -122,6 +122,15 @@ fn default_role_docs() -> Vec<Document> {
             "updatedAt": now(),
         },
         doc! {
+            "id": "otto1890_advisor",
+            "name": "Otto1890 advisor",
+            "description": "Call published Data Api / API projects (api.invoke) for AFRICA\\* advisors; branch ACL is enforced per call.",
+            "builtin": true,
+            "permissions": ["studio.access", "workflows.read", "execute", "api.invoke"],
+            "createdAt": now(),
+            "updatedAt": now(),
+        },
+        doc! {
             "id": "shell_user",
             "name": "Shell user",
             "description": "End-user of a dumb client shell (BFF / screen APIs).",

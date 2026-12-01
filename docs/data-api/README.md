@@ -1,0 +1,66 @@
+# Data Api (Otto1890 holdings)
+
+Wealth-style **API Project** using canvas nodes — not a hardcoded BotFlow operation enum.
+
+## Flow shape
+
+Each endpoint workflow:
+
+`apiEndpoint` → **`accessFilter`** → **`mssqlStoredProc`** → **`popiaScrub`** → **`apiRespond`**
+
+| Node | Role |
+|---|---|
+| `accessFilter` (`mode: principalBranches`) | Resolve caller, load allowed branches, fail closed, attach `principal` / `branches` |
+| `mssqlStoredProc` | Call a real SQL proc; optional **TVP** via `tableParameters` (e.g. `ai.BranchList`) |
+| `popiaScrub` | Drop denied / non-allowlisted keys before respond (editable in UI) |
+
+## Configure
+
+1. Create an API project (any slug) with optional `kind: "dataApi"` + settings seed (domains, POPIA lists, principalPaths, …).
+2. Bind an MSSQL credential (database e.g. `Otto1890_DataApi`).
+3. Add endpoints with the three steps above (or run the seed helper).
+4. Serve via `/apis/{your-slug}/…` + Swagger; MCP via `availableInMcp`.
+
+Seed helper:
+
+```powershell
+$env:BOTFLOW_BASE = "http://127.0.0.1:8788"
+$env:BOTFLOW_TOKEN = "<session jwt>"
+$env:DATA_API_CREDENTIAL_ID = "<mssql credential id>"
+node scripts/ensure-data-api.mjs
+```
+
+Endpoint map: [`scripts/data-api-endpoint-map.json`](../../scripts/data-api-endpoint-map.json) — uses `procedure` + `parameters` + `tableParameters`, not a Rust `operation` name.
+
+## Add or change an op
+
+1. **SQL** — add/alter a proc in `sql/data_api/004_procedures.sql` (use `@Branches ai.BranchList` when scoping by branch).
+2. **Canvas** — `accessFilter` → `mssqlStoredProc` (set procedure + scalar params + TVP rows from `$json.branches`) → `popiaScrub` (edit deny/allow lists) → `apiRespond`.
+3. Or add a row to the endpoint map and re-run `ensure-data-api.mjs`.
+
+## TVP notes
+
+`mssqlStoredProc.tableParameters` example:
+
+```json
+{
+  "Branches": {
+    "typeName": "ai.BranchList",
+    "columns": ["BranchCode"],
+    "rows": "={{ $json.branches }}"
+  }
+}
+```
+
+Tiberius has no native TVP RPC bind; the node declares a real UDT table variable, inserts rows, then `EXEC … @Branches=@Branches`.
+
+## SQL (DBA)
+
+```powershell
+cd sql/data_api
+.\apply_all.ps1
+```
+
+## Settings / POPIA
+
+`deniedSubstrings` / `allowedKeys` / `principalPaths` / `pilotPrincipals` live on the **nodes** (seeded from `scripts/data-api-settings-seed.json`). Edit them in the UI on `accessFilter` / `popiaScrub` without changing Rust.

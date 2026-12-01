@@ -20,7 +20,9 @@
 | Type | Notes |
 |------|-------|
 | mssql | `query`, `server`/`MSSQL_SERVER`, `database`; Tiberius pooled TCP; MCP/API runs cannot override `query` from inputs |
-| mssqlStoredProc | `procedure`, `parameters` object; preferred for MCP/AI (no freeform SQL) |
+| mssqlStoredProc | `procedure`, `parameters`, optional `tableParameters` (real SQL TVP / UDT); preferred for MCP/AI |
+| accessFilter | `mode` (v1 `principalBranches`), credential, `principalPaths`, `pilotPrincipals` |
+| popiaScrub | `deniedSubstrings`, `allowedKeys` — strip keys before respond |
 | postgres | `query`, `connectionString`/`POSTGRES_URL`; MCP/API query-override blocked |
 | postgresStoredProc | `procedure`, `parameters` object; preferred for MCP/AI |
 | sendEmail | `to`, `subject`, `text`; prefer `credentialId` (smtp), else `SMTP_HOST`/`USER`/`PASSWORD`/`FROM` |

@@ -23,6 +23,8 @@
         "HOST": "127.0.0.1",
         "PORT": "8788",
         "BOTFLOW_AUTH_DISABLED": "0",
+        "BOTFLOW_ADMIN_USER": "admin",
+        "BOTFLOW_ADMIN_PASSWORD": "admin",
         "HTTP_ALLOW_PRIVATE": "true",
         "MONGODB_URI": "mongodb://127.0.0.1:27017/botflow",
         "RABBITMQ_URL": "amqp://guest:guest@127.0.0.1:5672/%2f",
@@ -110,6 +112,34 @@
       }
     },
     {
+      "type": "lldb",
+      "request": "launch",
+      "name": "Debug Server (Data Api)",
+      "cargo": {
+        "args": [
+          "build",
+          "--bin=botflow-server",
+          "--package=botflow-app"
+        ],
+        "filter": {
+          "name": "botflow-server",
+          "kind": "bin"
+        }
+      },
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "env": {
+        "CARGO_HTTP_CHECK_REVOKE": "false",
+        "HOST": "127.0.0.1",
+        "PORT": "8788",
+        "BOTFLOW_AUTH_DISABLED": "1",
+        "HTTP_ALLOW_PRIVATE": "true",
+        "MONGODB_URI": "mongodb://127.0.0.1:27017/botflow",
+        "RABBITMQ_URL": "amqp://guest:guest@127.0.0.1:5672/%2f",
+        "RUST_LOG": "info,botflow=debug"
+      }
+    },
+    {
       "name": "Release Desktop (botflow)",
       "type": "node",
       "request": "launch",
@@ -127,6 +157,10 @@
         "HOST": "127.0.0.1",
         "PORT": "8788",
         "BOTFLOW_AUTH_DISABLED": "0",
+        "BOTFLOW_ADMIN_USER": "admin",
+        "BOTFLOW_ADMIN_PASSWORD": "admin",
+        "BOTFLOW_JWT_SECRET": "6ec324c83916ef533d9e7a91cdcf744ea5ea21e2d788f4f9682cf806df139f96dd5beec7e62524ed46b93ef43f38d190",
+        "CREDENTIALS_KEY": "local-dev-credentials-key-botflow",
         "HTTP_ALLOW_PRIVATE": "true",
         "MONGODB_URI": "mongodb://127.0.0.1:27017/botflow",
         "RABBITMQ_URL": "amqp://guest:guest@127.0.0.1:5672/%2f",
@@ -151,6 +185,8 @@
         "HOST": "127.0.0.1",
         "PORT": "8788",
         "BOTFLOW_AUTH_DISABLED": "1",
+        "BOTFLOW_JWT_SECRET": "6ec324c83916ef533d9e7a91cdcf744ea5ea21e2d788f4f9682cf806df139f96dd5beec7e62524ed46b93ef43f38d190",
+        "CREDENTIALS_KEY": "local-dev-credentials-key-botflow",
         "HTTP_ALLOW_PRIVATE": "true",
         "MONGODB_URI": "mongodb://127.0.0.1:27017/botflow",
         "RABBITMQ_URL": "amqp://guest:guest@127.0.0.1:5672/%2f",
@@ -172,6 +208,7 @@
       "internalConsoleOptions": "neverOpen",
       "env": {
         "CARGO_HTTP_CHECK_REVOKE": "false",
+        "CREDENTIALS_KEY": "local-dev-credentials-key-botflow",
         "MONGODB_URI": "mongodb://127.0.0.1:27017/botflow",
         "RABBITMQ_URL": "amqp://guest:guest@127.0.0.1:5672/%2f",
         "RUST_LOG": "info"
@@ -195,6 +232,8 @@
         "HOST": "127.0.0.1",
         "PORT": "8789",
         "BOTFLOW_AUTH_DISABLED": "1",
+        "BOTFLOW_JWT_SECRET": "6ec324c83916ef533d9e7a91cdcf744ea5ea21e2d788f4f9682cf806df139f96dd5beec7e62524ed46b93ef43f38d190",
+        "CREDENTIALS_KEY": "local-dev-credentials-key-botflow",
         "HTTP_ALLOW_PRIVATE": "true",
         "MONGODB_URI": "mongodb://127.0.0.1:27017/botflow",
         "RABBITMQ_URL": "amqp://guest:guest@127.0.0.1:5672/%2f",
@@ -202,7 +241,7 @@
       }
     },
     {
-      "name": "Build Production MSI — Desktop",
+      "name": "Build Production MSI \u2014 Desktop",
       "type": "node",
       "request": "launch",
       "runtimeExecutable": "powershell",
@@ -221,7 +260,7 @@
       }
     },
     {
-      "name": "Build Production MSI — Server",
+      "name": "Build Production MSI \u2014 Server",
       "type": "node",
       "request": "launch",
       "runtimeExecutable": "powershell",
@@ -240,7 +279,7 @@
       }
     },
     {
-      "name": "Build Production MSI — All",
+      "name": "Build Production MSI \u2014 All",
       "type": "node",
       "request": "launch",
       "runtimeExecutable": "powershell",

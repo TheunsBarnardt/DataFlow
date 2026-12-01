@@ -1,4 +1,4 @@
-//! Host RuntimeServices backed by AppState (child workflows + outbound MCP).
+﻿//! Host RuntimeServices backed by AppState (child workflows + outbound MCP).
 
 use crate::AppState;
 use async_trait::async_trait;

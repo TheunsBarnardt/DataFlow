@@ -1,4 +1,4 @@
-use async_trait::async_trait;
+﻿use async_trait::async_trait;
 use botflow_workflow_model::{WorkflowEdge, WorkflowNode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

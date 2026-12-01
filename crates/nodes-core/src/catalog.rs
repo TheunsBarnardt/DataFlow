@@ -63,6 +63,8 @@ pub const ALL_NODE_SPECS: &[NodeSpec] = &[
     NodeSpec { type_name: "ssh", display_name: "SSH", category: "api", is_trigger: false },
     NodeSpec { type_name: "git", display_name: "Git", category: "api", is_trigger: false },
     NodeSpec { type_name: "ldap", display_name: "LDAP", category: "api", is_trigger: false },
+    NodeSpec { type_name: "accessFilter", display_name: "Access Filter", category: "control", is_trigger: false },
+    NodeSpec { type_name: "popiaScrub", display_name: "POPIA Scrub", category: "transform", is_trigger: false },
     NodeSpec { type_name: "mssql", display_name: "MSSQL", category: "microsoft", is_trigger: false },
     NodeSpec { type_name: "mssqlStoredProc", display_name: "MSSQL Stored Procedure", category: "database", is_trigger: false },
     NodeSpec { type_name: "postgresStoredProc", display_name: "PostgreSQL Stored Procedure", category: "database", is_trigger: false },

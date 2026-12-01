@@ -117,6 +117,23 @@ fn rate_limit_zero_is_not_unlimited() {
 }
 
 #[test]
+fn otto1890_data_api_tools_are_not_hardcoded_builtins() {
+    // Data Api MCP tools come from API Project endpoints (availableInMcp), not builtins.
+    for name in [
+        "list_my_branches",
+        "search_clients",
+        "get_portfolio_summary",
+        "search_securities",
+        "find_clients_by_security",
+    ] {
+        assert!(
+            tool_spec_by_name(name).is_none(),
+            "{name} must not be a hardcoded builtin"
+        );
+    }
+}
+
+#[test]
 fn variable_list_redaction_shape() {
     // Contract for mcp_list_variables(include_values=false): metadata only.
     let redacted = json!({

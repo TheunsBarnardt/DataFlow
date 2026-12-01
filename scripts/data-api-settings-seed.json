@@ -1,0 +1,41 @@
+{
+  "domains": {
+    "clients": true,
+    "holdings": true,
+    "securities": true
+  },
+  "branchCacheSecs": 120,
+  "auditFailClosed": true,
+  "shareTypeEnabled": false,
+  "pilotPrincipals": [],
+  "principalPaths": [
+    "/jwt/upn",
+    "/jwt/botflow/username",
+    "/jwt/botflow/displayUsername",
+    "/jwt/preferred_username",
+    "/jwt/unique_name",
+    "/jwt/nameid",
+    "/jwt/sub",
+    "/jwt/botflow/sub",
+    "/principal",
+    "/username"
+  ],
+  "deniedSubstrings": [
+    "identity",
+    "passport",
+    "crmnumber",
+    "counterpart",
+    "sourceaccount",
+    "email",
+    "mobile",
+    "phone",
+    "address",
+    "password",
+    "sarstax",
+    "taxnumber",
+    "registrationnumber",
+    "idnumber",
+    "uniquenumber"
+  ],
+  "allowedKeys": []
+}
