@@ -65,7 +65,7 @@ function nodeParamsFromStep(step) {
 }
 
 function buildSteps(ep, settings) {
-  return [
+  const steps = [
     {
       type: "accessFilter",
       name: "Access Filter",
@@ -82,13 +82,16 @@ function buildSteps(ep, settings) {
       ...(ep.tableParameters ? { tableParameters: ep.tableParameters } : {}),
       ...(settings.credentialId ? { credentialId: settings.credentialId } : {}),
     },
-    {
+  ];
+  if (!ep.skipPopia) {
+    steps.push({
       type: "popiaScrub",
       name: "POPIA Scrub",
       deniedSubstrings: settings.deniedSubstrings,
       allowedKeys: settings.allowedKeys,
-    },
-  ];
+    });
+  }
+  return steps;
 }
 
 function buildGraph(existing, ep, steps) {

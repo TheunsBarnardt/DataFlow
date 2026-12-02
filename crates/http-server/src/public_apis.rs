@@ -928,6 +928,56 @@ fn filter_endpoints_for_docs(
         .collect()
 }
 
+/// Build the same caller `jwt` envelope Studio `/run` injects, so accessFilter
+/// resolves email/UPN first (EmployeeLookup) instead of Windows `displayUsername`.
+fn studio_compatible_jwt(sub: &str, role: &str, ctx: &Value) -> Value {
+    let display = ctx
+        .get("displayUsername")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| ctx.get("username").and_then(|v| v.as_str()))
+        .unwrap_or(sub);
+    let email = ctx
+        .get("email")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    json!({
+        "sub": sub,
+        "role": role,
+        "preferred_username": display,
+        "unique_name": display,
+        "upn": email,
+        "botflow": ctx,
+    })
+}
+
+/// Fill missing identity claims on an external/project JWT from auth context.
+fn enrich_jwt_identity_claims(payload: &mut Value, ctx: &Value) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    let display = ctx
+        .get("displayUsername")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| ctx.get("username").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let email = ctx
+        .get("email")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !email.is_empty() {
+        obj.entry("upn".to_string()).or_insert_with(|| json!(email));
+    }
+    if !display.is_empty() {
+        obj.entry("preferred_username".to_string())
+            .or_insert_with(|| json!(display));
+        obj.entry("unique_name".to_string())
+            .or_insert_with(|| json!(display));
+    }
+    obj.insert("botflow".into(), ctx.clone());
+}
+
 async fn authorize_endpoint(
     state: &HttpState,
     project: &Value,
@@ -1008,9 +1058,7 @@ async fn authorize_endpoint(
                     });
                     enforce_jwt_api_access(&ctx, project, endpoint, method, path)?;
                     let mut merged = payload;
-                    if let Some(obj) = merged.as_object_mut() {
-                        obj.insert("botflow".into(), ctx);
-                    }
+                    enrich_jwt_identity_claims(&mut merged, &ctx);
                     Ok(Some(merged))
                 }
                 Err(_) => {
@@ -1031,11 +1079,12 @@ async fn authorize_endpoint(
                             })
                         });
                         enforce_jwt_api_access(&ctx, project, endpoint, method, path)?;
-                        return Ok(Some(json!({
-                            "sub": claims.sub,
-                            "role": claims.role,
-                            "botflow": ctx,
-                        })));
+                        // Match Studio `/run` envelope so accessFilter uses email/UPN.
+                        return Ok(Some(studio_compatible_jwt(
+                            &claims.sub,
+                            &claims.role,
+                            &ctx,
+                        )));
                     }
                     Err(unauthorized())
                 }

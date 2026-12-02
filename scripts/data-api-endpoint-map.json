@@ -164,6 +164,7 @@
     "auth": "jwt",
     "summary": "Search securities by ticker/ISIN/name",
     "procedure": "ai.SearchSecurities",
+    "skipPopia": true,
     "parameters": {
       "Query": "={{ $json.query.query || $json.query.q }}",
       "Page": "={{ $json.query.page || 1 }}",

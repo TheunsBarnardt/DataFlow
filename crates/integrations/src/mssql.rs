@@ -1346,8 +1346,187 @@ fn sql_literal(v: &serde_json::Value) -> String {
         serde_json::Value::Null => "NULL".to_string(),
         serde_json::Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
         serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::String(s) => format!("N'{}'", s.replace('\'', "''")),
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            // Query-string / MCP args often arrive as "1" / "50" — emit unquoted so INT
+            // proc params (Page, PageSize, SecurityKey, …) do not hit error 8114.
+            if let Ok(n) = t.parse::<i64>() {
+                return n.to_string();
+            }
+            if let Ok(n) = t.parse::<f64>() {
+                if t.contains('.') || t.contains('e') || t.contains('E') {
+                    return n.to_string();
+                }
+            }
+            format!("N'{}'", s.replace('\'', "''"))
+        }
         other => format!("N'{}'", other.to_string().replace('\'', "''")),
+    }
+}
+
+/// Strip a whole-value `={{ … }}` / `{{ … }}` expression wrapper.
+fn strip_expression_wrapper(s: &str) -> Option<&str> {
+    let t = s.trim();
+    let inner = if let Some(rest) = t.strip_prefix("={{") {
+        rest
+    } else if let Some(rest) = t.strip_prefix("{{") {
+        rest
+    } else {
+        return None;
+    };
+    let inner = inner.trim();
+    let inner = inner.strip_suffix("}}")?.trim();
+    if inner.is_empty() {
+        None
+    } else {
+        Some(inner)
+    }
+}
+
+fn js_truthy(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_f64().map(|f| f != 0.0).unwrap_or(false),
+        serde_json::Value::String(s) => !s.is_empty(),
+        serde_json::Value::Array(a) => !a.is_empty(),
+        serde_json::Value::Object(o) => !o.is_empty(),
+    }
+}
+
+fn parse_json_literal(tok: &str) -> Option<serde_json::Value> {
+    let t = tok.trim();
+    if t.eq_ignore_ascii_case("null") {
+        return Some(serde_json::Value::Null);
+    }
+    if t.eq_ignore_ascii_case("true") {
+        return Some(json!(true));
+    }
+    if t.eq_ignore_ascii_case("false") {
+        return Some(json!(false));
+    }
+    if let Ok(n) = t.parse::<i64>() {
+        return Some(json!(n));
+    }
+    if let Ok(n) = t.parse::<f64>() {
+        return Some(json!(n));
+    }
+    if (t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')) {
+        let inner = &t[1..t.len() - 1];
+        return Some(json!(inner));
+    }
+    None
+}
+
+/// Resolve `$json.a.b` / `$json.a?.b` against the current item (`$json` = item root).
+fn resolve_json_path(item: &serde_json::Value, expr: &str) -> serde_json::Value {
+    let t = expr.trim();
+    let rest = if let Some(r) = t.strip_prefix("$json") {
+        r
+    } else if let Some(r) = t.strip_prefix("$input.item") {
+        r
+    } else if let Some(r) = t.strip_prefix("$input.first()") {
+        r
+    } else {
+        return serde_json::Value::Null;
+    };
+    let rest = rest.trim_start_matches('?');
+    if rest.is_empty() {
+        return item.clone();
+    }
+    if !rest.starts_with('.') {
+        return serde_json::Value::Null;
+    }
+    let mut cur = item;
+    for seg in rest.trim_start_matches('.').split('.') {
+        let key = seg.trim().trim_start_matches('?').trim();
+        if key.is_empty() {
+            continue;
+        }
+        match cur {
+            serde_json::Value::Object(map) => {
+                cur = match map.get(key) {
+                    Some(v) => v,
+                    None => {
+                        // case-insensitive fallback (query vs Query)
+                        match map
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                            .map(|(_, v)| v)
+                        {
+                            Some(v) => v,
+                            None => return serde_json::Value::Null,
+                        }
+                    }
+                };
+            }
+            serde_json::Value::Array(arr) => {
+                let Ok(idx) = key.parse::<usize>() else {
+                    return serde_json::Value::Null;
+                };
+                cur = match arr.get(idx) {
+                    Some(v) => v,
+                    None => return serde_json::Value::Null,
+                };
+            }
+            _ => return serde_json::Value::Null,
+        }
+    }
+    cur.clone()
+}
+
+/// Evaluate a minimal Flow expression: `$json…` paths, literals, and `||` defaults.
+fn eval_flow_expr(expr: &str, item: &serde_json::Value) -> serde_json::Value {
+    let parts: Vec<&str> = expr.split("||").collect();
+    for part in parts {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let v = if p.starts_with("$json")
+            || p.starts_with("$input.item")
+            || p.starts_with("$input.first()")
+        {
+            resolve_json_path(item, p)
+        } else if let Some(lit) = parse_json_literal(p) {
+            lit
+        } else {
+            // Unknown token — treat as missing so later `||` defaults can apply.
+            serde_json::Value::Null
+        };
+        if js_truthy(&v) {
+            return v;
+        }
+    }
+    serde_json::Value::Null
+}
+
+/// Recursively resolve `={{ … }}` strings in a JSON value against the input item.
+pub fn resolve_flow_expressions(
+    value: &serde_json::Value,
+    item: &serde_json::Value,
+) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(s) => {
+            if let Some(inner) = strip_expression_wrapper(s) {
+                eval_flow_expr(inner, item)
+            } else {
+                value.clone()
+            }
+        }
+        serde_json::Value::Array(arr) => serde_json::Value::Array(
+            arr.iter()
+                .map(|v| resolve_flow_expressions(v, item))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                out.insert(k.clone(), resolve_flow_expressions(v, item));
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
     }
 }
 
@@ -1622,6 +1801,16 @@ impl NodeExecutor for MssqlStoredProcNode {
             }
         }
 
+        // Resolve ={{ $json… }} expressions against the current item (API/MCP input).
+        // Without this, Page/PageSize stay as nvarchar expression text → SQL 8114.
+        let item_for_expr = ctx
+            .input_items
+            .first()
+            .cloned()
+            .unwrap_or(json!({}));
+        params = resolve_flow_expressions(&params, &item_for_expr);
+        table_parameters = resolve_flow_expressions(&table_parameters, &item_for_expr);
+
         let sql = build_mssql_exec_batch(procedure, &params, &table_parameters)?;
         let cfg = resolve_config(&ctx)?;
         let work = async {
@@ -1683,6 +1872,50 @@ mod tests {
         assert!(sql.starts_with("EXEC ai.SearchClients"));
         assert!(sql.contains("@SearchText=N'Ann'"));
         assert!(sql.contains("@PageSize=10"));
+    }
+
+    #[test]
+    fn sql_literal_coerces_numeric_strings() {
+        assert_eq!(sql_literal(&json!("50")), "50");
+        assert_eq!(sql_literal(&json!("1")), "1");
+        assert_eq!(sql_literal(&json!("SOL")), "N'SOL'");
+        assert_eq!(sql_literal(&json!(50)), "50");
+    }
+
+    #[test]
+    fn resolve_search_securities_expressions() {
+        let item = json!({
+            "query": { "query": "SOL", "page": "2", "pageSize": "10" }
+        });
+        let params = json!({
+            "Query": "={{ $json.query.query || $json.query.q }}",
+            "Page": "={{ $json.query.page || 1 }}",
+            "PageSize": "={{ $json.query.pageSize || 50 }}"
+        });
+        let resolved = resolve_flow_expressions(&params, &item);
+        assert_eq!(resolved["Query"], json!("SOL"));
+        assert_eq!(resolved["Page"], json!("2"));
+        assert_eq!(resolved["PageSize"], json!("10"));
+
+        let sql = build_mssql_exec_batch("ai.SearchSecurities", &resolved, &json!({}))
+            .unwrap();
+        assert!(sql.contains("@Query=N'SOL'"));
+        assert!(sql.contains("@Page=2"), "expected unquoted int, got {sql}");
+        assert!(sql.contains("@PageSize=10"), "expected unquoted int, got {sql}");
+    }
+
+    #[test]
+    fn resolve_page_defaults_when_missing() {
+        let item = json!({ "query": { "query": "NPN" } });
+        let params = json!({
+            "Query": "={{ $json.query.query || $json.query.q }}",
+            "Page": "={{ $json.query.page || 1 }}",
+            "PageSize": "={{ $json.query.pageSize || 50 }}"
+        });
+        let resolved = resolve_flow_expressions(&params, &item);
+        assert_eq!(resolved["Query"], json!("NPN"));
+        assert_eq!(resolved["Page"], json!(1));
+        assert_eq!(resolved["PageSize"], json!(50));
     }
 
     #[test]

@@ -107,7 +107,7 @@ function buildSteps(ep, settings) {
     allowedKeys,
     credentialId,
   } = settings;
-  return [
+  const steps = [
     {
       type: "accessFilter",
       name: "Access Filter",
@@ -124,32 +124,41 @@ function buildSteps(ep, settings) {
       ...(ep.tableParameters ? { tableParameters: ep.tableParameters } : {}),
       ...(credentialId ? { credentialId } : {}),
     },
-    {
+  ];
+  if (!ep.skipPopia) {
+    steps.push({
       type: "popiaScrub",
       name: "POPIA Scrub",
       deniedSubstrings,
       allowedKeys,
-    },
-  ];
+    });
+  }
+  return steps;
 }
 
 function nodeParamsFromStep(step) {
+  // Keep scalar proc args nested under `parameters` — mssqlStoredProc reads
+  // node.parameters.parameters (not flattened Email/Query/… on the root).
   const skip = new Set([
     "type",
     "nodeType",
     "node_type",
     "name",
     "id",
-    "parameters",
     "steps",
     "nodes",
   ]);
-  const params = {
-    ...(step.parameters && typeof step.parameters === "object" ? step.parameters : {}),
-  };
+  const params = {};
   for (const [k, v] of Object.entries(step)) {
     if (skip.has(k)) continue;
-    if (params[k] === undefined) params[k] = v;
+    params[k] = v;
+  }
+  if (
+    step.parameters &&
+    typeof step.parameters === "object" &&
+    !Array.isArray(step.parameters)
+  ) {
+    params.parameters = step.parameters;
   }
   return params;
 }

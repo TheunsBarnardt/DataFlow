@@ -166,8 +166,10 @@ async fn run_principal_branches(ctx: &ExecutionContext) -> Result<NodeResult, No
     let principal_paths = string_list_param(ctx.node.parameters.get("principalPaths"));
     let principal_paths = if principal_paths.is_empty() {
         // Prefer email/UPN: EmployeeLookup is keyed by emailer address, not display name.
+        // Studio injects upn; public/Swagger studio JWTs expose email on botflow.
         vec![
             "/jwt/upn".into(),
+            "/jwt/botflow/email".into(),
             "/jwt/botflow/username".into(),
             "/jwt/botflow/displayUsername".into(),
             "/jwt/preferred_username".into(),

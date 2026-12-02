@@ -635,10 +635,17 @@ pub async fn build_principal_auth_context(db: &Db, principal_id: &str) -> Result
         .and_then(|v| v.as_str())
         .unwrap_or(display_username.as_str())
         .to_string();
+    // Email/UPN is what Data Api accessFilter matches against EmployeeLookup.
+    let email = principal
+        .get("email")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     Ok(json!({
         "sub": sub,
         "username": username,
         "displayUsername": display_username,
+        "email": email,
         "kind": principal.get("kind").and_then(|v| v.as_str()).unwrap_or("user"),
         "role": primary_role,
         "instanceRoleIds": role_ids,

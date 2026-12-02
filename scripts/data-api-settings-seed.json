@@ -10,6 +10,7 @@
   "pilotPrincipals": [],
   "principalPaths": [
     "/jwt/upn",
+    "/jwt/botflow/email",
     "/jwt/botflow/username",
     "/jwt/botflow/displayUsername",
     "/jwt/preferred_username",
