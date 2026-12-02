@@ -21,7 +21,10 @@ SELECT
     c.ClientKey,
     c.UniqueNumber,
     c.ClientType,
-    c.Fullname,
+    COALESCE(
+        NULLIF(LTRIM(RTRIM(c.Fullname)), N''),
+        NULLIF(LTRIM(RTRIM(CONCAT(ISNULL(c.Firstname, N''), N' ', ISNULL(c.Lastname, N'')))), N'')
+    ) AS Fullname,
     c.InvestmentStrategy,
     c.MandateType,
     c.BranchCode,
@@ -78,7 +81,10 @@ SELECT
     st.SecurityTypeGroup,
     CAST(NULL AS VARCHAR(50)) AS ShareType,
     c.BranchCode,
-    c.Fullname AS ClientFullname,
+    COALESCE(
+        NULLIF(LTRIM(RTRIM(c.Fullname)), N''),
+        NULLIF(LTRIM(RTRIM(CONCAT(ISNULL(c.Firstname, N''), N' ', ISNULL(c.Lastname, N'')))), N'')
+    ) AS ClientFullname,
     c.ClientType,
     c.IsCurrent AS ClientIsCurrent
 FROM [Otto1890_DataMart].dbo.FactHoldings AS f WITH (NOLOCK)

@@ -21,7 +21,7 @@
     "summary": "Search clients in allowed branches",
     "procedure": "ai.SearchClients",
     "parameters": {
-      "Query": "={{ $json.body.query || $json.body.q }}",
+      "Query": "={{ $json.body.query }}",
       "Page": "={{ $json.body.page || 1 }}",
       "PageSize": "={{ $json.body.pageSize || 50 }}"
     },
@@ -38,8 +38,7 @@
       "properties": {
         "query": { "type": "string", "minLength": 2 },
         "page": { "type": "integer", "minimum": 1, "default": 1 },
-        "pageSize": { "type": "integer", "minimum": 1, "maximum": 50, "default": 50 },
-        "branches": { "type": "array", "items": { "type": "string" } }
+        "pageSize": { "type": "integer", "minimum": 1, "maximum": 50, "default": 50 }
       },
       "required": ["query"]
     }
@@ -166,7 +165,7 @@
     "procedure": "ai.SearchSecurities",
     "skipPopia": true,
     "parameters": {
-      "Query": "={{ $json.query.query || $json.query.q }}",
+      "Query": "={{ $json.query.query }}",
       "Page": "={{ $json.query.page || 1 }}",
       "PageSize": "={{ $json.query.pageSize || 50 }}"
     },
