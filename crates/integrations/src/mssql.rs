@@ -731,6 +731,13 @@ fn column_to_json(row: &Row, idx: usize) -> serde_json::Value {
             None => serde_json::Value::Null,
         };
     }
+    // UNIQUEIDENTIFIER — required for client_ref and similar opaque keys
+    if let Ok(v) = row.try_get::<tiberius::Uuid, _>(idx) {
+        return match v {
+            Some(x) => json!(x.to_string()),
+            None => serde_json::Value::Null,
+        };
+    }
     if let Ok(v) = row.try_get::<chrono::NaiveDateTime, _>(idx) {
         return match v {
             Some(x) => json!(x.format("%Y-%m-%dT%H:%M:%S%.f").to_string()),

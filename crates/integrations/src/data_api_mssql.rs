@@ -155,6 +155,10 @@ fn column_to_json(row: &Row, idx: usize) -> Value {
     if let Ok(v) = row.try_get::<&str, _>(idx) {
         return v.map(|x| json!(x)).unwrap_or(Value::Null);
     }
+    // UNIQUEIDENTIFIER — required for client_ref and similar opaque keys
+    if let Ok(v) = row.try_get::<tiberius::Uuid, _>(idx) {
+        return v.map(|x| json!(x.to_string())).unwrap_or(Value::Null);
+    }
     if let Ok(v) = row.try_get::<chrono::NaiveDate, _>(idx) {
         return v
             .map(|x| json!(x.format("%Y-%m-%d").to_string()))
