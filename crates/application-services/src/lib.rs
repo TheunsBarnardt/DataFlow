@@ -5,6 +5,7 @@ mod event_poller;
 mod mcp;
 pub mod mcp_capability;
 pub mod data_api;
+pub mod export_csharp_data_api;
 mod rabbitmq;
 mod readiness;
 mod runtime_cache;
@@ -23,6 +24,7 @@ pub use mcp_capability::{
 };
 pub use rabbitmq::{run_worker_loop, JobMessage, RabbitMq, JOBS_QUEUE, MAX_JOB_ATTEMPTS};
 pub use data_api::is_data_api_project;
+pub use export_csharp_data_api::{export_data_api_csharp_zip, ExportSummary};
 pub use readiness::{assess_workflow_readiness, WorkflowReadiness};
 pub use runtime_cache::RuntimeCache;
 pub use schedule_poller::{

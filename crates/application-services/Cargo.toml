@@ -34,3 +34,4 @@ botflow-security = { workspace = true }
 botflow-integrations = { workspace = true }
 feed-rs = { workspace = true }
 redis = { workspace = true }
+zip = { workspace = true }

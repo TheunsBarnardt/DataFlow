@@ -65,6 +65,27 @@ fn format_updated(raw: &str) -> String {
     crate::components::panels::format_local_datetime(raw)
 }
 
+fn download_zip_bytes(filename: &str, bytes: &[u8]) {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let filename_js = serde_json::to_string(filename).unwrap_or_else(|_| "\"export.zip\"".into());
+    let b64_js = serde_json::to_string(&b64).unwrap_or_else(|_| "\"\"".into());
+    let _ = dioxus::prelude::document::eval(&format!(
+        r#"(function(){{
+  const raw = atob({b64_js}.replace(/\s/g,''));
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  const blob = new Blob([bytes], {{ type: "application/zip" }});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = {filename_js};
+  a.click();
+  URL.revokeObjectURL(url);
+}})()"#
+    ));
+}
+
 #[component]
 pub fn ApiProjectsPanel(
     on_open_workflow: EventHandler<String>,
@@ -90,8 +111,10 @@ pub fn ApiProjectsPanel(
     let mut endpoint_query = use_signal(String::new);
     let mut menu_for = use_signal(|| None::<String>);
     let mut confirm_delete = use_signal(|| None::<(String, String)>);
+    let mut confirm_delete_endpoint = use_signal(|| None::<(String, String)>);
     let mut editing_project = use_signal(|| None::<(String, String, String)>);
     let mut busy = use_signal(|| false);
+    let mut exporting = use_signal(|| false);
 
     let selected = selected_project_id.clone();
 
@@ -130,6 +153,7 @@ pub fn ApiProjectsPanel(
         editing_version.set(false);
         version_draft.set(String::new());
         endpoint_query.set(String::new());
+        confirm_delete_endpoint.set(None);
         if let Some(id) = selected_for_load {
             detail.set(None);
             detail_loading.set(true);
@@ -228,6 +252,9 @@ pub fn ApiProjectsPanel(
         };
         let sel_for_version = sel.clone();
         let sel_for_add = sel.clone();
+        let sel_for_delete_ep = sel.clone();
+        let sel_for_export = sel.clone();
+        let slug_for_export = slug.clone();
         let version_for_edit = version.clone();
 
         return rsx! {
@@ -327,6 +354,32 @@ oninput: move |e: FormEvent| version_draft.set(e.value()),
                         }
                     }
                     div { class: "flex items-center gap-2",
+                        Button {
+                            variant: ButtonVariant::Outline,
+                            disabled: exporting(),
+                            title: Some("Download Data-Api-shaped endpoints as a standalone ASP.NET Core Web API zip".into()),
+                            onclick: move |_| {
+                                let id = sel_for_export.clone();
+                                let fallback_name = format!("{slug_for_export}-csharp-api.zip");
+                                exporting.set(true);
+                                err.set(None);
+                                spawn(async move {
+                                    match crate::api::get_bytes(&format!(
+                                        "/api/api-projects/{id}/export/csharp"
+                                    ))
+                                    .await
+                                    {
+                                        Ok((bytes, filename)) => {
+                                            let name = filename.unwrap_or(fallback_name);
+                                            download_zip_bytes(&name, &bytes);
+                                        }
+                                        Err(e) => err.set(Some(e)),
+                                    }
+                                    exporting.set(false);
+                                });
+                            },
+                            if exporting() { "Exporting…" } else { "Export as C#" }
+                        }
                         a {
                             href: "{openapi_url}",
                             target: "_blank",
@@ -443,7 +496,7 @@ oninput: move |e: FormEvent| version_draft.set(e.value()),
                                 div { class: "min-w-0 flex-1", "Summary" }
                                 div { class: "shrink-0", style: "width:80px", "Version" }
                                 div { class: "shrink-0", style: "width:100px", "Auth" }
-                                div { class: "w-10 shrink-0" }
+                                div { class: "w-16 shrink-0" }
                             }
                             for ep in filtered.iter().cloned() {
                                 {
@@ -460,29 +513,51 @@ oninput: move |e: FormEvent| version_draft.set(e.value()),
                                         .get("workflowId")
                                         .map(json_string)
                                         .unwrap_or_default();
+                                    let wid_open = wid.clone();
+                                    let wid_del = wid.clone();
+                                    let del_label = format!("{method} {path}");
+                                    let can_delete = !wid.is_empty();
                                     let badge = method_badge_class(&method);
                                     let ver = version.clone();
                                     rsx! {
-                                        button {
+                                        div {
                                             key: "{eid}",
-                                            r#type: "button",
-                                            class: "flex w-full items-center gap-3 border-b px-4 py-3 text-left text-sm last:border-b-0 hover:bg-muted/50",
-                                            onclick: move |_| {
-                                                if !wid.is_empty() {
-                                                    on_open_workflow.call(wid.clone());
+                                            class: "flex w-full items-center gap-3 border-b px-4 py-3 text-sm last:border-b-0 hover:bg-muted/50",
+                                            button {
+                                                r#type: "button",
+                                                class: "flex min-w-0 flex-1 items-center gap-3 text-left",
+                                                onclick: move |_| {
+                                                    if !wid_open.is_empty() {
+                                                        on_open_workflow.call(wid_open.clone());
+                                                    }
+                                                },
+                                                div { class: "shrink-0", style: "width:90px",
+                                                    span { class: "inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-medium {badge}",
+                                                        "{method}"
+                                                    }
                                                 }
-                                            },
-                                            div { class: "shrink-0", style: "width:90px",
-                                                span { class: "inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-medium {badge}",
-                                                    "{method}"
-                                                }
+                                                div { class: "min-w-0 flex-1 truncate font-medium", "{path}" }
+                                                div { class: "min-w-0 flex-1 truncate text-muted-foreground", "{summary}" }
+                                                div { class: "shrink-0 text-xs text-muted-foreground", style: "width:80px", "{ver}" }
+                                                div { class: "shrink-0 text-xs text-muted-foreground", style: "width:100px", "{ep_auth}" }
                                             }
-                                            div { class: "min-w-0 flex-1 truncate font-medium", "{path}" }
-                                            div { class: "min-w-0 flex-1 truncate text-muted-foreground", "{summary}" }
-                                            div { class: "shrink-0 text-xs text-muted-foreground", style: "width:80px", "{ver}" }
-                                            div { class: "shrink-0 text-xs text-muted-foreground", style: "width:100px", "{ep_auth}" }
-                                            div { class: "flex w-10 shrink-0 justify-end text-muted-foreground",
-                                                ChevronRight { class: Some("h-4 w-4".into()) }
+                                            div { class: "flex w-16 shrink-0 items-center justify-end gap-0.5",
+                                                if can_delete {
+                                                    button {
+                                                        r#type: "button",
+                                                        class: "rounded-md p-1.5 text-muted-foreground hover:bg-destructive/10 hover:text-destructive",
+                                                        title: "Delete endpoint",
+                                                        onclick: move |e| {
+                                                            e.stop_propagation();
+                                                            confirm_delete_endpoint.set(Some((
+                                                                wid_del.clone(),
+                                                                del_label.clone(),
+                                                            )));
+                                                        },
+                                                        Trash2 { class: Some("h-4 w-4".into()) }
+                                                    }
+                                                }
+                                                ChevronRight { class: Some("h-4 w-4 text-muted-foreground".into()) }
                                             }
                                         }
                                     }
@@ -504,6 +579,50 @@ oninput: move |e: FormEvent| version_draft.set(e.value()),
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+
+                if let Some((del_wid, del_label)) = confirm_delete_endpoint() {
+                    {
+                        let del_wid_confirm = del_wid.clone();
+                        let project_id = sel_for_delete_ep.clone();
+                        let description = format!(
+                            "This will permanently delete endpoint \"{del_label}\" and its workflow. This action cannot be undone."
+                        );
+                        rsx! {
+                            ConfirmDeleteDialog {
+                                title: "Delete endpoint?".to_string(),
+                                description,
+                                busy: busy(),
+                                on_cancel: move |_| confirm_delete_endpoint.set(None),
+                                on_confirm: move |_| {
+                                    let wid = del_wid_confirm.clone();
+                                    let pid = project_id.clone();
+                                    busy.set(true);
+                                    spawn(async move {
+                                        match crate::api::delete_json(&format!(
+                                            "/api/workflows/{wid}"
+                                        ))
+                                        .await
+                                        {
+                                            Ok(_) => {
+                                                confirm_delete_endpoint.set(None);
+                                                err.set(None);
+                                                if let Ok(d) = crate::api::get_json(&format!(
+                                                    "/api/api-projects/{pid}"
+                                                ))
+                                                .await
+                                                {
+                                                    detail.set(Some(d));
+                                                }
+                                            }
+                                            Err(e) => err.set(Some(e)),
+                                        }
+                                        busy.set(false);
+                                    });
+                                },
                             }
                         }
                     }

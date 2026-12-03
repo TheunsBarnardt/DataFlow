@@ -74,6 +74,8 @@ fn client_timeout(path: &str) -> std::time::Duration {
     {
         // Logical dump / restore can take a while on larger databases.
         std::time::Duration::from_secs(300)
+    } else if path.contains("/export/csharp") {
+        std::time::Duration::from_secs(120)
     } else {
         std::time::Duration::from_secs(15)
     }
@@ -199,4 +201,52 @@ pub async fn set_workflow_enabled(id: &str, enabled: bool) -> Result<Value, Stri
 pub async fn delete_json(path: &str) -> Result<Value, String> {
     let path = path.to_string();
     on_engine_runtime(async move { send(reqwest::Method::DELETE, &path, None).await }).await
+}
+
+/// GET binary body (e.g. zip export). Returns (bytes, optional filename from Content-Disposition).
+pub async fn get_bytes(path: &str) -> Result<(Vec<u8>, Option<String>), String> {
+    let path = path.to_string();
+    on_engine_runtime(async move {
+        let mut req = client(&path).request(reqwest::Method::GET, url(&path));
+        if let Some(Some(token)) = AUTH_TOKEN.get().map(|t| t.read().unwrap().clone()) {
+            req = req.bearer_auth(token);
+        }
+        let res = req.send().await.map_err(format_reqwest_err)?;
+        let status = res.status();
+        let filename = res
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(filename_from_content_disposition)
+            .map(|s| s.to_string());
+        let bytes = res.bytes().await.map_err(format_reqwest_err)?;
+        if !status.is_success() {
+            let msg = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .or_else(|| v.get("message"))
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_else(|| status.as_str().to_string());
+            return Err(msg);
+        }
+        Ok((bytes.to_vec(), filename))
+    })
+    .await
+}
+
+fn filename_from_content_disposition(header: &str) -> Option<&str> {
+    // attachment; filename="foo.zip"
+    for part in header.split(';') {
+        let part = part.trim();
+        if let Some(rest) = part.strip_prefix("filename=") {
+            let rest = rest.trim().trim_matches('"');
+            if !rest.is_empty() {
+                return Some(rest);
+            }
+        }
+    }
+    None
 }

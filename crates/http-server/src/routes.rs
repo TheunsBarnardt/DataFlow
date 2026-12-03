@@ -1,7 +1,7 @@
 use crate::auth::AuthUser;
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{header, HeaderValue, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
@@ -9,7 +9,9 @@ use axum::{
     routing::{get, patch, post},
     Json, Router,
 };
-use botflow_application_services::{ApprovalStore, AppState, McpRateLimiter};
+use botflow_application_services::{
+    export_data_api_csharp_zip, ApprovalStore, AppState, McpRateLimiter,
+};
 use botflow_security::{credentials, JwtAuth};
 use botflow_workflow_model::WorkflowDoc;
 use futures::stream::Stream;
@@ -173,6 +175,10 @@ pub fn router(app: AppState, cfg: crate::HttpConfig) -> Router {
         .route(
             "/api/api-projects/{id}/endpoints",
             post(create_api_endpoint),
+        )
+        .route(
+            "/api/api-projects/{id}/export/csharp",
+            get(export_api_project_csharp),
         )
         .merge(crate::platform_auth_routes::platform_auth_router())
         .merge(crate::agent_routes::router())
@@ -2705,6 +2711,52 @@ async fn get_api_project(
         Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response(),
         Err(e) => error_response(e),
     }
+}
+
+async fn export_api_project_csharp(
+    State(state): State<HttpState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.read").await {
+        return r;
+    }
+    let project = match botflow_storage::get_api_project(&state.app.db, &id).await {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            return (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response();
+        }
+        Err(e) => return error_response(e),
+    };
+    let workflows = match botflow_storage::list_api_endpoint_workflows(&state.app.db, &id).await {
+        Ok(v) => v,
+        Err(e) => return error_response(e),
+    };
+
+    let summary = match export_data_api_csharp_zip(&project, &workflows) {
+        Ok(s) => s,
+        Err(msg) => {
+            return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "error": msg }))).into_response();
+        }
+    };
+
+    let filename = format!("{}-csharp-api.zip", summary.slug);
+    let mut response = summary.zip_bytes.into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        headers.insert(header::CONTENT_DISPOSITION, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&summary.exported.to_string()) {
+        headers.insert(
+            header::HeaderName::from_static("x-export-exported"),
+            v,
+        );
+    }
+    if let Ok(v) = HeaderValue::from_str(&summary.skipped.to_string()) {
+        headers.insert(header::HeaderName::from_static("x-export-skipped"), v);
+    }
+    response
 }
 
 async fn create_api_project(

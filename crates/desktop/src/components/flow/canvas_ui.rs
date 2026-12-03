@@ -154,8 +154,10 @@ fn StudioNodeView(
     } else {
         "rounded-xl"
     };
+    let is_running = status == "running";
     // Solid brand ring — faint color-mix halos read as white/grey on dark canvas.
-    let selected_shadow = if selected {
+    // Skip ring while running so the animated green/red border stays visible.
+    let selected_shadow = if selected && !is_running {
         "ring-2 ring-[var(--brand)] ring-offset-2 ring-offset-[var(--canvas)] shadow-[0_4px_16px_rgba(0,0,0,0.18)]"
     } else {
         "shadow-[0_1px_3px_rgba(0,0,0,0.12),0_4px_12px_rgba(0,0,0,0.06)]"
@@ -163,13 +165,18 @@ fn StudioNodeView(
     let status_ring = match status.as_str() {
         "completed" => "ring-2 ring-emerald-500/90 ring-offset-2 ring-offset-[var(--canvas)]",
         "failed" => "ring-2 ring-red-500/90 ring-offset-2 ring-offset-[var(--canvas)]",
-        "running" => "ring-2 ring-[var(--brand)] ring-offset-2 ring-offset-[var(--canvas)]",
+        // Running uses .bf-node-running-border (animated green/red conic gradient).
+        "running" => "bf-node-running-border",
         _ => "",
     };
     let opacity = if data.disabled { "opacity-55" } else { "" };
-    let style = format!(
-        "border-color:{accent};color:{accent};background-image:linear-gradient(160deg,color-mix(in srgb,{accent} 14%,var(--card)) 0%,var(--card) 55%);"
-    );
+    let style = if is_running {
+        format!("--bf-node-accent:{accent};color:{accent};")
+    } else {
+        format!(
+            "border-color:{accent};color:{accent};background-image:linear-gradient(160deg,color-mix(in srgb,{accent} 14%,var(--card)) 0%,var(--card) 55%);"
+        )
+    };
     let show_duration =
         data.duration_ms.is_some() && matches!(status.as_str(), "completed" | "failed");
     let http = data.http_method.clone();
@@ -230,7 +237,7 @@ fn StudioNodeView(
                     X { class: Some("size-3".into()) }
                 }
             } else if status == "running" {
-                span { class: "absolute -bottom-0.5 -right-0.5 z-[1] flex size-5 items-center justify-center rounded-full bg-[var(--brand)] text-white shadow-md ring-2 ring-[var(--canvas)] text-[9px]",
+                span { class: "absolute -bottom-0.5 -right-0.5 z-[1] flex size-5 items-center justify-center rounded-full bg-gradient-to-br from-emerald-500 to-red-500 text-white shadow-md ring-2 ring-[var(--canvas)] text-[9px]",
                     "…"
                 }
             }

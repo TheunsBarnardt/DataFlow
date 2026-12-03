@@ -2,6 +2,8 @@
 
 Wealth-style **API Project** using canvas nodes — not a hardcoded Otto1890 Flow operation enum.
 
+**Business / MCP briefing:** [business-brief.md](./business-brief.md) · [Otto1890-Data-Api-MCP-AI.pptx](./Otto1890-Data-Api-MCP-AI.pptx) (rebuild: `python scripts/build-data-api-mcp-pptx.py`)
+
 ## Flow shape
 
 Each endpoint workflow:
@@ -20,6 +22,19 @@ Each endpoint workflow:
 2. Bind an MSSQL credential (database e.g. `Otto1890_DataApi`).
 3. Add endpoints with the three steps above (or run the seed helper).
 4. Serve via `/apis/{your-slug}/…` + Swagger; MCP via Mapping access type `mcp` (+ allowlists).
+
+## Export as standalone C# Web API
+
+Studio **Export as C#** (or `GET /api/api-projects/{id}/export/csharp`) downloads a **runnable** ASP.NET Core 10 Web API that mirrors Data-Api-shaped endpoint graphs (`accessFilter` → `mssqlStoredProc` → optional `popiaScrub`).
+
+The zip is a full host, not a stub:
+
+- Routes under `/apis/{slug}/…` (same as Flow public API)
+- HS256 JWT (`DataApi:JwtSecret` = Flow project `auth.jwtSecret`) + optional Dev token mint
+- Pilot allow-list, branch ACL, stored-proc + TVP, POPIA scrub (folded keys)
+- Swagger, `EXPORT_REPORT.md`, launchSettings
+
+**Not** exported: SQL passwords / live JWT secret values (set via user-secrets), MCP hosting, or non–Data-Api graphs.
 
 Seed helper:
 

@@ -152,3 +152,37 @@ select option {
   animation: bf-shimmer 1.4s ease-in-out infinite;
   border-radius: 0.25rem;
 }
+
+/* Running node — Cruip-style animated conic border (green ↔ red) */
+@property --border-angle {
+  inherits: false;
+  initial-value: 0deg;
+  syntax: "<angle>";
+}
+
+@keyframes bf-border-spin {
+  to {
+    --border-angle: 360deg;
+  }
+}
+
+.bf-node-running-border {
+  border-color: transparent !important;
+  background:
+    linear-gradient(
+      160deg,
+      color-mix(in srgb, var(--bf-node-accent, var(--card)) 14%, var(--card)) 0%,
+      var(--card) 55%
+    )
+      padding-box,
+    conic-gradient(
+      from var(--border-angle),
+      color-mix(in srgb, var(--bf-node-accent, #64748b) 28%, transparent) 65%,
+      #22c55e 78%,
+      #ef4444 86%,
+      #22c55e 94%,
+      color-mix(in srgb, var(--bf-node-accent, #64748b) 28%, transparent) 100%
+    )
+      border-box;
+  animation: bf-border-spin 3s linear infinite;
+}

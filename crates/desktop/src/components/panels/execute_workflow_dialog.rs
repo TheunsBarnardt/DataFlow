@@ -1,5 +1,6 @@
 //! Schema-driven form shown before manual "Execute workflow".
-//! Builds an apiEndpoint-shaped request item (`query` / `body`) from request schemas.
+//! Builds an apiEndpoint-shaped request item (`params` / `query` / `body`) from
+//! path templates and request schemas.
 
 use std::collections::HashMap;
 
@@ -220,12 +221,35 @@ fn infer_prop_type(name: &str) -> String {
     "string".into()
 }
 
-/// Pull `$json.query.foo` / `$json.body.bar` names from node parameter strings.
-fn referenced_request_keys(nodes: &[Value]) -> (Vec<String>, Vec<String>) {
+/// Extract `{param}` names from an OpenAPI-style path template.
+fn path_param_names_from_template(path: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = path;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            break;
+        };
+        let name = after[..close].trim();
+        if !name.is_empty() && !out.iter().any(|n| n == name) {
+            out.push(name.to_string());
+        }
+        rest = &after[close + 1..];
+    }
+    out
+}
+
+/// Pull `$json.params.foo` / `$json.query.foo` / `$json.body.bar` names from node parameter strings.
+fn referenced_request_keys(nodes: &[Value]) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut params = Vec::new();
     let mut query = Vec::new();
     let mut body = Vec::new();
     let blob = serde_json::to_string(nodes).unwrap_or_default();
-    for (section, out) in [("query", &mut query), ("body", &mut body)] {
+    for (section, out) in [
+        ("params", &mut params),
+        ("query", &mut query),
+        ("body", &mut body),
+    ] {
         let needle = format!("$json.{section}.");
         let mut start = 0;
         while let Some(rel) = blob[start..].find(&needle) {
@@ -244,11 +268,12 @@ fn referenced_request_keys(nodes: &[Value]) -> (Vec<String>, Vec<String>) {
             }
         }
     }
-    (query, body)
+    (params, query, body)
 }
 
 /// Collect schema fields from the first `apiEndpoint` node in `nodes`.
-/// Also adds query/body keys referenced by downstream expressions (e.g. `$json.query.date`).
+/// Includes path template params plus query/body keys from schemas and downstream
+/// expressions (e.g. `$json.params.clientRef`, `$json.query.date`).
 pub fn api_endpoint_form_fields(nodes: &[Value]) -> (Option<Value>, Vec<FormField>) {
     let endpoint = nodes.iter().find(|n| {
         n.get("type")
@@ -261,8 +286,23 @@ pub fn api_endpoint_form_fields(nodes: &[Value]) -> (Option<Value>, Vec<FormFiel
     };
     let params = node.get("parameters").cloned().unwrap_or(json!({}));
     let mut fields = Vec::new();
+    let mut seen_params = std::collections::HashSet::new();
     let mut seen_query = std::collections::HashSet::new();
     let mut seen_body = std::collections::HashSet::new();
+
+    let path = params.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    for name in path_param_names_from_template(path) {
+        seen_params.insert(name.clone());
+        fields.push(FormField {
+            section: "params",
+            row: SchemaPropertyRow {
+                name,
+                prop_type: "string".into(),
+                example: String::new(),
+                required: true,
+            },
+        });
+    }
 
     for row in rows_for_schema(params.get("requestQuerySchema")) {
         if row.name.trim().is_empty() {
@@ -285,7 +325,23 @@ pub fn api_endpoint_form_fields(nodes: &[Value]) -> (Option<Value>, Vec<FormFiel
         });
     }
 
-    let (ref_query, ref_body) = referenced_request_keys(nodes);
+    let (ref_params, ref_query, ref_body) = referenced_request_keys(nodes);
+    for name in ref_params {
+        if seen_params.contains(&name) {
+            continue;
+        }
+        let prop_type = infer_prop_type(&name);
+        seen_params.insert(name.clone());
+        fields.push(FormField {
+            section: "params",
+            row: SchemaPropertyRow {
+                name,
+                prop_type,
+                example: String::new(),
+                required: true,
+            },
+        });
+    }
     for name in ref_query {
         if seen_query.contains(&name) {
             continue;
@@ -331,6 +387,20 @@ pub fn build_run_input(parameters: &Value, values: &HashMap<String, String>) -> 
     )
 }
 
+fn apply_path_params(path: &str, params: &Map<String, Value>) -> String {
+    let mut resolved = path.to_string();
+    for (name, value) in params {
+        let token = format!("{{{name}}}");
+        let replacement = match value {
+            Value::String(s) => s.clone(),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        };
+        resolved = resolved.replace(&token, &replacement);
+    }
+    resolved
+}
+
 pub fn build_run_input_with_auth(
     parameters: &Value,
     values: &HashMap<String, String>,
@@ -341,11 +411,12 @@ pub fn build_run_input_with_auth(
         .get("method")
         .and_then(|v| v.as_str())
         .unwrap_or("GET");
-    let path = parameters
+    let path_template = parameters
         .get("path")
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
+    let mut params = Map::new();
     let mut query = Map::new();
     let mut body = Map::new();
 
@@ -362,6 +433,9 @@ pub fn build_run_input_with_auth(
             continue;
         }
         match section {
+            "params" => {
+                params.insert(name.to_string(), coerced);
+            }
             "query" => {
                 query.insert(name.to_string(), coerced);
             }
@@ -371,6 +445,13 @@ pub fn build_run_input_with_auth(
             _ => {}
         }
     }
+
+    // Match public /apis dispatch: path params are also available under query.
+    for (k, v) in &params {
+        query.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+
+    let path = apply_path_params(path_template, &params);
 
     let body_value = if body.is_empty() {
         if matches!(
@@ -390,6 +471,7 @@ pub fn build_run_input_with_auth(
         "method": method,
         "path": path,
         "headers": build_auth_headers(auth_mode, auth_credential),
+        "params": params,
         "query": query,
         "body": body_value,
         "auth": auth_mode,
@@ -397,6 +479,9 @@ pub fn build_run_input_with_auth(
 }
 
 fn key_prop_type(parameters: &Value, section: &str, name: &str) -> String {
+    if section == "params" {
+        return "string".into();
+    }
     let schema_key = if section == "body" {
         "requestBodySchema"
     } else {
@@ -450,6 +535,7 @@ pub fn ExecuteWorkflowDialog(
     let mut auth_credential = use_signal(String::new);
     let mut error = use_signal(|| None::<String>);
 
+    let has_params = fields.iter().any(|f| f.section == "params");
     let has_query = fields.iter().any(|f| f.section == "query");
     let has_body = fields.iter().any(|f| f.section == "body");
     let method = parameters
@@ -582,6 +668,14 @@ pub fn ExecuteWorkflowDialog(
                                     }
                                 }
                             }
+                            if has_params {
+                                FieldSection {
+                                    title: "Path parameters".to_string(),
+                                    section: "params",
+                                    fields: fields.iter().filter(|f| f.section == "params").cloned().collect(),
+                                    values,
+                                }
+                            }
                             if has_query {
                                 FieldSection {
                                     title: "Query parameters".to_string(),
@@ -598,7 +692,7 @@ pub fn ExecuteWorkflowDialog(
                                     values,
                                 }
                             }
-                            if !has_query && !has_body {
+                            if !has_params && !has_query && !has_body {
                                 p { class: "text-sm text-muted-foreground",
                                     "No request schema fields. Run with an empty request."
                                 }
@@ -718,5 +812,56 @@ fn FieldSection(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn path_params_extracted_from_template() {
+        assert_eq!(
+            path_param_names_from_template("v1/clients/{clientRef}"),
+            vec!["clientRef".to_string()]
+        );
+        assert_eq!(
+            path_param_names_from_template("v1/clients/{clientRef}/holdings/{holdingId}"),
+            vec!["clientRef".to_string(), "holdingId".to_string()]
+        );
+        assert!(path_param_names_from_template("v1/clients/search").is_empty());
+    }
+
+    #[test]
+    fn form_fields_include_path_params() {
+        let nodes = vec![json!({
+            "type": "apiEndpoint",
+            "parameters": {
+                "method": "GET",
+                "path": "v1/clients/{clientRef}",
+                "auth": "jwt"
+            }
+        })];
+        let (_params, fields) = api_endpoint_form_fields(&nodes);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].section, "params");
+        assert_eq!(fields[0].row.name, "clientRef");
+        assert!(fields[0].row.required);
+    }
+
+    #[test]
+    fn build_run_input_sets_params_and_resolved_path() {
+        let parameters = json!({
+            "method": "GET",
+            "path": "v1/clients/{clientRef}",
+            "auth": "none"
+        });
+        let mut values = HashMap::new();
+        values.insert("params\0clientRef".into(), "abc-123".into());
+        let input = build_run_input_with_auth(&parameters, &values, "none", "");
+        assert_eq!(input["path"], "v1/clients/abc-123");
+        assert_eq!(input["params"]["clientRef"], "abc-123");
+        assert_eq!(input["query"]["clientRef"], "abc-123");
     }
 }
