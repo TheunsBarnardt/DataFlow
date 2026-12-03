@@ -1046,9 +1046,15 @@ impl AppState {
         let mut api_key = String::new();
         if let Some(enc) = raw.get("apiKeyEncrypted").and_then(|v| v.as_str()) {
             if !enc.is_empty() {
-                if let Ok(Value::Object(map)) = self.secrets.decrypt_json(enc) {
-                    if let Some(k) = map.get("apiKey").and_then(|v| v.as_str()) {
-                        api_key = k.to_string();
+                match self.secrets.decrypt_json(enc) {
+                    Ok(Value::Object(map)) => {
+                        if let Some(k) = map.get("apiKey").and_then(|v| v.as_str()) {
+                            api_key = k.to_string();
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        // Blob present but CREDENTIALS_KEY mismatch — treat as missing key.
                     }
                 }
             }
@@ -1059,6 +1065,62 @@ impl AppState {
             base_url: normalize_chat_base(&base_url),
             api_key,
         })
+    }
+
+    /// Chat completion for `llm` / `aiTransform` nodes using Assistant settings
+    /// (Agnes / OpenAI / …). Falls back callers should use env `OPENAI_*` when this errs.
+    pub async fn complete_chat_for_nodes(
+        &self,
+        prompt: &str,
+        model_override: Option<&str>,
+        max_tokens: u64,
+    ) -> Result<(String, Value, bool)> {
+        let cfg = self.resolve_agent_llm().await?;
+        if cfg.provider.is_cli() {
+            return Err(anyhow!(
+                "CLI providers (Cursor/Claude) are not supported on llm nodes; use Agnes/OpenAI/custom"
+            ));
+        }
+        if cfg.api_key.is_empty() {
+            return Err(anyhow!(agent_missing_key_help()));
+        }
+        let model = model_override
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.model.clone());
+        let max_tokens = max_tokens.min(4096).max(1);
+        let client = llm_http_client()?;
+        let url = format!("{}/chat/completions", normalize_chat_base(&cfg.base_url));
+        let body = json!({
+            "model": model,
+            "messages": [{"role":"user","content": prompt}],
+            "max_tokens": max_tokens,
+        });
+        let mut req = client.post(&url).header("Content-Type", "application/json");
+        req = if cfg.provider.uses_azure_api_key_header() {
+            req.header("api-key", &cfg.api_key)
+        } else {
+            req.bearer_auth(&cfg.api_key)
+        };
+        if cfg.provider.uses_openrouter_headers() {
+            req = req
+                .header("HTTP-Referer", "https://botflow.local")
+                .header("X-Title", "Otto1890 Flow");
+        }
+        let resp = req
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| http_send_err("llm request failed", e))?;
+        let status = resp.status();
+        let v: Value = resp
+            .json()
+            .await
+            .map_err(|e| anyhow!("llm response parse failed: {e}"))?;
+        if !status.is_success() {
+            return Err(anyhow!("llm error: {v}"));
+        }
+        Ok((model, v, false))
     }
 
     pub async fn list_threads(&self, workflow_id: Option<&str>) -> Result<Vec<ThreadDoc>> {

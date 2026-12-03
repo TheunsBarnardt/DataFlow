@@ -56,6 +56,17 @@ pub trait RuntimeServices: Send + Sync {
         headers: HashMap<String, String>,
     ) -> Result<Value, NodeError>;
 
+    /// Optional host LLM (Assistant settings). Default: not available.
+    /// Returns `(model, response_json, offline_stub)`.
+    async fn complete_chat(
+        &self,
+        _prompt: &str,
+        _model: Option<&str>,
+        _max_tokens: u64,
+    ) -> Result<Option<(String, Value, bool)>, NodeError> {
+        Ok(None)
+    }
+
     fn max_subworkflow_depth(&self) -> u32 {
         std::env::var("BOTFLOW_MAX_SUBWORKFLOW_DEPTH")
             .ok()

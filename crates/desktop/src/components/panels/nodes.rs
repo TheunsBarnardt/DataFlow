@@ -28,12 +28,23 @@ pub struct NodeCatalogItem {
 
 const RECENT_LIMIT: usize = 8;
 static RECENT_TYPES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static NODES_CACHE: Mutex<Option<Vec<serde_json::Value>>> = Mutex::new(None);
 
 fn read_recent_types() -> Vec<String> {
     RECENT_TYPES
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default()
+}
+
+fn read_nodes_cache() -> Option<Vec<serde_json::Value>> {
+    NODES_CACHE.lock().ok().and_then(|g| g.clone())
+}
+
+fn write_nodes_cache(list: Vec<serde_json::Value>) {
+    if let Ok(mut g) = NODES_CACHE.lock() {
+        *g = Some(list);
+    }
 }
 
 fn push_recent_type(node_type: &str) -> Vec<String> {
@@ -150,13 +161,10 @@ pub fn NodesPanel(
     };
     let kind_filter_prop = kind_filter.clone();
 
-    let mut nodes = use_signal(Vec::<serde_json::Value>::new);
     let mut query = use_signal(String::new);
     let mut category = use_signal(|| "all".to_string());
     let mut kind = use_signal(move || initial_kind);
     let mut recent_types = use_signal(read_recent_types);
-    let mut err = use_signal(|| None::<String>);
-    let mut loading = use_signal(|| true);
 
     use_effect(move || {
         if triggers_only {
@@ -166,26 +174,33 @@ pub fn NodesPanel(
         }
     });
 
-    use_effect(move || {
-        loading.set(true);
-        spawn(async move {
-            match crate::api::get_json("/api/nodes").await {
-                Ok(v) => {
-                    nodes.set(
-                        v.get("nodes")
-                            .and_then(|x| x.as_array())
-                            .cloned()
-                            .unwrap_or_default(),
-                    );
-                    err.set(None);
-                }
-                Err(e) => err.set(Some(e)),
-            }
-            loading.set(false);
-        });
+    // use_resource (not use_effect+spawn) so the catalog load always settles —
+    // the old pattern could leave "Loading nodes…" stuck when the panel remounted.
+    let nodes_res = use_resource(|| async move {
+        if let Some(cached) = read_nodes_cache() {
+            return Ok(cached);
+        }
+        let v = crate::api::get_json("/api/nodes").await?;
+        let list = v
+            .get("nodes")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
+        write_nodes_cache(list.clone());
+        Ok::<Vec<serde_json::Value>, String>(list)
     });
 
-    let all_items: Vec<NodeCatalogItem> = nodes()
+    let (raw_nodes, loading, err) = match &*nodes_res.read() {
+        Some(Ok(list)) => (list.clone(), false, None::<String>),
+        Some(Err(e)) => (read_nodes_cache().unwrap_or_default(), false, Some(e.clone())),
+        None => {
+            let cached = read_nodes_cache();
+            let loading = cached.is_none();
+            (cached.unwrap_or_default(), loading, None)
+        }
+    };
+
+    let all_items: Vec<NodeCatalogItem> = raw_nodes
         .iter()
         .filter_map(node_from_json)
         .collect();
@@ -318,7 +333,7 @@ pub fn NodesPanel(
                 }
             }
 
-            if let Some(message) = err() {
+            if let Some(message) = err {
                 Alert {
                     variant: AlertVariant::Destructive,
                     class: Some("mx-2 shrink-0 sm:mx-4".into()),
@@ -329,7 +344,7 @@ pub fn NodesPanel(
                 }
             }
 
-            if loading() {
+            if loading {
                 PageLoader { label: "Loading nodes…", class: Some("min-h-[8rem]") }
             } else {
             div { class: "min-h-0 flex-1 overflow-y-auto",

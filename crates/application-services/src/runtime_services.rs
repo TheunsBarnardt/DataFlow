@@ -71,6 +71,33 @@ impl RuntimeServices for AppRuntimeServices {
             .await
             .map_err(|e| NodeError::msg(e.to_string()))
     }
+
+    async fn complete_chat(
+        &self,
+        prompt: &str,
+        model: Option<&str>,
+        max_tokens: u64,
+    ) -> Result<Option<(String, Value, bool)>, NodeError> {
+        match self
+            .app
+            .complete_chat_for_nodes(prompt, model, max_tokens)
+            .await
+        {
+            Ok(tuple) => Ok(Some(tuple)),
+            Err(e) => {
+                // Fall back to env/offline path in the llm node when Assistant is not ready.
+                let msg = e.to_string();
+                if msg.contains("No AI provider is ready")
+                    || msg.contains("not supported on llm")
+                    || msg.contains("CLI providers")
+                {
+                    Ok(None)
+                } else {
+                    Err(NodeError::msg(msg))
+                }
+            }
+        }
+    }
 }
 
 impl AppState {

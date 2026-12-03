@@ -106,7 +106,14 @@ impl NodeExecutor for LlmNode {
             .get("maxTokens")
             .and_then(|v| v.as_u64())
             .unwrap_or(512);
-        let (model, v, offline) = complete_chat(prompt, model, max_tokens).await?;
+        let (model, v, offline) = if let Some(services) = ctx.services.as_ref() {
+            match services.complete_chat(prompt, model, max_tokens).await? {
+                Some(tuple) => tuple,
+                None => complete_chat(prompt, model, max_tokens).await?,
+            }
+        } else {
+            complete_chat(prompt, model, max_tokens).await?
+        };
         if offline {
             return Ok(NodeResult::single(vec![v]));
         }
@@ -160,7 +167,14 @@ impl NodeExecutor for AiTransformNode {
         let items_json = serde_json::to_string_pretty(&ctx.input_items)
             .unwrap_or_else(|_| "[]".into());
         let full = format!("{prompt}\n\nItems:\n{items_json}");
-        let (model, v, offline) = complete_chat(&full, model, max_tokens).await?;
+        let (model, v, offline) = if let Some(services) = ctx.services.as_ref() {
+            match services.complete_chat(&full, model, max_tokens).await? {
+                Some(tuple) => tuple,
+                None => complete_chat(&full, model, max_tokens).await?,
+            }
+        } else {
+            complete_chat(&full, model, max_tokens).await?
+        };
         if offline {
             return Ok(NodeResult::single(vec![json!({
                 "model": model,

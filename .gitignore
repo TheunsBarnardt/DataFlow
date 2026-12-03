@@ -19,3 +19,6 @@ __pycache__/
 # Test / compare artifacts
 .compare/
 web/test-results/
+tmp/
+node-coverage-test.txt
+node-coverage-test.*

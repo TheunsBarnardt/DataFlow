@@ -593,10 +593,11 @@ pub fn FlowCanvas(
                     "marker-end": "{marker}",
                 }
                 foreignObject {
-                    x: lx - 52.0,
-                    y: ly - 14.0,
-                    width: 104.0,
-                    height: 28.0,
+                    // Wide enough for method chip + add + delete without clipping hits.
+                    x: lx - 64.0,
+                    y: ly - 16.0,
+                    width: 128.0,
+                    height: 32.0,
                     div {
                         class: "flex h-full items-center justify-center gap-1",
                         style: "pointer-events: auto;",
@@ -640,7 +641,10 @@ pub fn FlowCanvas(
                                 onclick: {
                                     let edge_id = edge_id.clone();
                                     move |e: Event<MouseData>| {
+                                        e.prevent_default();
                                         e.stop_propagation();
+                                        edge_menu.set(None);
+                                        node_menu.set(None);
                                         confirm_delete.set(Some((
                                             "edge".into(),
                                             edge_id.clone(),
@@ -764,8 +768,20 @@ pub fn FlowCanvas(
                     });
                 },
                 on_edge_click: move |id: String| {
+                    // Inline edge controls (+ / trash) already cover add/delete.
+                    // Do not open a context menu here — dioxus-flow only passes the
+                    // edge id (no pointer coords), and a hardcoded corner position
+                    // looked like a failed "Delete connection" toast.
+                    if read_only {
+                        return;
+                    }
                     node_menu.set(None);
-                    edge_menu.set(Some((id, 24.0, 24.0)));
+                    edge_menu.set(None);
+                    confirm_delete.set(Some((
+                        "edge".into(),
+                        id,
+                        "this connection".into(),
+                    )));
                 },
                 on_pane_click: move |_| {
                     close_menus();
@@ -1030,6 +1046,9 @@ pub fn FlowCanvas(
                             on_confirm: move |_| {
                                 if kind_confirm == "edge" {
                                     edges.with_mut(|es| es.retain(|e| e.id != del_id_confirm));
+                                    if let Some(cb) = &on_toast {
+                                        cb.call("Connection deleted".into());
+                                    }
                                 } else {
                                     delete_node(del_id_confirm.clone());
                                 }

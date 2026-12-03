@@ -947,7 +947,10 @@ fn editor_canvas_stack(
         div { class: "relative h-full min-h-0 min-w-0 w-full",
             // Fill the editor pane explicitly — percentage height alone collapses
             // when an ancestor is not a flex/sized box, leaving a blank canvas.
-            div { class: "absolute inset-0 min-h-0 min-w-0",
+            // isolate: dioxus-flow raises selected/dragged nodes to z-index 1000;
+            // without a stacking context those nodes paint over sibling overlays
+            // (e.g. "What happens next?").
+            div { class: "absolute inset-0 min-h-0 min-w-0 isolate",
                 {canvas}
             }
 
@@ -989,8 +992,11 @@ fn editor_canvas_stack(
             }
 
             if nodes_open() {
+                // fixed + z-[200] (compiled; matches Dialog) so this sits above the
+                // node details sheet (z-40) and selected canvas nodes (z-1000, but
+                // trapped by isolate on the canvas wrapper above).
                 div {
-                    class: "absolute inset-0 z-50 flex items-start justify-center bg-black/40 p-4 pt-[8vh] backdrop-blur-[1px]",
+                    class: "fixed inset-0 z-[200] flex items-start justify-center bg-black/40 p-4 pt-[8vh] backdrop-blur-[1px]",
                     onclick: move |_| {
                         nodes_open.set(false);
                         triggers_only.set(false);
