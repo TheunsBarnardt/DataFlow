@@ -733,6 +733,26 @@ pub fn App() -> Element {
                             reload_workflow(new_id);
                             refresh_key.with_mut(|k| *k += 1);
                         },
+                            on_open_child_run: move |(wf_id, run_id): (String, String)| {
+                                selected_id.set(Some(wf_id.clone()));
+                                editor_open.set(true);
+                                reload_workflow(wf_id);
+                                refresh_key.with_mut(|k| *k += 1);
+                                spawn(async move {
+                                    if let Ok(detail) =
+                                        crate::api::get_json(&format!("/api/runs/{run_id}")).await
+                                    {
+                                        let run = detail.get("run").unwrap_or(&detail);
+                                        if let Some(logs) = run
+                                            .get("logs")
+                                            .and_then(|l| l.as_array())
+                                            .cloned()
+                                        {
+                                            run_logs.set(logs);
+                                        }
+                                    }
+                                });
+                            },
                             run_logs,
                             open_nodes_tick,
                             pending_add,

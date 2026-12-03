@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use botflow_workflow_model::{NodeRunState, RunDoc, WorkflowDoc};
+use botflow_workflow_model::{FolderDoc, NodeRunState, RunDoc, WorkflowDoc};
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use mongodb::{
@@ -28,6 +28,7 @@ pub struct Db {
     pub client: Client,
     pub workflows: Collection<Document>,
     pub runs: Collection<Document>,
+    pub folders: Collection<Document>,
     pub credentials: Collection<Document>,
     pub audit_events: Collection<Document>,
     pub jobs: Collection<Document>,
@@ -45,6 +46,7 @@ impl Db {
             client: client.clone(),
             workflows: db.collection("workflows"),
             runs: db.collection("runs"),
+            folders: db.collection("folders"),
             credentials: db.collection("credentials"),
             audit_events: db.collection("audit_events"),
             jobs: db.collection("jobs"),
@@ -399,6 +401,142 @@ pub async fn insert_run(db: &Db, mut run: RunDoc) -> Result<RunDoc> {
         other => Some(other.to_string()),
     };
     Ok(run)
+}
+
+pub async fn append_run_child_id(db: &Db, parent_run_id: &str, child_run_id: &str) -> Result<()> {
+    db.runs
+        .update_one(
+            id_filter(parent_run_id),
+            doc! { "$addToSet": { "childRunIds": child_run_id } },
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn list_folders(db: &Db) -> Result<Vec<FolderDoc>> {
+    let mut cursor = db.folders.find(doc! {}).await?;
+    let mut out = Vec::new();
+    while let Some(raw) = cursor.try_next().await? {
+        out.push(parse_folder_doc(raw)?);
+    }
+    out.sort_by(|a, b| {
+        a.sort_order
+            .cmp(&b.sort_order)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(out)
+}
+
+pub async fn get_folder(db: &Db, id: &str) -> Result<Option<FolderDoc>> {
+    let Some(doc) = db.folders.find_one(id_filter(id)).await? else {
+        return Ok(None);
+    };
+    Ok(Some(parse_folder_doc(doc)?))
+}
+
+pub async fn insert_folder(db: &Db, mut folder: FolderDoc) -> Result<FolderDoc> {
+    let now = Utc::now();
+    if folder.created_at.is_none() {
+        folder.created_at = Some(now);
+    }
+    folder.updated_at = Some(now);
+    let mut doc = to_doc(&folder)?;
+    doc.remove("_id");
+    let res = db.folders.insert_one(doc).await?;
+    folder.id = match res.inserted_id {
+        Bson::ObjectId(oid) => Some(oid.to_hex()),
+        Bson::String(s) => Some(s),
+        other => Some(other.to_string()),
+    };
+    Ok(folder)
+}
+
+pub async fn update_folder(db: &Db, id: &str, mut folder: FolderDoc) -> Result<Option<FolderDoc>> {
+    folder.updated_at = Some(Utc::now());
+    folder.id = Some(id.to_string());
+    let mut doc = to_doc(&folder)?;
+    doc.remove("_id");
+    let res = db.folders.replace_one(id_filter(id), doc).await?;
+    if res.matched_count == 0 {
+        return Ok(None);
+    }
+    Ok(Some(folder))
+}
+
+pub async fn delete_folder(db: &Db, id: &str) -> Result<bool> {
+    // Move child folders to parent of deleted folder.
+    let parent = get_folder(db, id)
+        .await?
+        .and_then(|f| f.parent_id.clone());
+    let parent_bson = match parent {
+        Some(pid) => Bson::String(pid),
+        None => Bson::Null,
+    };
+    db.folders
+        .update_many(
+            doc! { "parentId": id },
+            doc! { "$set": { "parentId": parent_bson.clone() } },
+        )
+        .await?;
+    // Move workflows out to the deleted folder's parent.
+    db.workflows
+        .update_many(
+            doc! { "folderId": id },
+            doc! { "$set": { "folderId": parent_bson } },
+        )
+        .await?;
+    let res = db.folders.delete_one(id_filter(id)).await?;
+    Ok(res.deleted_count > 0)
+}
+
+fn parse_folder_doc(mut doc: Document) -> Result<FolderDoc> {
+    if let Some(Bson::ObjectId(oid)) = doc.get("_id").cloned() {
+        doc.insert("_id", Bson::String(oid.to_hex()));
+    }
+    if matches!(doc.get("parentId"), Some(Bson::Null)) {
+        doc.remove("parentId");
+    }
+    // Prefer robust manual parse — pymongo-seeded dates must not blank the tree.
+    let id = doc
+        .get_str("_id")
+        .ok()
+        .map(str::to_string)
+        .or_else(|| {
+            doc.get("_id").and_then(|b| match b {
+                Bson::ObjectId(oid) => Some(oid.to_hex()),
+                Bson::String(s) => Some(s.clone()),
+                _ => None,
+            })
+        })
+        .ok_or_else(|| anyhow::anyhow!("folder missing _id"))?;
+    let name = doc.get_str("name").unwrap_or("Folder").to_string();
+    let parent_id = doc
+        .get_str("parentId")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let sort_order = doc
+        .get_i32("sortOrder")
+        .or_else(|_| doc.get_i64("sortOrder").map(|n| n as i32))
+        .unwrap_or(0);
+    let created_at = doc
+        .get("createdAt")
+        .and_then(bson_to_rfc3339)
+        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+        .map(|d| d.with_timezone(&Utc));
+    let updated_at = doc
+        .get("updatedAt")
+        .and_then(bson_to_rfc3339)
+        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+        .map(|d| d.with_timezone(&Utc));
+    Ok(FolderDoc {
+        id: Some(id),
+        name,
+        parent_id,
+        sort_order,
+        created_at,
+        updated_at,
+    })
 }
 
 pub async fn update_run(db: &Db, run: &RunDoc) -> Result<()> {

@@ -111,9 +111,27 @@ fn JsonBlock(value: Option<serde_json::Value>, editor_id: String) -> Element {
     }
 }
 
+fn child_run_ref(output: &Option<serde_json::Value>) -> Option<(String, String)> {
+    let out = output.as_ref()?;
+    let item = out.as_array().and_then(|a| a.first()).unwrap_or(out);
+    // Sometimes nested under output field of item
+    let item = item.get("output").unwrap_or(item);
+    let item = item.as_array().and_then(|a| a.first()).unwrap_or(item);
+    let run_id = item.get("runId").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
+    let wf = item
+        .get("workflowId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())?;
+    Some((wf.to_string(), run_id.to_string()))
+}
+
 /// One step at a time — Input/Output tabs; I/O fetched only for the active step.
 #[component]
-fn StepHistoryPager(run_id: String, logs: Vec<serde_json::Value>) -> Element {
+fn StepHistoryPager(
+    run_id: String,
+    logs: Vec<serde_json::Value>,
+    #[props(default)] on_open_child_run: Option<EventHandler<(String, String)>>,
+) -> Element {
     let total = logs.len();
     let first_failed = logs.iter().position(|l| {
         l.get("status").and_then(|s| s.as_str()) == Some("failed")
@@ -269,6 +287,18 @@ fn StepHistoryPager(run_id: String, logs: Vec<serde_json::Value>) -> Element {
                 }
             }
 
+            if let (Some((child_wf, child_run)), Some(cb)) =
+                (child_run_ref(&output), on_open_child_run.clone())
+            {
+                Button {
+                    variant: ButtonVariant::Outline,
+                    size: ButtonSize::Sm,
+                    class: Some("h-7 self-start".into()),
+                    onclick: move |_| cb.call((child_wf.clone(), child_run.clone())),
+                    "Open child run"
+                }
+            }
+
             if let Some(e) = step_err() {
                 Alert {
                     variant: AlertVariant::Destructive,
@@ -325,6 +355,9 @@ pub fn RunsPanel(
     #[props(default)] list_only: bool,
     selected_run_id: Option<String>,
     on_select_run: Option<EventHandler<Option<serde_json::Value>>>,
+    /// (workflowId, runId) — open nested Execute Sub-workflow run on its canvas.
+    #[props(default)]
+    on_open_child_run: Option<EventHandler<(String, String)>>,
 ) -> Element {
     let mut runs = use_signal(Vec::<serde_json::Value>::new);
     let mut detail = use_signal(|| None::<serde_json::Value>);
@@ -665,14 +698,35 @@ pub fn RunsPanel(
                         }
                         meta.push_str(&time_saved);
                         let run_id = json_id(&d);
+                        let parent_run = d
+                            .get("parentRunId")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let child_count = d
+                            .get("childRunIds")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.len())
+                            .unwrap_or(0);
                         let logs = d
                             .get("logs")
                             .and_then(|l| l.as_array())
                             .cloned()
                             .unwrap_or_default();
+                        let open_child = on_open_child_run.clone();
                         rsx! {
                             div { class: "flex min-h-0 flex-1 flex-col gap-2",
                                 div { class: "text-xs text-muted-foreground", "{meta}" }
+                                if parent_run.is_some() || child_count > 0 {
+                                    div { class: "text-[11px] text-muted-foreground",
+                                        if let Some(pid) = parent_run.clone() {
+                                            span { "Parent run: {pid} · " }
+                                        }
+                                        if child_count > 0 {
+                                            span { "{child_count} child run(s) — open via Execute Sub-workflow steps" }
+                                        }
+                                    }
+                                }
                                 if let Some(e) = detail_error {
                                     Alert {
                                         variant: AlertVariant::Destructive,
@@ -683,7 +737,11 @@ pub fn RunsPanel(
                                         }
                                     }
                                 }
-                                StepHistoryPager { run_id, logs }
+                                StepHistoryPager {
+                                    run_id,
+                                    logs,
+                                    on_open_child_run: open_child,
+                                }
                             }
                         }
                     }

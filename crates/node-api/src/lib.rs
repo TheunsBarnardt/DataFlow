@@ -41,6 +41,7 @@ pub struct PortDef {
 #[async_trait]
 pub trait RuntimeServices: Send + Sync {
     /// `wait_timeout` caps how long the parent blocks when `wait` is true (from executeWorkflow timeoutMs).
+    /// `parent_run_id` links the child run for nested drill-down in the Runs UI.
     async fn run_child_workflow(
         &self,
         workflow_id: &str,
@@ -48,6 +49,7 @@ pub trait RuntimeServices: Send + Sync {
         wait: bool,
         depth: u32,
         wait_timeout: Option<std::time::Duration>,
+        parent_run_id: Option<&str>,
     ) -> Result<Value, NodeError>;
 
     async fn call_mcp_tool(

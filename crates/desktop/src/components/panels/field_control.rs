@@ -4,6 +4,7 @@ use serde_json::Value;
 use super::condition_builder::{AssignmentsEditor, ConditionBuilder};
 use super::credentials_picker::{is_credential_field, CredentialsPicker};
 use super::expression_field::ExpressionField;
+use super::fixed_width_fields_editor::FixedWidthFieldsEditor;
 use super::form_fields_editor::FormFieldsEditor;
 use super::key_value_editor::KeyValueEditor;
 use super::switch_rules_editor::SwitchRulesEditor;
@@ -392,6 +393,16 @@ pub fn FieldControl(
     if field.kind == "formFields" {
         return rsx! {
             FormFieldsEditor {
+                value: value.clone(),
+                on_change,
+                id_prefix: Some(id.clone()),
+            }
+        };
+    }
+
+    if field.kind == "fixedWidthFields" {
+        return rsx! {
+            FixedWidthFieldsEditor {
                 value: value.clone(),
                 on_change,
                 id_prefix: Some(id.clone()),

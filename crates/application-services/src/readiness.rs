@@ -161,6 +161,7 @@ mod tests {
             nodes,
             edges: vec![],
             tags: None,
+            folder_id: None,
             time_saved_minutes: None,
             kind: None,
             api_project_id: None,

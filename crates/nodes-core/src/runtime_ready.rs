@@ -90,6 +90,7 @@ pub const RUNTIME_READY_TYPES: &[&str] = &[
     "convertToFile",
     "extractFromFile",
     "partitionFile",
+    "fixedCut",
     "readPdf",
     "moveBinaryData",
     "editImage",

@@ -7,6 +7,7 @@ mod conversations;
 mod expression_field;
 mod ndv_data_pane;
 mod field_control;
+mod fixed_width_fields_editor;
 mod form_fields_editor;
 mod json_schema_properties_editor;
 mod json_schema_sample;

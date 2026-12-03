@@ -54,6 +54,16 @@ pub fn router(app: AppState, cfg: crate::HttpConfig) -> Router {
         .route("/api/nodes", get(list_nodes))
         .route("/api/v1/workflows", get(list_workflows).post(create_workflow))
         .route("/api/workflows", get(list_workflows).post(create_workflow))
+        .route("/api/v1/folders", get(list_folders).post(create_folder))
+        .route("/api/folders", get(list_folders).post(create_folder))
+        .route(
+            "/api/v1/folders/{id}",
+            get(get_folder).put(update_folder).delete(delete_folder),
+        )
+        .route(
+            "/api/folders/{id}",
+            get(get_folder).put(update_folder).delete(delete_folder),
+        )
         .route(
             "/api/v1/workflows/{id}",
             get(get_workflow)
@@ -1645,6 +1655,137 @@ async fn list_workflows(State(state): State<HttpState>, user: AuthUser) -> Respo
     }
     match state.app.list_workflows().await {
         Ok(list) => Json(json!({ "workflows": list })).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+async fn list_folders(State(state): State<HttpState>, user: AuthUser) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.read").await {
+        return r;
+    }
+    match state.app.list_folders().await {
+        Ok(list) => Json(json!({ "folders": list })).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+async fn get_folder(
+    State(state): State<HttpState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.read").await {
+        return r;
+    }
+    match state.app.get_folder(&id).await {
+        Ok(Some(folder)) => Json(json!({ "folder": folder })).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+async fn create_folder(
+    State(state): State<HttpState>,
+    user: AuthUser,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.write").await {
+        return r;
+    }
+    let name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("New folder")
+        .trim()
+        .to_string();
+    let parent_id = body
+        .get("parentId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let sort_order = body
+        .get("sortOrder")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0) as i32;
+    let folder = botflow_workflow_model::FolderDoc {
+        id: None,
+        name: if name.is_empty() {
+            "New folder".into()
+        } else {
+            name
+        },
+        parent_id,
+        sort_order,
+        created_at: None,
+        updated_at: None,
+    };
+    match state.app.create_folder(folder).await {
+        Ok(folder) => (StatusCode::CREATED, Json(json!({ "folder": folder }))).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+async fn update_folder(
+    State(state): State<HttpState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.write").await {
+        return r;
+    }
+    let existing = match state.app.get_folder(&id).await {
+        Ok(Some(f)) => f,
+        Ok(None) => {
+            return (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response()
+        }
+        Err(e) => return error_response(e),
+    };
+    let name = body
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(existing.name);
+    let parent_id = if body.get("parentId").is_some() {
+        body.get("parentId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+    } else {
+        existing.parent_id
+    };
+    let sort_order = body
+        .get("sortOrder")
+        .and_then(|v| v.as_i64())
+        .map(|n| n as i32)
+        .unwrap_or(existing.sort_order);
+    let folder = botflow_workflow_model::FolderDoc {
+        id: Some(id.clone()),
+        name,
+        parent_id,
+        sort_order,
+        created_at: existing.created_at,
+        updated_at: None,
+    };
+    match state.app.update_folder(&id, folder).await {
+        Ok(Some(folder)) => Json(json!({ "folder": folder })).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+async fn delete_folder(
+    State(state): State<HttpState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.write").await {
+        return r;
+    }
+    match state.app.delete_folder(&id).await {
+        Ok(true) => Json(json!({ "ok": true })).into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
         Err(e) => error_response(e),
     }
 }
@@ -3695,6 +3836,7 @@ async fn create_api_endpoint(
         nodes: nodes.clone(),
         edges,
         tags: Some(vec![tag]),
+        folder_id: None,
         time_saved_minutes: None,
         kind: Some("apiEndpoint".into()),
         api_project_id: Some(id.clone()),

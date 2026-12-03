@@ -184,6 +184,9 @@ pub struct WorkflowDoc {
     pub edges: Vec<WorkflowEdge>,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
+    /// Nested folder membership (null / missing = root of Flows list).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
     /// Minutes saved per successful production run (ROI).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_saved_minutes: Option<f64>,
@@ -339,6 +342,29 @@ pub struct RunDoc {
     pub actor: Option<String>,
     #[serde(default)]
     pub time_saved_minutes: Option<f64>,
+    /// Parent run that started this run via Execute Sub-workflow (null = top-level).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run_id: Option<String>,
+    /// Child runs spawned from this run (Execute Sub-workflow).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub child_run_ids: Vec<String>,
+}
+
+/// Nested folder in the Flows list (n8n-style project folders).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderDoc {
+    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default)]
+    pub created_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 impl RunDoc {
@@ -396,6 +422,8 @@ impl RunDoc {
             "timeSavedMinutes": self.time_saved_minutes,
             "traceId": self.trace_id,
             "workflowVersion": self.workflow_version,
+            "parentRunId": self.parent_run_id,
+            "childRunIds": self.child_run_ids,
         })
     }
 }

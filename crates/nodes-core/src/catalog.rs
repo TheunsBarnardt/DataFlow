@@ -88,6 +88,7 @@ pub const ALL_NODE_SPECS: &[NodeSpec] = &[
     NodeSpec { type_name: "convertToFile", display_name: "Convert to File", category: "files", is_trigger: false },
     NodeSpec { type_name: "extractFromFile", display_name: "Extract from File", category: "files", is_trigger: false },
     NodeSpec { type_name: "partitionFile", display_name: "Partition File", category: "files", is_trigger: false },
+    NodeSpec { type_name: "fixedCut", display_name: "Fixed Width", category: "files", is_trigger: false },
     NodeSpec { type_name: "readPdf", display_name: "Read PDF", category: "files", is_trigger: false },
     NodeSpec { type_name: "moveBinaryData", display_name: "Move Binary Data", category: "files", is_trigger: false },
     NodeSpec { type_name: "editImage", display_name: "Edit Image", category: "files", is_trigger: false },

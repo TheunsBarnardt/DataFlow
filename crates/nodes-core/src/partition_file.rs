@@ -1,11 +1,15 @@
 //! Stream a large text/NDJSON file into per-key partition files on disk.
 //! Emits one small summary item per partition — never millions of canvas rows.
+//!
+//! Fixed-width mode uses a standard field layout + keyField(s) — no product-specific
+//! formats. Put the vendor layout in node parameters (or a variable), not in the engine.
 
+use crate::fixed_width::{cut_line, key_from_cut, parse_layout, FixedField};
 use async_trait::async_trait;
 use botflow_node_api::{
     ExecutionContext, NodeError, NodeExecutor, NodeMetadata, NodeRegistry, NodeResult, PortDef,
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -67,61 +71,23 @@ fn path_from_ctx(ctx: &ExecutionContext) -> Result<String, NodeError> {
     ))
 }
 
-fn eod_record_type(line: &str) -> Option<String> {
-    let raw = line.trim_end_matches(['\r', '\n']);
-    if raw.len() < 12 {
-        return None;
+fn parse_key_fields(params: &Value) -> Vec<String> {
+    if let Some(arr) = params.get("keyFields").and_then(|v| v.as_array()) {
+        return arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .filter(|s| !s.is_empty())
+            .collect();
     }
-    Some(raw[10..12].to_string())
-}
-
-fn eod_structure_key(line: &str) -> Option<String> {
-    let raw = line.trim_end_matches(['\r', '\n']);
-    if raw.len() < 15 {
-        return eod_record_type(raw);
+    if let Some(s) = param_str(params, "keyField").or_else(|| param_str(params, "groupBy")) {
+        // Allow "recordType+subType" or "a,b"
+        return s
+            .split(|c| c == '+' || c == ',' || c == '|')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
     }
-    // recordType (10..12) + subType (13..15) — matches existing EOD sample tooling.
-    Some(format!("{}{}", &raw[10..12], &raw[13..15]))
-}
-
-fn eod_parse_line(line: &str) -> Option<Value> {
-    let raw = line.trim_end_matches(['\r', '\n']);
-    if raw.len() < 12 {
-        return None;
-    }
-    let record_type = raw[10..12].to_string();
-    let sub_type = if raw.len() >= 15 {
-        raw[13..15].to_string()
-    } else {
-        String::new()
-    };
-    let structure_key = if sub_type.is_empty() {
-        record_type.clone()
-    } else {
-        format!("{record_type}{sub_type}")
-    };
-    let sector_code = raw.get(0..8).unwrap_or("").trim().to_string();
-    let instrument_alpha = raw.get(8..10).unwrap_or("").trim().to_string();
-    let continuation = raw.get(15..17).unwrap_or("").to_string();
-    let run_date = raw.get(17..25).unwrap_or("").to_string();
-    let board = raw.get(25..29).unwrap_or("").trim().to_string();
-    let market = raw.get(29..33).unwrap_or("").trim().to_string();
-    let exchange = raw.get(33..37).unwrap_or("").trim().to_string();
-    let payload = raw.get(37..).unwrap_or("").to_string();
-    Some(json!({
-        "recordType": record_type,
-        "subType": sub_type,
-        "structureKey": structure_key,
-        "sectorCode": sector_code,
-        "instrumentAlpha": instrument_alpha,
-        "continuationSequence": continuation,
-        "runDate": run_date,
-        "board": board,
-        "market": market,
-        "exchange": exchange,
-        "payload": payload,
-        "lineLength": raw.len(),
-    }))
+    Vec::new()
 }
 
 fn safe_file_stem(key: &str) -> String {
@@ -136,6 +102,13 @@ fn safe_file_stem(key: &str) -> String {
         .collect()
 }
 
+fn keep_raw(params: &Value) -> bool {
+    params
+        .get("keepRaw")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+}
+
 pub struct PartitionFileNode;
 
 #[async_trait]
@@ -147,9 +120,39 @@ impl NodeExecutor for PartitionFileNode {
     async fn execute(&self, ctx: ExecutionContext) -> Result<NodeResult, NodeError> {
         let source = path_from_ctx(&ctx)?;
         let source_path = resolve(&source)?;
-        let format = param_str(&ctx.node.parameters, "format").unwrap_or("eodFixedWidth");
-        let group_by = param_str(&ctx.node.parameters, "groupBy").unwrap_or("recordType");
-        let json_field = param_str(&ctx.node.parameters, "field").unwrap_or("recordType");
+        let format = match param_str(&ctx.node.parameters, "format").unwrap_or("fixedWidth") {
+            // legacy label only — still requires an explicit fields layout
+            "eodFixedWidth" => "fixedWidth",
+            other => other,
+        };
+        let mut key_fields = parse_key_fields(&ctx.node.parameters);
+        // ndjson: fall back to `field` when keyField not set
+        if key_fields.is_empty() {
+            if let Some(f) = param_str(&ctx.node.parameters, "field") {
+                key_fields = vec![f.to_string()];
+            }
+        }
+        let keep_raw = keep_raw(&ctx.node.parameters);
+        let emit_key_as = param_str(&ctx.node.parameters, "emitKeyAs").map(|s| s.to_string());
+
+        let layout: Vec<FixedField> = if format == "ndjson" || format == "jsonl" {
+            Vec::new()
+        } else {
+            let raw = ctx.node.parameters.get("fields").ok_or_else(|| {
+                NodeError::Config(
+                    "partitionFile fixedWidth requires fields layout [{name,start,length|from,to,type?,decimals?}]"
+                        .into(),
+                )
+            })?;
+            parse_layout(raw)?
+        };
+
+        if key_fields.is_empty() {
+            return Err(NodeError::Config(
+                "partitionFile requires keyField / keyFields (or field for ndjson)".into(),
+            ));
+        }
+
         let output_dir = param_str(&ctx.node.parameters, "outputDir")
             .map(|s| s.to_string())
             .unwrap_or_else(|| {
@@ -189,16 +192,17 @@ impl NodeExecutor for PartitionFileNode {
         let source_clone = source_path.clone();
         let out_dir_clone = out_dir.clone();
         let format = format.to_string();
-        let group_by = group_by.to_string();
-        let json_field = json_field.to_string();
+        let key_fields_owned = key_fields;
 
         let result = tokio::task::spawn_blocking(move || {
             partition_blocking(
                 &source_clone,
                 &out_dir_clone,
                 &format,
-                &group_by,
-                &json_field,
+                &key_fields_owned,
+                &layout,
+                keep_raw,
+                emit_key_as.as_deref(),
                 &type_to_group,
             )
         })
@@ -209,12 +213,36 @@ impl NodeExecutor for PartitionFileNode {
     }
 }
 
+fn value_key_from_item(v: &Value, key_fields: &[&str]) -> String {
+    if key_fields.is_empty() {
+        return "unknown".into();
+    }
+    let parts: Vec<String> = key_fields
+        .iter()
+        .map(|name| match v.get(*name) {
+            Some(Value::String(s)) => s.trim().to_string(),
+            Some(Value::Number(n)) => n.to_string(),
+            Some(Value::Bool(b)) => b.to_string(),
+            Some(other) => other.to_string(),
+            None => String::new(),
+        })
+        .collect();
+    let joined = parts.concat();
+    if joined.is_empty() {
+        "unknown".into()
+    } else {
+        joined
+    }
+}
+
 fn partition_blocking(
     source_path: &Path,
     out_dir: &Path,
     format: &str,
-    group_by: &str,
-    json_field: &str,
+    key_fields: &[String],
+    layout: &[FixedField],
+    keep_raw: bool,
+    emit_key_as: Option<&str>,
     type_to_group: &HashMap<String, String>,
 ) -> Result<Vec<Value>, NodeError> {
     let file = std::fs::File::open(source_path).map_err(|e| NodeError::msg(e.to_string()))?;
@@ -224,6 +252,7 @@ fn partition_blocking(
     let mut total_lines: u64 = 0;
     let mut total_records: u64 = 0;
     let mut skipped: u64 = 0;
+    let key_refs: Vec<&str> = key_fields.iter().map(|s| s.as_str()).collect();
 
     for line_res in reader.lines() {
         let line = line_res.map_err(|e| NodeError::msg(e.to_string()))?;
@@ -235,18 +264,19 @@ fn partition_blocking(
 
         let (partition_key, record_json) = match format {
             "ndjson" | "jsonl" => {
-                let v: Value = match serde_json::from_str(&line) {
+                let mut v: Value = match serde_json::from_str(&line) {
                     Ok(v) => v,
                     Err(_) => {
                         skipped += 1;
                         continue;
                     }
                 };
-                let key = v
-                    .get(json_field)
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("unknown")
-                    .to_string();
+                let key = value_key_from_item(&v, &key_refs);
+                if let Some(alias) = emit_key_as {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert(alias.into(), json!(key));
+                    }
+                }
                 let key = if let Some(g) = type_to_group.get(&key) {
                     g.clone()
                 } else {
@@ -255,27 +285,32 @@ fn partition_blocking(
                 (key, v)
             }
             _ => {
-                // eodFixedWidth
-                let Some(rec) = eod_parse_line(&line) else {
-                    skipped += 1;
-                    continue;
-                };
-                let record_type = eod_record_type(&line).unwrap_or_else(|| "UNK".into());
-                let key = if !type_to_group.is_empty() {
-                    // Named groups always key off recordType (DE→de, VO→tops, …).
-                    match type_to_group.get(&record_type) {
+                let cut = cut_line(&line, layout, false);
+                let key = key_from_cut(&cut, &key_refs);
+                let mapped = if !type_to_group.is_empty() {
+                    match type_to_group.get(&key) {
                         Some(g) => g.clone(),
                         None => {
                             skipped += 1;
                             continue;
                         }
                     }
-                } else if group_by == "structureKey" {
-                    eod_structure_key(&line).unwrap_or(record_type)
                 } else {
-                    record_type
+                    key.clone()
                 };
-                (key, rec)
+
+                let mut obj = Map::new();
+                if keep_raw {
+                    obj.insert("raw".into(), json!(line));
+                    obj.insert("lineLength".into(), json!(line.len()));
+                }
+                for (k, v) in cut {
+                    obj.insert(k, v);
+                }
+                if let Some(alias) = emit_key_as {
+                    obj.insert(alias.into(), json!(key));
+                }
+                (mapped, Value::Object(obj))
             }
         };
 
@@ -287,7 +322,8 @@ fn partition_blocking(
             writers.insert(partition_key.clone(), (path, f, 0));
         }
         let entry = writers.get_mut(&partition_key).expect("just inserted");
-        let line_out = serde_json::to_string(&record_json).map_err(|e| NodeError::msg(e.to_string()))?;
+        let line_out =
+            serde_json::to_string(&record_json).map_err(|e| NodeError::msg(e.to_string()))?;
         writeln!(entry.1, "{line_out}").map_err(|e| NodeError::msg(e.to_string()))?;
         entry.2 += 1;
     }
@@ -323,7 +359,6 @@ fn partition_blocking(
             .cmp(b.get("key").and_then(|v| v.as_str()).unwrap_or(""))
     });
 
-    // Attach totals on every item so children can show progress without a fan-in.
     let source = source_path.to_string_lossy().replace('\\', "/");
     let dest = out_dir.to_string_lossy().replace('\\', "/");
     for item in &mut out {

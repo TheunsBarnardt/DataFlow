@@ -71,6 +71,8 @@ pub fn WorkflowEditor(
     #[props(default)] doc_edges: Signal<Vec<serde_json::Value>>,
     #[props(default)] on_toast: Option<EventHandler<String>>,
     #[props(default)] on_open_workflow: Option<EventHandler<String>>,
+    /// Open a nested child run: (workflowId, runId).
+    #[props(default)] on_open_child_run: Option<EventHandler<(String, String)>>,
 ) -> Element {
     let mut tab = use_signal(|| EditorTab::Editor);
     let mut saving = use_signal(|| false);
@@ -721,6 +723,21 @@ pub fn WorkflowEditor(
                         RunsPanel {
                             refresh_key,
                             workflow_id: Some(wf_id_runs.clone()),
+                            on_select_run: {
+                                let mut logs_sig = run_logs;
+                                EventHandler::new(move |run: Option<serde_json::Value>| {
+                                    if let Some(run) = run {
+                                        if let Some(logs) = run
+                                            .get("logs")
+                                            .and_then(|l| l.as_array())
+                                            .cloned()
+                                        {
+                                            logs_sig.set(logs);
+                                        }
+                                    }
+                                })
+                            },
+                            on_open_child_run: on_open_child_run.clone(),
                         }
                     }
                 } else if tab() == EditorTab::Insights {

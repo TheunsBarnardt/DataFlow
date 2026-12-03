@@ -62,6 +62,8 @@ impl RunHandle {
             trigger: Some("manual".into()),
             actor: None,
             time_saved_minutes: None,
+            parent_run_id: None,
+            child_run_ids: Vec::new(),
             trace_id,
             started_at: Utc::now(),
             finished_at: None,

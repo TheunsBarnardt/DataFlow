@@ -23,6 +23,7 @@ impl RuntimeServices for AppRuntimeServices {
         wait: bool,
         depth: u32,
         wait_timeout: Option<Duration>,
+        parent_run_id: Option<&str>,
     ) -> Result<Value, NodeError> {
         let max = self.max_subworkflow_depth();
         if depth >= max {
@@ -34,20 +35,25 @@ impl RuntimeServices for AppRuntimeServices {
         // nodes share one completion model (active_runs + DB), then optionally wait.
         let run = self
             .app
-            .run_workflow_at_depth(workflow_id, input, depth + 1)
+            .run_workflow_at_depth_linked(workflow_id, input, depth + 1, parent_run_id)
             .await
             .map_err(|e| NodeError::msg(e.to_string()))?;
+        let child_id = run
+            .id
+            .clone()
+            .ok_or_else(|| NodeError::msg("child run missing id"))?;
+        if let Some(parent) = parent_run_id.filter(|s| !s.is_empty()) {
+            let _ = self.app.append_child_run_id(parent, &child_id).await;
+        }
         if !wait {
             return Ok(json!({
-                "runId": run.id,
+                "runId": child_id,
+                "workflowId": workflow_id,
                 "status": "queued",
                 "note": "child workflow started without waiting",
             }));
         }
-        let run_id = run
-            .id
-            .clone()
-            .ok_or_else(|| NodeError::msg("child run missing id"))?;
+        let run_id = child_id;
         // Prefer executeWorkflow.timeoutMs; default 120s; never below 30s.
         let wait_for = wait_timeout
             .unwrap_or(Duration::from_secs(120))
@@ -67,6 +73,7 @@ impl RuntimeServices for AppRuntimeServices {
                     } else {
                         Some(json!({
                             "runId": guard.id,
+                            "workflowId": workflow_id,
                             "status": guard.status,
                             "output": guard.output,
                             "error": guard.error,
@@ -80,6 +87,7 @@ impl RuntimeServices for AppRuntimeServices {
                 if doc.finished_at.is_some() {
                     return Ok(json!({
                         "runId": doc.id,
+                        "workflowId": workflow_id,
                         "status": doc.status,
                         "output": doc.output,
                         "error": doc.error,

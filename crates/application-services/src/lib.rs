@@ -92,6 +92,8 @@ fn lean_run_snapshot(run: &RunDoc) -> RunDoc {
         finished_at: run.finished_at,
         actor: run.actor.clone(),
         time_saved_minutes: run.time_saved_minutes,
+        parent_run_id: run.parent_run_id.clone(),
+        child_run_ids: run.child_run_ids.clone(),
     }
 }
 
@@ -135,6 +137,56 @@ impl AppState {
 
     pub async fn list_workflows(&self) -> Result<Vec<WorkflowDoc>> {
         storage::list_workflows(&self.db).await
+    }
+
+    pub async fn list_folders(&self) -> Result<Vec<botflow_workflow_model::FolderDoc>> {
+        storage::list_folders(&self.db).await
+    }
+
+    pub async fn get_folder(
+        &self,
+        id: &str,
+    ) -> Result<Option<botflow_workflow_model::FolderDoc>> {
+        storage::get_folder(&self.db, id).await
+    }
+
+    pub async fn create_folder(
+        &self,
+        folder: botflow_workflow_model::FolderDoc,
+    ) -> Result<botflow_workflow_model::FolderDoc> {
+        storage::insert_folder(&self.db, folder).await
+    }
+
+    pub async fn update_folder(
+        &self,
+        id: &str,
+        folder: botflow_workflow_model::FolderDoc,
+    ) -> Result<Option<botflow_workflow_model::FolderDoc>> {
+        // Prevent cycles: parent cannot be self or a descendant.
+        if folder.parent_id.as_deref() == Some(id) {
+            return Err(anyhow!("folder cannot be its own parent"));
+        }
+        if let Some(pid) = folder.parent_id.as_deref() {
+            let mut walk = Some(pid.to_string());
+            let mut guard = 0;
+            while let Some(cur) = walk {
+                if cur == id {
+                    return Err(anyhow!("folder parent would create a cycle"));
+                }
+                walk = storage::get_folder(&self.db, &cur)
+                    .await?
+                    .and_then(|f| f.parent_id);
+                guard += 1;
+                if guard > 64 {
+                    break;
+                }
+            }
+        }
+        storage::update_folder(&self.db, id, folder).await
+    }
+
+    pub async fn delete_folder(&self, id: &str) -> Result<bool> {
+        storage::delete_folder(&self.db, id).await
     }
 
     pub async fn get_workflow(&self, id: &str) -> Result<Option<WorkflowDoc>> {
@@ -559,6 +611,7 @@ impl AppState {
             nodes,
             edges,
             tags: Some(vec![tag]),
+            folder_id: None,
             time_saved_minutes: None,
             kind: Some("apiEndpoint".into()),
             api_project_id: Some(api_project_id.to_string()),
@@ -802,6 +855,31 @@ impl AppState {
         self.run_workflow_at_depth(id, input, 0).await
     }
 
+    pub async fn append_child_run_id(&self, parent_run_id: &str, child_run_id: &str) -> Result<()> {
+        // Update in-memory parent first (active run), then Mongo.
+        {
+            let guard = self.active_runs.read().await;
+            if let Some(h) = guard.get(parent_run_id) {
+                let mut run = h.run.lock().await;
+                if !run.child_run_ids.iter().any(|id| id == child_run_id) {
+                    run.child_run_ids.push(child_run_id.to_string());
+                }
+            }
+        }
+        storage::append_run_child_id(&self.db, parent_run_id, child_run_id).await
+    }
+
+    pub async fn run_workflow_at_depth_linked(
+        &self,
+        id: &str,
+        input: Value,
+        subworkflow_depth: u32,
+        parent_run_id: Option<&str>,
+    ) -> Result<RunDoc> {
+        self.run_workflow_at_depth_inner(id, input, subworkflow_depth, parent_run_id)
+            .await
+    }
+
     /// Enqueue a workflow run on RabbitMQ when configured; otherwise run in-process.
     pub async fn enqueue_or_run_workflow(&self, id: &str, input: Value) -> Result<Value> {
         if let Some(mq) = &self.mq {
@@ -830,6 +908,17 @@ impl AppState {
         id: &str,
         input: Value,
         subworkflow_depth: u32,
+    ) -> Result<RunDoc> {
+        self.run_workflow_at_depth_inner(id, input, subworkflow_depth, None)
+            .await
+    }
+
+    async fn run_workflow_at_depth_inner(
+        &self,
+        id: &str,
+        input: Value,
+        subworkflow_depth: u32,
+        parent_run_id: Option<&str>,
     ) -> Result<RunDoc> {
         // Nested runs take a slot until they finish so 7-way parallel waits cannot
         // saturate Mongo/locks and freeze the studio HTTP API.
@@ -862,6 +951,12 @@ impl AppState {
             )
             .await
             .map_err(|e| anyhow!(e))?;
+        {
+            let mut guard = handle.run.lock().await;
+            if let Some(pid) = parent_run_id.filter(|s| !s.is_empty()) {
+                guard.parent_run_id = Some(pid.to_string());
+            }
+        }
         let mut run = handle.run.lock().await.clone();
         run = storage::insert_run(&self.db, run).await?;
         {

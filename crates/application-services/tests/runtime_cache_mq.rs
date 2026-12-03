@@ -34,6 +34,7 @@ async fn workflow_cache_hit_and_invalidate() {
         }],
         edges: vec![],
         tags: None,
+        folder_id: None,
         time_saved_minutes: None,
         kind: None,
         api_project_id: None,

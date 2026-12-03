@@ -302,6 +302,11 @@ impl NodeExecutor for ExecuteWorkflowNode {
         } else {
             json!(ctx.input_items.clone())
         };
+        let parent_run_id = if ctx.run_id.is_empty() {
+            None
+        } else {
+            Some(ctx.run_id.as_str())
+        };
         let result = services
             .run_child_workflow(
                 &id,
@@ -309,6 +314,7 @@ impl NodeExecutor for ExecuteWorkflowNode {
                 wait,
                 ctx.subworkflow_depth,
                 Some(ctx.timeout),
+                parent_run_id,
             )
             .await?;
         // Surface a stable UI status so the canvas/NDV show completed vs Succeeded.
@@ -317,6 +323,10 @@ impl NodeExecutor for ExecuteWorkflowNode {
             if status.as_str() == Some("Succeeded") {
                 result["status"] = json!("completed");
             }
+        }
+        // Always expose workflowId for nested run drill-down.
+        if result.get("workflowId").is_none() {
+            result["workflowId"] = json!(id);
         }
         Ok(NodeResult::single(vec![result]))
     }

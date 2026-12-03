@@ -904,5 +904,5 @@ pub fn register(registry: &mut NodeRegistry) {
     registry.register(Arc::new(EditImageNode));
     registry.register(Arc::new(IcalendarNode));
     crate::partition_file::register(registry);
-    let _ = Path::new(".");
+    crate::fixed_cut::register(registry);
 }
