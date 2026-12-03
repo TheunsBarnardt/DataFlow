@@ -384,7 +384,7 @@ pub fn new_catalog_node(
     } else if item_type == "stickyNote" {
         parameters = serde_json::json!({
             "content": "Sticky note",
-            "color": "#fef3c7",
+            "color": "#7A5533",
         });
     }
     let raw = serde_json::json!({

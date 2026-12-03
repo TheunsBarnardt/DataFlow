@@ -344,20 +344,40 @@ pub struct RunDoc {
 impl RunDoc {
     /// JSON shape expected by the React UI (`logs` + `completed` status).
     pub fn to_ui_json(&self) -> Value {
+        self.to_ui_json_with_payloads(true)
+    }
+
+    /// List/card JSON without step I/O or run input/output (fast Executions list).
+    pub fn to_ui_json_summary(&self) -> Value {
+        self.to_ui_json_with_payloads(false)
+    }
+
+    fn to_ui_json_with_payloads(&self, include_payloads: bool) -> Value {
         let logs: Vec<Value> = self
             .node_states
             .iter()
             .map(|n| {
-                serde_json::json!({
-                    "nodeId": n.node_id,
-                    "nodeName": n.node_name.clone().unwrap_or_else(|| n.node_id.clone()),
-                    "status": n.status,
-                    "startedAt": n.started_at,
-                    "finishedAt": n.finished_at,
-                    "input": n.input,
-                    "output": n.output,
-                    "error": n.error,
-                })
+                if include_payloads {
+                    serde_json::json!({
+                        "nodeId": n.node_id,
+                        "nodeName": n.node_name.clone().unwrap_or_else(|| n.node_id.clone()),
+                        "status": n.status,
+                        "startedAt": n.started_at,
+                        "finishedAt": n.finished_at,
+                        "input": n.input,
+                        "output": n.output,
+                        "error": n.error,
+                    })
+                } else {
+                    serde_json::json!({
+                        "nodeId": n.node_id,
+                        "nodeName": n.node_name.clone().unwrap_or_else(|| n.node_id.clone()),
+                        "status": n.status,
+                        "startedAt": n.started_at,
+                        "finishedAt": n.finished_at,
+                        "error": n.error,
+                    })
+                }
             })
             .collect();
         serde_json::json!({
@@ -368,8 +388,8 @@ impl RunDoc {
             "trigger": self.trigger.clone().unwrap_or_else(|| "manual".into()),
             "startedAt": self.started_at,
             "finishedAt": self.finished_at,
-            "input": self.input,
-            "output": self.output,
+            "input": if include_payloads { self.input.clone() } else { Value::Null },
+            "output": if include_payloads { self.output.clone() } else { None::<Value> },
             "error": self.error,
             "logs": logs,
             "actor": self.actor,

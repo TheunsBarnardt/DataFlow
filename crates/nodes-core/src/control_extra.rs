@@ -29,7 +29,7 @@ impl NodeExecutor for SwitchNode {
         meta(
             "switch",
             "Switch",
-            "Route items to different branches by matching rules",
+            "Route each item to a case branch (like switch/case)",
             vec![
                 PortDef {
                     id: "0".into(),
@@ -47,12 +47,28 @@ impl NodeExecutor for SwitchNode {
         )
     }
     async fn execute(&self, ctx: ExecutionContext) -> Result<NodeResult, NodeError> {
+        use botflow_node_api::NodeOutput;
+        use std::collections::BTreeMap;
+
+        let mode = ctx
+            .node
+            .parameters
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("rules");
         let field = ctx
             .node
             .parameters
             .get("field")
             .and_then(|v| v.as_str())
-            .unwrap_or("");
+            .unwrap_or("key");
+        let fallback = ctx
+            .node
+            .parameters
+            .get("fallbackOutput")
+            .and_then(|v| v.as_str())
+            .unwrap_or("default")
+            .to_string();
         let rules = ctx
             .node
             .parameters
@@ -60,21 +76,79 @@ impl NodeExecutor for SwitchNode {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        let mut handle = "default".to_string();
-        let item = ctx.input_items.first().cloned().unwrap_or(json!({}));
-        let val = if field.is_empty() {
-            item.clone()
+        let cases = ctx
+            .node
+            .parameters
+            .get("cases")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        // value → output handle
+        let mut matchers: Vec<(serde_json::Value, String)> = Vec::new();
+        if mode == "value" || (!cases.is_empty() && rules.is_empty()) {
+            for c in &cases {
+                let handle = c
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| c.to_string());
+                matchers.push((c.clone(), handle));
+            }
         } else {
-            item.get(field).cloned().unwrap_or(serde_json::Value::Null)
-        };
-        for (i, rule) in rules.iter().enumerate() {
-            let expected = rule.get("value").cloned().unwrap_or(serde_json::Value::Null);
-            if val == expected {
-                handle = i.to_string();
-                break;
+            for (i, rule) in rules.iter().enumerate() {
+                let expected = rule
+                    .get("value")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                let handle = rule
+                    .get("outputKey")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| i.to_string());
+                matchers.push((expected, handle));
             }
         }
-        Ok(NodeResult::branched(&handle, ctx.input_items))
+
+        let mut buckets: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+        // Ensure every configured case exists (even if empty) so downstream edges unlock.
+        for (_, handle) in &matchers {
+            buckets.entry(handle.clone()).or_default();
+        }
+        buckets.entry(fallback.clone()).or_default();
+
+        let items = if ctx.input_items.is_empty() {
+            vec![json!({})]
+        } else {
+            ctx.input_items.clone()
+        };
+
+        for item in items {
+            let val = if field.is_empty() {
+                item.clone()
+            } else {
+                item.get(field)
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null)
+            };
+            let mut routed = fallback.clone();
+            for (expected, handle) in &matchers {
+                if &val == expected {
+                    routed = handle.clone();
+                    break;
+                }
+            }
+            buckets.entry(routed).or_default().push(item);
+        }
+
+        let outputs: Vec<NodeOutput> = buckets
+            .into_iter()
+            .map(|(handle, items)| NodeOutput {
+                items,
+                paired_item: None,
+                output_handle: Some(handle),
+            })
+            .collect();
+        Ok(NodeResult { outputs })
     }
 }
 
@@ -229,8 +303,21 @@ impl NodeExecutor for ExecuteWorkflowNode {
             json!(ctx.input_items.clone())
         };
         let result = services
-            .run_child_workflow(&id, input, wait, ctx.subworkflow_depth)
+            .run_child_workflow(
+                &id,
+                input,
+                wait,
+                ctx.subworkflow_depth,
+                Some(ctx.timeout),
+            )
             .await?;
+        // Surface a stable UI status so the canvas/NDV show completed vs Succeeded.
+        let mut result = result;
+        if let Some(status) = result.get("status").cloned() {
+            if status.as_str() == Some("Succeeded") {
+                result["status"] = json!("completed");
+            }
+        }
         Ok(NodeResult::single(vec![result]))
     }
 }

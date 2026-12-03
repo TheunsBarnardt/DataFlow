@@ -189,6 +189,7 @@ async fn build_state(boot: &BootConfig) -> Result<(AppState, HttpConfig, usize)>
             .collect(),
         jwt: JwtAuth::new(&boot.jwt_secret, 24),
         auth_disabled: boot.auth_disabled,
+        security_headers: botflow_http_server::SecurityHeadersConfig::from_env(),
     };
     Ok((state, cfg, node_count))
 }

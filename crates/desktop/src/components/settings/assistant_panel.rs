@@ -54,8 +54,8 @@ fn providers() -> [ProviderInfo; 7] {
             title: "Cursor",
             badge: "CLI",
             summary: "Uses your Cursor subscription via the local Agent CLI (`agent`).",
-            howto: "Install the Cursor Agent CLI, run `agent login` (or Sign in below), then pick a model.",
-            reality: "Otto1890 Flow spawns `agent` in ask/print mode. Usage draws from your Cursor plan — no OpenRouter key.",
+            howto: "1) Install Agent CLI  2) In a terminal run `agent login` (browser sign-in)  3) Confirm with `agent status`  4) Refresh status here, Load models, Test connection.",
+            reality: "Everyday auth is `agent login` on this machine — preferred over a CI API key. Otto1890 Flow then spawns `agent` in ask/print mode against your Cursor plan.",
             needs_key: false,
         },
         ProviderInfo {
@@ -442,6 +442,16 @@ pub fn AssistantPanel() -> Element {
 
                             if is_cli_provider(&f.provider) {
                                 div { class: "space-y-3 rounded-lg border border-dashed bg-muted/20 p-3",
+                                    if f.provider == "cursor" {
+                                        div { class: "space-y-1 rounded-md bg-background/60 px-3 py-2 text-xs text-muted-foreground",
+                                            p { class: "font-medium text-foreground", "Setup (everyday)" }
+                                            p { "1. Install CLI if needed (Windows: irm 'https://cursor.com/install?win32=true' | iex)." }
+                                            p { "2. In PowerShell run: agent login — complete browser sign-in." }
+                                            p { "3. Confirm: agent status (should not say Not logged in)." }
+                                            p { "4. Click Refresh status → Load models → Test connection." }
+                                            p { class: "pt-1", "Prefer terminal `agent login` for everyday use. CI API key is optional (Advanced below)." }
+                                        }
+                                    }
                                     div { class: "flex flex-wrap items-center justify-between gap-2",
                                         p { class: "text-sm font-medium", "CLI status" }
                                         div { class: "flex flex-wrap gap-2",
@@ -495,7 +505,7 @@ pub fn AssistantPanel() -> Element {
                                                         );
                                                     });
                                                 },
-                                                "Sign in"
+                                                if f.provider == "cursor" { "Sign in (agent login)" } else { "Sign in" }
                                             }
                                         }
                                     }
@@ -619,7 +629,7 @@ pub fn AssistantPanel() -> Element {
                                                 },
                                             }
                                             p { class: "text-xs text-muted-foreground",
-                                                "Prefer Sign in for everyday use. A saved token is only needed for automation."
+                                                "Everyday: run `agent login` (or Sign in above). Save a CURSOR_API_KEY only for CI / headless."
                                             }
                                         }
                                     }
@@ -815,7 +825,9 @@ pub fn AssistantPanel() -> Element {
                                         }
                                     }
                                     p { class: "text-xs text-muted-foreground",
-                                        if is_cli_provider(&f.provider) {
+                                        if f.provider == "cursor" {
+                                            "After `agent login` + `agent status` OK, Refresh status, then Load models. Choosing a model saves it to Assistant setup."
+                                        } else if is_cli_provider(&f.provider) {
                                             "Sign in to the CLI, then Load models. Choosing a model saves it to Assistant setup."
                                         } else {
                                             "Paste your key, then Load models. Choosing a model saves it to Assistant setup. Use Save for the API key / endpoint."

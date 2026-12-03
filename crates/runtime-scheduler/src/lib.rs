@@ -289,7 +289,14 @@ async fn run_graph(
                 .clone();
             let executor = registry.resolve_for_node(&node)?;
             let cancel_n = cancel.clone();
-            let timeout = Duration::from_millis(limits.default_node_timeout_ms);
+            // Prefer per-node timeoutMs (e.g. executeWorkflow waiting on children).
+            let timeout_ms = node
+                .parameters
+                .get("timeoutMs")
+                .and_then(|v| v.as_u64())
+                .filter(|ms| *ms > 0)
+                .unwrap_or(limits.default_node_timeout_ms);
+            let timeout = Duration::from_millis(timeout_ms);
             let incoming = gather_inputs(&workflow, &node_id, &outputs, &input);
             let run_id = run_meta.0.clone();
             let wid = run_meta.1.clone();
@@ -493,7 +500,13 @@ fn gather_inputs(
     }
     let mut items = Vec::new();
     for e in parents {
-        items.extend(outputs.get_items(&e.source));
+        // Prefer the edge's source handle so Switch/If branches only pass their items.
+        if let Some(h) = e.source_handle.as_deref().filter(|h| !h.is_empty() && *h != "main")
+        {
+            items.extend(outputs.get_handle_items(&e.source, h));
+        } else {
+            items.extend(outputs.get_items(&e.source));
+        }
     }
     if items.is_empty() {
         vec![json!({})]

@@ -76,6 +76,10 @@ fn client_timeout(path: &str) -> std::time::Duration {
         std::time::Duration::from_secs(300)
     } else if path.contains("/export/csharp") {
         std::time::Duration::from_secs(120)
+    } else if path.contains("/api/runs/") || path.contains("/api/v1/runs/") {
+        // Parallel Execute Sub-workflow waits can keep the engine busy; canvas
+        // overlay polls must outlive a busy scheduler tick.
+        std::time::Duration::from_secs(60)
     } else {
         std::time::Duration::from_secs(15)
     }

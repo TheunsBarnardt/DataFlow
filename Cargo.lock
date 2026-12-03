@@ -536,6 +536,7 @@ dependencies = [
  "matchit",
  "memchr",
  "mime",
+ "multer",
  "percent-encoding",
  "pin-project-lite",
  "serde_core",
@@ -735,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-app"
-version = "1.0.31"
+version = "1.0.32"
 dependencies = [
  "anyhow",
  "botflow-application-services",
@@ -754,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-application-services"
-version = "1.0.31"
+version = "1.0.32"
 dependencies = [
  "anyhow",
  "async-reactor-trait",
@@ -791,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-desktop"
-version = "1.0.31"
+version = "1.0.32"
 dependencies = [
  "anyhow",
  "arboard",
@@ -805,6 +806,7 @@ dependencies = [
  "dioxus",
  "dioxus-flow",
  "reqwest",
+ "rfd",
  "serde",
  "serde_json",
  "tokio",
@@ -816,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-events"
-version = "1.0.31"
+version = "1.0.32"
 dependencies = [
  "botflow-workflow-model",
  "chrono",
@@ -829,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-http-server"
-version = "1.0.31"
+version = "1.0.32"
 dependencies = [
  "anyhow",
  "axum",
@@ -855,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-integrations"
-version = "1.0.31"
+version = "1.0.32"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -877,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-node-api"
-version = "1.0.31"
+version = "1.0.32"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -892,7 +894,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-nodes-core"
-version = "1.0.31"
+version = "1.0.32"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -924,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-runtime-core"
-version = "1.0.31"
+version = "1.0.32"
 dependencies = [
  "botflow-events",
  "botflow-node-api",
@@ -939,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-runtime-scheduler"
-version = "1.0.31"
+version = "1.0.32"
 dependencies = [
  "anyhow",
  "botflow-events",
@@ -959,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-security"
-version = "1.0.31"
+version = "1.0.32"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -978,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-storage"
-version = "1.0.31"
+version = "1.0.32"
 dependencies = [
  "anyhow",
  "botflow-workflow-model",
@@ -997,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-worker"
-version = "1.0.31"
+version = "1.0.32"
 dependencies = [
  "anyhow",
  "botflow-application-services",
@@ -1018,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-workflow-model"
-version = "1.0.31"
+version = "1.0.32"
 dependencies = [
  "chrono",
  "serde",
@@ -1029,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-workflow-validation"
-version = "1.0.31"
+version = "1.0.32"
 dependencies = [
  "botflow-node-api",
  "botflow-workflow-model",
@@ -2366,6 +2368,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dlib"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
+dependencies = [
+ "libloading 0.7.4",
+]
+
+[[package]]
 name = "dlopen2"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2393,6 +2404,12 @@ name = "doc-comment"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "780955b8b195a21ab8e4ac6b60dd1dbdcec1dc6c51c0617964b08c81785e12c9"
+
+[[package]]
+name = "downcast-rs"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "dpi"
@@ -4749,6 +4766,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "multer"
+version = "3.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83e87776546dc87511aa5ee218730c92b666d7264ab6ed41f9d215af9cd5224b"
+dependencies = [
+ "bytes",
+ "encoding_rs",
+ "futures-util",
+ "http",
+ "httparse",
+ "memchr",
+ "mime",
+ "spin 0.9.9",
+ "version_check",
+]
+
+[[package]]
 name = "multiversion"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6344,6 +6378,9 @@ dependencies = [
  "raw-window-handle 0.6.2",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "web-sys",
  "windows-sys 0.61.2",
 ]
@@ -6595,6 +6632,12 @@ checksum = "9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5"
 dependencies = [
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "scoped-tls"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
 
 [[package]]
 name = "scopeguard"
@@ -8279,6 +8322,66 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "wayland-backend"
+version = "0.3.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38a91b4eaddff87b1cd1074985e3713da4af2c49742d1b356b2c01670a67a078"
+dependencies = [
+ "cc",
+ "downcast-rs",
+ "rustix 1.1.6",
+ "scoped-tls",
+ "smallvec",
+ "wayland-sys",
+]
+
+[[package]]
+name = "wayland-client"
+version = "0.31.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3c36a0f861ad76d0901f2800b46321410d9f73f2ea88aac0650d86c32688073"
+dependencies = [
+ "bitflags 2.13.2",
+ "rustix 1.1.6",
+ "wayland-backend",
+ "wayland-scanner",
+]
+
+[[package]]
+name = "wayland-protocols"
+version = "0.32.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23d0c813de3daa2ed6520af85a3bd49b0e722a3078506899aa9686fea58dc4b6"
+dependencies = [
+ "bitflags 2.13.2",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-scanner",
+]
+
+[[package]]
+name = "wayland-scanner"
+version = "0.31.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "338e30461b3a2b67d70eb30a6d89f8e0c93a833e07d2ae89085cd070c4a00ac0"
+dependencies = [
+ "proc-macro2",
+ "quick-xml 0.41.0",
+ "quote",
+]
+
+[[package]]
+name = "wayland-sys"
+version = "0.31.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8eab23fefc9e41f8e841df4a9c707e8a8c4ed26e944ef69297184de2785e3be"
+dependencies = [
+ "dlib",
+ "log",
+ "pkg-config",
 ]
 
 [[package]]

@@ -44,8 +44,10 @@ pub fn get_node_config_issues(
                 issues.push("Secret is required for authentication".into());
             }
         }
-        "sendEmail" => push_empty(&mut issues, "to", "To"),
-        "ftp" => push_empty(&mut issues, "host", "Host"),
+        "sendEmail" => {
+            push_empty(&mut issues, "to", "To");
+        }
+        "ssh" => push_empty(&mut issues, "command", "Command"),
         "mssql" => {
             if is_blank(parameters.get("query")) {
                 push_empty(&mut issues, "query", "Query");
@@ -91,14 +93,6 @@ pub fn get_node_config_issues(
             if is_blank(parameters.get("credentialId")) {
                 // Legacy seeded Wealth flows may still carry connectionString only.
                 if ty == "mssql" && !is_blank(parameters.get("connectionString")) {
-                    continue;
-                }
-                // Graph/Outlook-style nodes often accept a pasted accessToken instead.
-                if matches!(
-                    ty,
-                    "microsoftGraph" | "outlook" | "teams" | "excel" | "sharepoint" | "dynamics"
-                ) && !is_blank(parameters.get("accessToken"))
-                {
                     continue;
                 }
                 let label = if field.label.is_empty() {

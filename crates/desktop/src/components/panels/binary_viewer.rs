@@ -10,6 +10,8 @@ pub struct BinaryPayload {
     pub data: String,
     pub mime_type: String,
     pub file_name: Option<String>,
+    pub file_extension: Option<String>,
+    pub file_size: Option<String>,
 }
 
 fn as_record(v: &Value) -> Option<&serde_json::Map<String, Value>> {
@@ -37,17 +39,30 @@ pub fn extract_binary_payloads(value: &Value) -> Vec<BinaryPayload> {
         data: String,
         mime_type: Option<String>,
         file_name: Option<String>,
+        file_extension: Option<String>,
+        file_size: Option<String>,
     ) {
         let id = format!("{}:{}", key, &data[..data.len().min(32)]);
         if seen.contains(&id) {
             return;
         }
         seen.insert(id);
+        let mime = mime_type.unwrap_or_else(|| "application/octet-stream".into());
+        let ext = file_extension.or_else(|| {
+            file_name.as_ref().and_then(|n| {
+                std::path::Path::new(n)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+            })
+        });
         out.push(BinaryPayload {
             key,
             data,
-            mime_type: mime_type.unwrap_or_else(|| "application/octet-stream".into()),
+            mime_type: mime,
             file_name,
+            file_extension: ext,
+            file_size,
         });
     }
 
@@ -76,7 +91,26 @@ pub fn extract_binary_payloads(value: &Value) -> Vec<BinaryPayload> {
             let data = obj.get("data").and_then(|v| v.as_str()).unwrap_or("").to_string();
             let mime = obj.get("mimeType").and_then(|v| v.as_str()).map(str::to_string);
             let file_name = obj.get("fileName").and_then(|v| v.as_str()).map(str::to_string);
-            push(out, seen, path.to_string(), data, mime, file_name);
+            let file_extension = obj
+                .get("fileExtension")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let file_size = obj
+                .get("fileSize")
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                });
+            push(
+                out,
+                seen,
+                path.to_string(),
+                data,
+                mime,
+                file_name,
+                file_extension,
+                file_size,
+            );
         }
         if let Some(binary_bag) = obj.get("binary").and_then(as_record) {
             for (k, v) in binary_bag {
@@ -84,9 +118,26 @@ pub fn extract_binary_payloads(value: &Value) -> Vec<BinaryPayload> {
                     let data = v.get("data").and_then(|x| x.as_str()).unwrap_or("").to_string();
                     let mime = v.get("mimeType").and_then(|x| x.as_str()).map(str::to_string);
                     let file_name = v.get("fileName").and_then(|x| x.as_str()).map(str::to_string);
-                    push(out, seen, k.clone(), data, mime, file_name);
+                    let file_extension = v
+                        .get("fileExtension")
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string);
+                    let file_size = v.get("fileSize").map(|x| match x {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    });
+                    push(
+                        out,
+                        seen,
+                        k.clone(),
+                        data,
+                        mime,
+                        file_name,
+                        file_extension,
+                        file_size,
+                    );
                 } else if let Some(s) = v.as_str() {
-                    push(out, seen, k.clone(), s.to_string(), None, None);
+                    push(out, seen, k.clone(), s.to_string(), None, None, None, None);
                 } else {
                     walk(v, &format!("{path}.binary.{k}"), out, seen);
                 }
@@ -99,7 +150,7 @@ pub fn extract_binary_payloads(value: &Value) -> Vec<BinaryPayload> {
             if k.to_lowercase().contains("binary") && is_binary_shape(v) {
                 let data = v.get("data").and_then(|x| x.as_str()).unwrap_or("").to_string();
                 let mime = v.get("mimeType").and_then(|x| x.as_str()).map(str::to_string);
-                push(out, seen, k.clone(), data, mime, None);
+                push(out, seen, k.clone(), data, mime, None, None, None);
             } else if v.is_object() || v.is_array() {
                 walk(v, &format!("{path}.{k}"), out, seen);
             }
@@ -295,12 +346,27 @@ pub fn BinaryViewer(#[props(default)] data: Value) -> Element {
                             class: "flex flex-col gap-1.5 rounded border bg-background/80 p-2",
                             div { class: "flex items-center gap-2",
                                 code { class: "truncate text-[11px] font-medium", "{p.key}" }
-                                span { class: "text-[10px] text-muted-foreground", "{p.mime_type}" }
                                 button {
                                     r#type: "button",
                                     class: "ml-auto inline-flex h-6 items-center rounded-md border px-1.5 text-[10px] hover:bg-muted",
                                     onclick: move |_| trigger_download(&p_dl),
                                     "Download"
+                                }
+                            }
+                            div { class: "grid grid-cols-2 gap-x-3 gap-y-0.5 text-[10px] text-muted-foreground",
+                                if let Some(ref name) = p.file_name {
+                                    span { "File Name" }
+                                    span { class: "truncate text-foreground", "{name}" }
+                                }
+                                if let Some(ref ext) = p.file_extension {
+                                    span { "File Extension" }
+                                    span { class: "text-foreground", "{ext}" }
+                                }
+                                span { "Mime Type" }
+                                span { class: "truncate text-foreground", "{p.mime_type}" }
+                                if let Some(ref size) = p.file_size {
+                                    span { "File Size" }
+                                    span { class: "text-foreground", "{size}" }
                                 }
                             }
                             if let Some(text) = preview {

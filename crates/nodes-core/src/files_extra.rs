@@ -32,11 +32,14 @@ fn root() -> PathBuf {
 }
 
 fn resolve(path: &str) -> Result<PathBuf, NodeError> {
-    let joined = root().join(path);
     if path.contains("..") {
         return Err(NodeError::Config("path escapes root".into()));
     }
-    Ok(joined)
+    let p = PathBuf::from(path);
+    if p.is_absolute() {
+        return Ok(p);
+    }
+    Ok(root().join(path))
 }
 
 pub struct ListFilesNode;
@@ -264,14 +267,29 @@ fn b64_decode(s: &str) -> Result<Vec<u8>, NodeError> {
 
 fn binary_from_item(item: &serde_json::Value) -> Option<(Vec<u8>, String, String)> {
     let bin = item.get("binary")?;
-    let data = bin.get("data").and_then(|v| v.as_str())?;
+    // n8n bag: binary.{propertyName}.{data,mimeType,fileName}
+    let entry = if bin.get("data").and_then(|v| v.as_str()).is_some()
+        && (bin.get("mimeType").is_some() || bin.get("fileName").is_some())
+    {
+        bin
+    } else if let Some(obj) = bin.as_object() {
+        obj.values().find(|v| {
+            v.get("data")
+                .and_then(|d| d.as_str())
+                .map(|s| !s.is_empty())
+                .unwrap_or(false)
+        })?
+    } else {
+        return None;
+    };
+    let data = entry.get("data").and_then(|v| v.as_str())?;
     let bytes = b64_decode(data).ok()?;
-    let mime = bin
+    let mime = entry
         .get("mimeType")
         .and_then(|v| v.as_str())
         .unwrap_or("application/octet-stream")
         .to_string();
-    let name = bin
+    let name = entry
         .get("fileName")
         .and_then(|v| v.as_str())
         .unwrap_or("file")
@@ -500,47 +518,6 @@ impl NodeExecutor for CompressionNode {
     }
 }
 
-pub struct ConvertToFileNode;
-#[async_trait]
-impl NodeExecutor for ConvertToFileNode {
-    fn metadata(&self) -> NodeMetadata {
-        meta(
-            "convertToFile",
-            "Convert to File",
-            "Convert item data into a downloadable file",
-        )
-    }
-    async fn execute(&self, ctx: ExecutionContext) -> Result<NodeResult, NodeError> {
-        let path = ctx
-            .node
-            .parameters
-            .get("path")
-            .and_then(|v| v.as_str())
-            .unwrap_or("output.json");
-        let p = resolve(path)?;
-        let data = if let Some(s) = ctx.node.parameters.get("content").and_then(|v| v.as_str()) {
-            s.as_bytes().to_vec()
-        } else {
-            serde_json::to_vec_pretty(&ctx.input_items)
-                .map_err(|e| NodeError::msg(e.to_string()))?
-        };
-        if let Some(parent) = p.parent() {
-            tokio::fs::create_dir_all(parent).await.ok();
-        }
-        tokio::fs::write(&p, &data)
-            .await
-            .map_err(|e| NodeError::msg(e.to_string()))?;
-        Ok(NodeResult::single(vec![json!({
-            "path": path,
-            "binary": {
-                "data": b64_encode(&data),
-                "mimeType": "application/octet-stream",
-                "fileName": p.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
-            }
-        })]))
-    }
-}
-
 pub struct ExtractFromFileNode;
 #[async_trait]
 impl NodeExecutor for ExtractFromFileNode {
@@ -548,16 +525,101 @@ impl NodeExecutor for ExtractFromFileNode {
         meta(
             "extractFromFile",
             "Extract from File",
-            "Extract content and fields from a file",
+            "Extract content and fields from a file (JSON/NDJSON streaming with optional limit)",
         )
     }
     async fn execute(&self, ctx: ExecutionContext) -> Result<NodeResult, NodeError> {
-        let path = ctx
+        let path_field = ctx
+            .node
+            .parameters
+            .get("pathField")
+            .and_then(|v| v.as_str())
+            .unwrap_or("path");
+        let mut path = ctx
             .node
             .parameters
             .get("path")
-            .and_then(|v| v.as_str());
-        let bytes = if let Some(path) = path {
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        if path.is_none() {
+            path = ctx
+                .input_items
+                .first()
+                .and_then(|item| item.get(path_field))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+        }
+        let format = ctx
+            .node
+            .parameters
+            .get("format")
+            .and_then(|v| v.as_str())
+            .unwrap_or("auto");
+        let limit = ctx
+            .node
+            .parameters
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let filter_field = ctx
+            .node
+            .parameters
+            .get("filterField")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let filter_value = ctx.node.parameters.get("filterValue").cloned();
+
+        // NDJSON / JSONL: stream line-by-line (safe for multi-million-row partitions).
+        let use_ndjson = matches!(format, "ndjson" | "jsonl")
+            || path
+                .as_deref()
+                .map(|p| p.ends_with(".ndjson") || p.ends_with(".jsonl"))
+                .unwrap_or(false)
+            || ctx.input_items.iter().any(|item| {
+                item.get(path_field)
+                    .and_then(|v| v.as_str())
+                    .map(|p| p.ends_with(".ndjson") || p.ends_with(".jsonl"))
+                    .unwrap_or(false)
+            });
+        if use_ndjson {
+            let mut paths: Vec<String> = Vec::new();
+            if let Some(p) = path {
+                paths.push(p);
+            } else {
+                for item in &ctx.input_items {
+                    if let Some(p) = item
+                        .get(path_field)
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        paths.push(p.to_string());
+                    }
+                }
+            }
+            if paths.is_empty() {
+                return Err(NodeError::Config(
+                    "path or input item path required for ndjson".into(),
+                ));
+            }
+            let filter_field = filter_field.to_string();
+            let items = tokio::task::spawn_blocking(move || {
+                let mut all = Vec::new();
+                for path in paths {
+                    let p = resolve(&path)?;
+                    let mut part =
+                        read_ndjson_limited(&p, limit, &filter_field, filter_value.as_ref())?;
+                    all.append(&mut part);
+                }
+                Ok::<Vec<serde_json::Value>, NodeError>(all)
+            })
+            .await
+            .map_err(|e| NodeError::msg(e.to_string()))??;
+            return Ok(NodeResult::single(items));
+        }
+
+        let bytes = if let Some(ref path) = path {
             tokio::fs::read(resolve(path)?)
                 .await
                 .map_err(|e| NodeError::msg(e.to_string()))?
@@ -568,10 +630,14 @@ impl NodeExecutor for ExtractFromFileNode {
         };
         let text = String::from_utf8_lossy(&bytes).to_string();
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-            return Ok(NodeResult::single(match v {
+            let mut items = match v {
                 serde_json::Value::Array(a) => a,
                 other => vec![other],
-            }));
+            };
+            if limit > 0 && items.len() > limit {
+                items.truncate(limit);
+            }
+            return Ok(NodeResult::single(items));
         }
         Ok(NodeResult::single(vec![json!({
             "text": text,
@@ -579,10 +645,66 @@ impl NodeExecutor for ExtractFromFileNode {
             "binary": {
                 "data": b64_encode(&bytes),
                 "mimeType": "application/octet-stream",
-                "fileName": path.unwrap_or("file"),
+                "fileName": path.as_deref().unwrap_or("file"),
             }
         })]))
     }
+}
+
+fn read_ndjson_limited(
+    path: &Path,
+    limit: usize,
+    filter_field: &str,
+    filter_value: Option<&serde_json::Value>,
+) -> Result<Vec<serde_json::Value>, NodeError> {
+    use std::io::{BufRead, BufReader};
+    let file = std::fs::File::open(path).map_err(|e| NodeError::msg(e.to_string()))?;
+    let reader = BufReader::with_capacity(256 * 1024, file);
+    let mut out = Vec::new();
+    let mut total = 0u64;
+    let mut matched = 0u64;
+    for line in reader.lines() {
+        let line = line.map_err(|e| NodeError::msg(e.to_string()))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        total += 1;
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if !filter_field.is_empty() {
+            let left = v.get(filter_field).cloned().unwrap_or(serde_json::Value::Null);
+            match filter_value {
+                Some(right) if left == *right => {}
+                Some(_) => continue,
+                None => {}
+            }
+        }
+        matched += 1;
+        if limit == 0 || out.len() < limit {
+            out.push(v);
+        } else if filter_field.is_empty() {
+            // No filter and we already have enough samples — stop early.
+            break;
+        }
+    }
+    if out.is_empty() {
+        out.push(json!({
+            "path": path.to_string_lossy(),
+            "count": matched,
+            "totalLines": total,
+            "limit": limit,
+            "note": "no rows matched (or empty partition)",
+        }));
+    } else if limit > 0 {
+        // Annotate first item with totals so NDV shows scale without loading all rows.
+        if let Some(serde_json::Value::Object(obj)) = out.first_mut() {
+            obj.insert("_partitionCount".into(), json!(matched.max(total)));
+            obj.insert("_sampleLimit".into(), json!(limit));
+            obj.insert("_path".into(), json!(path.to_string_lossy()));
+        }
+    }
+    Ok(out)
 }
 
 pub struct ReadPdfNode;
@@ -776,11 +898,11 @@ pub fn register(registry: &mut NodeRegistry) {
     registry.register(Arc::new(ExcelNode));
     registry.register(Arc::new(ZipNode));
     registry.register(Arc::new(CompressionNode));
-    registry.register(Arc::new(ConvertToFileNode));
     registry.register(Arc::new(ExtractFromFileNode));
     registry.register(Arc::new(ReadPdfNode));
     registry.register(Arc::new(MoveBinaryDataNode));
     registry.register(Arc::new(EditImageNode));
     registry.register(Arc::new(IcalendarNode));
+    crate::partition_file::register(registry);
     let _ = Path::new(".");
 }

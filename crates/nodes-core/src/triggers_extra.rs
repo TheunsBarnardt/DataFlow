@@ -65,8 +65,8 @@ trigger!(
 trigger!(
     FormTrigger,
     "formTrigger",
-    "Form Trigger",
-    "Start when a form is submitted"
+    "On form submission",
+    "Generate webforms and pass their responses to the workflow"
 );
 trigger!(
     ErrorTrigger,

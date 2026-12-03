@@ -8,7 +8,8 @@ use crate::components::panels::json_string;
 use crate::components::ui::{
     Alert, AlertDescription, AlertVariant, Badge, BadgeVariant, Button, ButtonSize, ButtonVariant,
     Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle, Input,
-    PageLoader,
+    Item, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemMediaVariant, ItemSize,
+    ItemTitle, ItemVariant, PageLoader,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -106,35 +107,52 @@ fn kind_matches(kind: &str, category: &str) -> bool {
 }
 
 #[component]
-fn NodeIconGrid(
+fn NodePickerList(
     items: Vec<NodeCatalogItem>,
     can_add: bool,
     on_add: EventHandler<NodeCatalogItem>,
 ) -> Element {
     rsx! {
-        div { class: "grid grid-cols-3 gap-2 sm:grid-cols-4",
+        ItemGroup { class: Some("gap-0.5".into()),
             for item in items {
                 {
                     let catalog = item.clone();
-                    let color = node_color(&item.category);
+                    let desc = item.description.clone();
+                    let show_desc = !desc.is_empty() && !desc.eq_ignore_ascii_case(&item.label);
                     rsx! {
                         button {
                             key: "{item.node_type}",
                             r#type: "button",
                             disabled: !can_add,
                             title: "{item.label} ({item.node_type})",
-                            class: "flex flex-col items-center gap-1.5 rounded-lg border bg-card px-2 py-3 text-center transition-colors hover:border-foreground/20 hover:bg-muted/40 disabled:pointer-events-none disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                            class: "group/row relative w-full rounded-md text-left disabled:pointer-events-none disabled:opacity-50 focus-visible:outline-none",
                             onclick: move |_| on_add.call(catalog.clone()),
                             span {
-                                class: "flex h-10 w-10 items-center justify-center rounded-xl text-white shadow-sm",
-                                style: "background: {color}",
-                                NodeGlyph {
-                                    ty: item.node_type.clone(),
-                                    class: Some("h-5 w-5".into()),
-                                }
+                                class: "pointer-events-none absolute left-0 top-1/2 h-7 w-0.5 -translate-y-1/2 rounded-full bg-foreground opacity-0 transition-opacity group-hover/row:opacity-100 group-focus-visible/row:opacity-100",
+                                "aria-hidden": "true",
                             }
-                            span { class: "line-clamp-2 w-full text-[11px] font-medium leading-tight",
-                                "{item.label}"
+                            Item {
+                                variant: ItemVariant::Default,
+                                size: ItemSize::Sm,
+                                class: Some("w-full flex-nowrap border-transparent bg-transparent py-2.5 pl-3 pr-2 hover:bg-muted/50 group-focus-visible/row:bg-muted/50".into()),
+                                ItemMedia {
+                                    variant: ItemMediaVariant::Default,
+                                    class: Some("self-center text-muted-foreground".into()),
+                                    NodeGlyph {
+                                        ty: item.node_type.clone(),
+                                        class: Some("h-5 w-5".into()),
+                                    }
+                                }
+                                ItemContent { class: Some("min-w-0 gap-0.5".into()),
+                                    ItemTitle { class: Some("w-full truncate font-medium".into()),
+                                        "{item.label}"
+                                    }
+                                    if show_desc {
+                                        ItemDescription { class: Some("text-xs leading-snug".into()),
+                                            "{desc}"
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -355,7 +373,7 @@ pub fn NodesPanel(
                                 div { class: "mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground",
                                     "Recently used"
                                 }
-                                NodeIconGrid {
+                                NodePickerList {
                                     items: recent_items.clone(),
                                     can_add,
                                     on_add: {
@@ -379,7 +397,7 @@ pub fn NodesPanel(
                                     h2 { class: "text-xs font-semibold uppercase tracking-wide text-muted-foreground", "{cat}" }
                                     Badge { variant: BadgeVariant::Secondary, "{items.len()}" }
                                 }
-                                NodeIconGrid {
+                                NodePickerList {
                                     items,
                                     can_add,
                                     on_add: {

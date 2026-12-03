@@ -89,6 +89,7 @@ pub const RUNTIME_READY_TYPES: &[&str] = &[
     "compression",
     "convertToFile",
     "extractFromFile",
+    "partitionFile",
     "readPdf",
     "moveBinaryData",
     "editImage",

@@ -7,6 +7,7 @@ mod conversations;
 mod expression_field;
 mod ndv_data_pane;
 mod field_control;
+mod form_fields_editor;
 mod json_schema_properties_editor;
 mod json_schema_sample;
 mod key_value_editor;
@@ -41,11 +42,11 @@ pub use insights::InsightsPanel;
 pub use workflow_insights::WorkflowApiInsights;
 pub use login::LoginPage;
 pub use node_details::{NodeDetailsPanel, NodeUpdate};
+pub(crate) use node_details::input_for_node;
 pub use nodes::{NodeCatalogItem, NodesPanel, NodesPanelVariant};
 pub use runs::RunsPanel;
 pub use variables::VariablesPanel;
 pub use workflow_list::WorkflowList;
-pub use json_schema_sample::sample_from_api_endpoint_parameters;
 
 pub(crate) fn json_string(v: &serde_json::Value) -> String {
     match v {

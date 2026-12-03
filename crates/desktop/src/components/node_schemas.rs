@@ -31,6 +31,9 @@ pub struct FieldDef {
     pub when: Option<WhenClause>,
     #[serde(default)]
     pub credential_type: Option<String>,
+    /// Native path picker: `"file"`, `"directory"`, or `"save"` (desktop Browse button).
+    #[serde(default)]
+    pub browse: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -155,6 +158,9 @@ fn migrate_schedule_trigger_times(params: &mut Value) {
 }
 
 /// Drop hidden fields and coerce json/number kinds (mirrors React `sanitizeParameters`).
+///
+/// Multiple schema entries may share a key (e.g. `credentialId` with different `when`
+/// + `credentialType`). Only remove a key when **no** visible field claims it.
 pub fn sanitize_parameters(
     schema: &NodeSchema,
     values: &Value,
@@ -163,9 +169,23 @@ pub fn sanitize_parameters(
     let Some(obj) = out.as_object_mut() else {
         return Ok(out);
     };
+
+    let mut visible_keys = std::collections::HashSet::new();
+    let mut schema_keys = std::collections::HashSet::new();
+    for field in &schema.fields {
+        schema_keys.insert(field.key.as_str());
+        if field_visible(field, values) {
+            visible_keys.insert(field.key.as_str());
+        }
+    }
+    for key in schema_keys {
+        if !visible_keys.contains(key) {
+            obj.remove(key);
+        }
+    }
+
     for field in &schema.fields {
         if !field_visible(field, values) {
-            obj.remove(&field.key);
             continue;
         }
         if field.kind == "json" || field.kind == "jsonSchema" {

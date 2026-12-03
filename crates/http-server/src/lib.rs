@@ -7,11 +7,13 @@ mod mongodb_routes;
 mod platform_auth_routes;
 mod public_apis;
 mod routes;
+mod security_headers;
 mod ui;
 
 use anyhow::Result;
 use axum::Router;
 use axum::http::{header, HeaderValue, Method};
+use axum::middleware;
 use botflow_application_services::AppState;
 use botflow_security::JwtAuth;
 use std::net::SocketAddr;
@@ -21,6 +23,8 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tracing::info;
 
+pub use security_headers::{apply_security_headers, default_csp, SecurityHeadersConfig};
+
 #[derive(Clone)]
 pub struct HttpConfig {
     pub host: String,
@@ -28,6 +32,7 @@ pub struct HttpConfig {
     pub cors_origins: Vec<String>,
     pub jwt: JwtAuth,
     pub auth_disabled: bool,
+    pub security_headers: SecurityHeadersConfig,
 }
 
 pub fn build_router(state: AppState, cfg: &HttpConfig) -> Router {
@@ -109,7 +114,13 @@ pub fn build_router(state: AppState, cfg: &HttpConfig) -> Router {
         app = app.fallback_service(spa);
     }
 
-    app.layer(cors).layer(TraceLayer::new_for_http())
+    // Security headers outermost so they apply to CORS preflight, static, and errors.
+    app.layer(cors)
+        .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn_with_state(
+            cfg.security_headers.clone(),
+            security_headers::security_headers_middleware,
+        ))
 }
 
 fn monaco_static_dir() -> Option<PathBuf> {

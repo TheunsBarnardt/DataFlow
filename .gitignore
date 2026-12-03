@@ -15,10 +15,14 @@ Cargo.lock.bak
 # Python
 __pycache__/
 *.pyc
+# One-off local schema patch helpers (not product code)
+scripts/_patch_*.py
 
 # Test / compare artifacts
 .compare/
 web/test-results/
 tmp/
+.tmp/
+.temp/
 node-coverage-test.txt
 node-coverage-test.*

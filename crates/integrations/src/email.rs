@@ -29,7 +29,7 @@ impl NodeExecutor for SendEmailNode {
             type_name: "sendEmail".into(),
             display_name: "Send Email".into(),
             category: "communication".into(),
-            description: "Send email via SMTP (credentialId or SMTP_* env)".into(),
+            description: "Send email via SMTP credential (select/create); SMTP_* env is fallback only".into(),
             version: 1,
             is_trigger: false,
             runtime_ready: true,

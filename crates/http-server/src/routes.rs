@@ -91,12 +91,21 @@ pub fn router(app: AppState, cfg: crate::HttpConfig) -> Router {
         .route("/api/runs", get(list_runs))
         .route("/api/v1/runs/{id}", get(get_run))
         .route("/api/runs/{id}", get(get_run))
+        .route("/api/v1/runs/{id}/steps/{index}", get(get_run_step))
+        .route("/api/runs/{id}/steps/{index}", get(get_run_step))
         .route("/api/v1/runs/{id}/cancel", post(cancel_run))
         .route("/api/runs", axum::routing::delete(clear_runs))
         .route("/api/v1/events", get(sse_events))
         .route("/api/events", get(sse_events))
         .route("/api/v1/webhooks/{path}", post(webhook_ingress))
         .route("/hooks/{path}", post(webhook_ingress))
+        .route("/form/{path}", get(form_get).post(form_post))
+        .route("/form-test/{path}", get(form_get_test).post(form_post_test))
+        .route("/api/v1/form/{path}", get(form_get).post(form_post))
+        .route(
+            "/api/v1/form-test/{path}",
+            get(form_get_test).post(form_post_test),
+        )
         .route("/api/credentials", get(list_credentials).post(create_credential))
         .route("/api/v1/credentials", get(list_credentials).post(create_credential))
         .route(
@@ -1941,8 +1950,9 @@ async fn list_runs(
 ) -> Response {
     match state.app.list_runs(q.workflow_id.as_deref()).await {
         // Wrap to match TypeScript UI: { runs: [...] }
+        // Summary only — full step I/O is fetched via GET /api/runs/:id.
         Ok(list) => {
-            let runs: Vec<Value> = list.iter().map(|r| r.to_ui_json()).collect();
+            let runs: Vec<Value> = list.iter().map(|r| r.to_ui_json_summary()).collect();
             Json(json!({ "runs": runs })).into_response()
         }
         Err(e) => error_response(e),
@@ -1954,9 +1964,35 @@ async fn get_run(
     _user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
-    match state.app.get_run(&id).await {
-        Ok(Some(run)) => Json(json!({ "run": run.to_ui_json() })).into_response(),
+    match state.app.get_run_summary(&id).await {
+        // Summary first — step I/O is loaded on demand via /steps/{index}.
+        Ok(Some(run)) => Json(json!({ "run": run.to_ui_json_summary() })).into_response(),
         Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+async fn get_run_step(
+    State(state): State<HttpState>,
+    _user: AuthUser,
+    Path((id, index)): Path<(String, usize)>,
+) -> Response {
+    match state.app.get_run_step(&id, index).await {
+        Ok(Some(step)) => Json(json!({
+            "step": {
+                "index": index,
+                "nodeId": step.node_id,
+                "nodeName": step.node_name.clone().unwrap_or_else(|| step.node_id.clone()),
+                "status": step.status,
+                "startedAt": step.started_at,
+                "finishedAt": step.finished_at,
+                "input": step.input,
+                "output": step.output,
+                "error": step.error,
+            }
+        }))
+        .into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, Json(json!({ "error": "step not found" }))).into_response(),
         Err(e) => error_response(e),
     }
 }
@@ -2002,12 +2038,63 @@ async fn sse_events(
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
+fn path_matches(node_path: &str, request_path: &str) -> bool {
+    node_path.trim_matches('/') == request_path.trim_matches('/')
+}
+
+fn form_trigger_path(params: &Value) -> Option<String> {
+    params
+        .get("path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            params
+                .get("options")
+                .and_then(|o| o.get("path"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            params
+                .get("formId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(|s| s.to_string())
+}
+
+fn find_ingress_node<'a>(
+    workflows: &'a [WorkflowDoc],
+    path: &str,
+    types: &[&str],
+) -> Option<(&'a WorkflowDoc, &'a botflow_workflow_model::WorkflowNode)> {
+    for wf in workflows {
+        if let Some(node) = wf.nodes.iter().find(|n| {
+            types.contains(&n.node_type.as_str())
+                && form_trigger_path(&n.parameters)
+                    .or_else(|| {
+                        n.parameters
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                    })
+                    .map(|p| path_matches(&p, path))
+                    .unwrap_or(false)
+        }) {
+            return Some((wf, node));
+        }
+    }
+    None
+}
+
 async fn webhook_ingress(
     State(state): State<HttpState>,
     Path(path): Path<String>,
     body: Option<Json<Value>>,
 ) -> Response {
-    // Find workflow with a webhook node whose parameters.path matches
     let Ok(workflows) = state.app.list_workflows().await else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2016,36 +2103,27 @@ async fn webhook_ingress(
             .into_response();
     };
     let payload = body.map(|b| b.0).unwrap_or(json!({}));
-    for wf in workflows {
-        let matched = wf.nodes.iter().find(|n| {
-            matches!(
-                n.node_type.as_str(),
-                "webhook" | "formTrigger" | "whatsappTrigger"
-            ) && n
-                .parameters
-                .get("path")
-                .and_then(|v| v.as_str())
-                .map(|p| p == path || p.trim_matches('/') == path.trim_matches('/'))
-                .unwrap_or(false)
-        });
-        if let Some(node) = matched {
-            if let Some(id) = &wf.id {
-                let trigger = node.node_type.as_str();
-                return match state
-                    .app
-                    .run_workflow(
-                        id,
-                        json!({
-                            trigger: { "path": path, "body": payload },
-                            "form": payload,
-                        }),
-                    )
-                    .await
-                {
-                    Ok(run) => Json(run).into_response(),
-                    Err(e) => error_response(e),
-                };
-            }
+    if let Some((wf, node)) = find_ingress_node(
+        &workflows,
+        &path,
+        &["webhook", "formTrigger", "whatsappTrigger"],
+    ) {
+        if let Some(id) = &wf.id {
+            let trigger = node.node_type.as_str();
+            return match state
+                .app
+                .run_workflow(
+                    id,
+                    json!({
+                        trigger: { "path": path, "body": payload },
+                        "form": payload,
+                    }),
+                )
+                .await
+            {
+                Ok(run) => Json(run).into_response(),
+                Err(e) => error_response(e),
+            };
         }
     }
     (
@@ -2053,6 +2131,414 @@ async fn webhook_ingress(
         Json(json!({ "error": "no webhook for path" })),
     )
         .into_response()
+}
+
+fn client_ip_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().to_string())
+        .or_else(|| {
+            headers
+                .get("x-real-ip")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+        })
+}
+
+fn form_access_response(
+    params: &Value,
+    headers: &axum::http::HeaderMap,
+) -> Option<Response> {
+    let ip = client_ip_from_headers(headers);
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    match botflow_nodes_core::evaluate_form_access(params, ip.as_deref(), ua, auth) {
+        Ok(()) => None,
+        Err(botflow_nodes_core::FormAccessDeny::IpForbidden) => Some(
+            (
+                StatusCode::FORBIDDEN,
+                "IP is not allowed to access this form!",
+            )
+                .into_response(),
+        ),
+        Err(botflow_nodes_core::FormAccessDeny::BotIgnored) => Some(
+            (
+                StatusCode::UNAUTHORIZED,
+                [(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("Basic realm=\"Enter credentials\""),
+                )],
+                "",
+            )
+                .into_response(),
+        ),
+        Err(botflow_nodes_core::FormAccessDeny::Unauthorized) => Some(
+            (
+                StatusCode::UNAUTHORIZED,
+                [(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("Basic realm=\"Enter credentials\""),
+                )],
+                "",
+            )
+                .into_response(),
+        ),
+    }
+}
+
+fn form_html_response(html: String) -> Response {
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        )],
+        html,
+    )
+        .into_response()
+}
+
+fn respond_after_form(
+    params: &Value,
+    mode: &str,
+    item: &Value,
+    run: &Value,
+) -> Response {
+    // Prefer Form Ending completion marker from run output when responseMode=lastNode.
+    let completion = if mode == "lastNode" {
+        run.pointer("/output")
+            .or_else(|| run.get("result"))
+            .or_else(|| run.get("outputs"))
+            .and_then(|v| {
+                // walk for _formCompletion
+                fn find(v: &Value) -> Option<&Value> {
+                    if let Some(c) = v.get("_formCompletion") {
+                        return Some(c);
+                    }
+                    if let Some(j) = v.get("json").and_then(|j| j.get("_formCompletion")) {
+                        return Some(j);
+                    }
+                    match v {
+                        Value::Array(a) => a.iter().find_map(find),
+                        Value::Object(o) => o.values().find_map(find),
+                        _ => None,
+                    }
+                }
+                find(v)
+            })
+            .or_else(|| {
+                item.get("json")
+                    .and_then(|j| j.get("_formCompletion"))
+            })
+    } else {
+        None
+    };
+
+    if let Some(c) = completion {
+        let respond_with = c
+            .get("respondWith")
+            .and_then(|v| v.as_str())
+            .unwrap_or("text");
+        match respond_with {
+            "redirect" => {
+                let url = c
+                    .get("redirectUrl")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("/");
+                return (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, HeaderValue::from_str(url).unwrap_or(HeaderValue::from_static("/")))],
+                    "",
+                )
+                    .into_response();
+            }
+            "showText" => {
+                let text = c
+                    .get("responseText")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                return form_html_response(botflow_nodes_core::render_completion_html(
+                    "",
+                    text,
+                    c.get("appendAttribution")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                ));
+            }
+            "returnBinary" => {
+                let field = c
+                    .get("inputDataFieldName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("data");
+                // Prefer run item binary, fall back to submission item
+                let source = run
+                    .pointer("/output/0")
+                    .or_else(|| run.get("output"))
+                    .unwrap_or(item);
+                if let Some((bytes, mime, name)) =
+                    botflow_nodes_core::binary_payload_for_field(source, field)
+                        .or_else(|| botflow_nodes_core::binary_payload_for_field(item, field))
+                {
+                    let mut headers = axum::http::HeaderMap::new();
+                    if let Ok(v) = HeaderValue::from_str(&mime) {
+                        headers.insert(header::CONTENT_TYPE, v);
+                    }
+                    let disp = format!("attachment; filename=\"{name}\"");
+                    if let Ok(v) = HeaderValue::from_str(&disp) {
+                        headers.insert(header::CONTENT_DISPOSITION, v);
+                    }
+                    return (StatusCode::OK, headers, bytes).into_response();
+                }
+                let title = c
+                    .get("completionTitle")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Form submitted");
+                let msg = c
+                    .get("completionMessage")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("File not found on submission.");
+                return form_html_response(botflow_nodes_core::render_completion_html(
+                    title, msg, true,
+                ));
+            }
+            _ => {
+                let title = c
+                    .get("completionTitle")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Form submitted");
+                let msg = c
+                    .get("completionMessage")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Your response has been recorded");
+                return form_html_response(botflow_nodes_core::render_completion_html(
+                    title,
+                    msg,
+                    c.get("appendAttribution")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                ));
+            }
+        }
+    }
+
+    let (respond_with, text, redirect) = botflow_nodes_core::trigger_respond_with(params);
+    if respond_with == "redirect" && !redirect.is_empty() {
+        return (
+            StatusCode::FOUND,
+            [(
+                header::LOCATION,
+                HeaderValue::from_str(&redirect).unwrap_or(HeaderValue::from_static("/")),
+            )],
+            "",
+        )
+            .into_response();
+    }
+    form_html_response(botflow_nodes_core::render_completion_html(
+        "Form submitted",
+        &text,
+        true,
+    ))
+}
+
+async fn form_get_inner(
+    state: HttpState,
+    path: String,
+    headers: axum::http::HeaderMap,
+    form_mode: &str,
+) -> Response {
+    let Ok(workflows) = state.app.list_workflows().await else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "db error" })),
+        )
+            .into_response();
+    };
+    let Some((_wf, node)) = find_ingress_node(&workflows, &path, &["formTrigger"]) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "no form for path" })),
+        )
+            .into_response();
+    };
+    if let Some(denied) = form_access_response(&node.parameters, &headers) {
+        return denied;
+    }
+    let params = &node.parameters;
+    let title = params
+        .get("formTitle")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Form");
+    let desc = params
+        .get("formDescription")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let button = params
+        .get("buttonLabel")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Submit");
+    let fields = botflow_nodes_core::form_fields_from_params(params);
+    let action = if form_mode == "test" {
+        format!("/form-test/{path}")
+    } else {
+        format!("/form/{path}")
+    };
+    let html = botflow_nodes_core::render_form_html_with_options(
+        title,
+        desc,
+        &fields,
+        button,
+        &action,
+        botflow_nodes_core::FormRenderOptions::from_params(params),
+    );
+    form_html_response(html)
+}
+
+async fn form_get(
+    State(state): State<HttpState>,
+    Path(path): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    form_get_inner(state, path, headers, "production").await
+}
+
+async fn form_get_test(
+    State(state): State<HttpState>,
+    Path(path): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    form_get_inner(state, path, headers, "test").await
+}
+
+async fn form_post_inner(
+    state: HttpState,
+    path: String,
+    headers: axum::http::HeaderMap,
+    mut multipart: axum::extract::Multipart,
+    form_mode: &str,
+) -> Response {
+    let Ok(workflows) = state.app.list_workflows().await else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "db error" })),
+        )
+            .into_response();
+    };
+    let Some((wf, node)) = find_ingress_node(&workflows, &path, &["formTrigger"]) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "no form for path" })),
+        )
+            .into_response();
+    };
+    if let Some(denied) = form_access_response(&node.parameters, &headers) {
+        return denied;
+    }
+    let Some(id) = &wf.id else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "workflow missing id" })),
+        )
+            .into_response();
+    };
+
+    let fields = botflow_nodes_core::form_fields_from_params(&node.parameters);
+    let mut body = serde_json::Map::new();
+    let mut uploads: Vec<botflow_nodes_core::UploadedFile> = Vec::new();
+
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let name = field.name().unwrap_or("").to_string();
+        let file_name = field.file_name().map(|s| s.to_string());
+        let content_type = field
+            .content_type()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "application/octet-stream".into());
+        let bytes = match field.bytes().await {
+            Ok(b) => b.to_vec(),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("multipart read: {e}") })),
+                )
+                    .into_response();
+            }
+        };
+        if let Some(fname) = file_name {
+            let index = name
+                .strip_prefix("field-")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            uploads.push(botflow_nodes_core::UploadedFile {
+                field_index: index,
+                file_name: fname,
+                mime_type: content_type,
+                bytes,
+            });
+        } else {
+            let text = String::from_utf8_lossy(&bytes).to_string();
+            body.insert(name, json!(text));
+        }
+    }
+
+    let item =
+        botflow_nodes_core::prepare_form_return_item(&fields, &body, &uploads, form_mode);
+    let trigger_payload = json!({
+        "path": path,
+        "item": item,
+        "formMode": form_mode,
+    });
+
+    match state
+        .app
+        .run_workflow(
+            id,
+            json!({
+                "formTrigger": trigger_payload,
+                "form": item.get("json").cloned().unwrap_or(json!({})),
+                "items": [item.clone()],
+            }),
+        )
+        .await
+    {
+        Ok(run) => {
+            let run_val = serde_json::to_value(&run).unwrap_or(json!({}));
+            let response_mode = node
+                .parameters
+                .get("responseMode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("onReceived");
+            if response_mode == "onReceived" {
+                respond_after_form(&node.parameters, "onReceived", &item, &run_val)
+            } else {
+                // Workflow finishes — use Form Ending if present, else trigger options.
+                respond_after_form(&node.parameters, "lastNode", &item, &run_val)
+            }
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+async fn form_post(
+    State(state): State<HttpState>,
+    Path(path): Path<String>,
+    headers: axum::http::HeaderMap,
+    multipart: axum::extract::Multipart,
+) -> Response {
+    form_post_inner(state, path, headers, multipart, "production").await
+}
+
+async fn form_post_test(
+    State(state): State<HttpState>,
+    Path(path): Path<String>,
+    headers: axum::http::HeaderMap,
+    multipart: axum::extract::Multipart,
+) -> Response {
+    form_post_inner(state, path, headers, multipart, "test").await
 }
 
 pub(crate) fn error_response(e: impl std::fmt::Display) -> Response {

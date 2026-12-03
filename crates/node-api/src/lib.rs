@@ -40,12 +40,14 @@ pub struct PortDef {
 /// Services the host injects so nodes can start child workflows or call MCP tools.
 #[async_trait]
 pub trait RuntimeServices: Send + Sync {
+    /// `wait_timeout` caps how long the parent blocks when `wait` is true (from executeWorkflow timeoutMs).
     async fn run_child_workflow(
         &self,
         workflow_id: &str,
         input: Value,
         wait: bool,
         depth: u32,
+        wait_timeout: Option<std::time::Duration>,
     ) -> Result<Value, NodeError>;
 
     async fn call_mcp_tool(

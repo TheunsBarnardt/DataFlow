@@ -2,8 +2,9 @@
 
 use dioxus::prelude::*;
 use dioxus_flow::prelude::{
-    Background, BackgroundVariant, ConnectEnd, Controls, Edge, EdgeViewCtx, Flow, Handle,
-    HandleKind, MiniMap, Node, NodeViewCtx, Point, Side,
+    use_flow_handle, use_overlay_inset, Background, BackgroundVariant, ConnectEnd, Edge,
+    EdgeViewCtx, Flow, FlowHandle, Handle, HandleKind, LayoutDirection, LayoutOptions, MiniMap,
+    Node, NodeViewCtx, Point, Side,
 };
 
 use super::flow_canvas::{
@@ -31,6 +32,137 @@ fn format_duration_ms(ms: f64) -> String {
 fn clamp_menu(x: f64, y: f64) -> (f64, f64) {
     let pad = 8.0;
     (x.max(pad), y.max(pad))
+}
+
+/// Left-to-right tidy used by Fit view / Shift+Alt+T. Skips flipping handle
+/// sides — studio nodes hard-code Left/Right ports in `StudioNodeView`.
+fn tidy_layout_options() -> LayoutOptions {
+    LayoutOptions {
+        direction: LayoutDirection::LeftToRight,
+        node_gap: 48.0,
+        rank_gap: 120.0,
+        update_handle_sides: false,
+    }
+}
+
+/// Zoom + fit controls. Fit view also tidies the graph (auto-layout) when
+/// editable — matching "tidy up on auto fit" so overlaps clear before zoom.
+#[component]
+fn CanvasControls(
+    flow: FlowHandle<StudioNodeData>,
+    #[props(default)] read_only: bool,
+) -> Element {
+    // 3 × 28px buttons + borders + 14px offset + breathing room.
+    use_overlay_inset(Side::Bottom, 112.0);
+    rsx! {
+        div {
+            class: "df-controls",
+            onpointerdown: move |evt| evt.stop_propagation(),
+            button {
+                class: "df-control-btn",
+                r#type: "button",
+                title: "Zoom in",
+                aria_label: "Zoom in",
+                onclick: move |_| {
+                    let _ = flow.zoom_in(200);
+                },
+                svg {
+                    view_box: "0 0 16 16",
+                    path {
+                        d: "M8 3.5v9M3.5 8h9",
+                        stroke: "currentColor",
+                        stroke_width: "1.6",
+                        stroke_linecap: "round",
+                        fill: "none",
+                    }
+                }
+            }
+            button {
+                class: "df-control-btn",
+                r#type: "button",
+                title: "Zoom out",
+                aria_label: "Zoom out",
+                onclick: move |_| {
+                    let _ = flow.zoom_out(200);
+                },
+                svg {
+                    view_box: "0 0 16 16",
+                    path {
+                        d: "M3.5 8h9",
+                        stroke: "currentColor",
+                        stroke_width: "1.6",
+                        stroke_linecap: "round",
+                        fill: "none",
+                    }
+                }
+            }
+            button {
+                class: "df-control-btn",
+                r#type: "button",
+                title: if read_only {
+                    "Fit view"
+                } else {
+                    "Fit view (tidy up)"
+                },
+                aria_label: if read_only { "Fit view" } else { "Fit view and tidy up" },
+                onclick: move |_| {
+                    if read_only {
+                        let _ = flow.fit_view(400);
+                    } else {
+                        let _ = flow.auto_layout(&tidy_layout_options());
+                    }
+                },
+                svg {
+                    view_box: "0 0 16 16",
+                    path {
+                        d: "M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10",
+                        stroke: "currentColor",
+                        stroke_width: "1.6",
+                        stroke_linecap: "round",
+                        stroke_linejoin: "round",
+                        fill: "none",
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Relative luminance (sRGB) for contrast decisions. Returns `None` if `hex` is not `#RGB`/`#RRGGBB`.
+fn hex_relative_luminance(hex: &str) -> Option<f64> {
+    let h = hex.trim().trim_start_matches('#');
+    let (r, g, b) = match h.len() {
+        3 => {
+            let r = u8::from_str_radix(&h[0..1].repeat(2), 16).ok()?;
+            let g = u8::from_str_radix(&h[1..2].repeat(2), 16).ok()?;
+            let b = u8::from_str_radix(&h[2..3].repeat(2), 16).ok()?;
+            (r, g, b)
+        }
+        6 => {
+            let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+            (r, g, b)
+        }
+        _ => return None,
+    };
+    let channel = |c: u8| {
+        let s = f64::from(c) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    Some(0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b))
+}
+
+/// Dark text on light stickies, light text on dark stickies (theme `text-foreground` fails on `#fef3c7`).
+fn sticky_note_text_color(bg_hex: &str) -> &'static str {
+    match hex_relative_luminance(bg_hex) {
+        Some(l) if l > 0.45 => "#1a1a1a",
+        _ => "#f5f5f5",
+    }
 }
 
 fn edge_label_chip(lbl: &str, style: &str) -> Element {
@@ -108,7 +240,11 @@ fn StudioNodeView(
     let id_open = id.clone();
 
     if ty == "stickyNote" {
-        let sticky_bg = data.color.clone().unwrap_or_else(|| "#fef3c7".into());
+        let sticky_bg = data
+            .color
+            .clone()
+            .unwrap_or_else(|| "#7A5533".into());
+        let sticky_fg = sticky_note_text_color(&sticky_bg);
         let content = data
             .note
             .clone()
@@ -122,8 +258,8 @@ fn StudioNodeView(
         let opacity = if data.disabled { "opacity-55" } else { "" };
         return rsx! {
             div {
-                class: "relative min-h-[100px] min-w-[160px] max-w-[280px] rounded-lg border border-black/10 px-3 py-2 shadow-md {ring} {opacity}",
-                style: "background:{sticky_bg}",
+                class: "relative min-h-[100px] min-w-[160px] max-w-[280px] rounded-lg border border-black/15 px-3 py-2 shadow-md {ring} {opacity}",
+                style: "background:{sticky_bg};color:{sticky_fg}",
                 ondoubleclick: move |e| {
                     e.stop_propagation();
                     on_open.call(id_open.clone());
@@ -135,7 +271,7 @@ fn StudioNodeView(
                     let c = e.client_coordinates();
                     on_context.call((id_ctx.clone(), c.x, c.y));
                 },
-                div { class: "whitespace-pre-wrap break-words text-sm leading-snug text-foreground/90",
+                div { class: "whitespace-pre-wrap break-words text-sm leading-snug",
                     "{content}"
                 }
             }
@@ -338,6 +474,7 @@ pub fn FlowCanvas(
     #[props(default)] on_toast: Option<EventHandler<String>>,
 ) -> Element {
     let draggable = !read_only;
+    let flow = use_flow_handle::<StudioNodeData>();
     let mut edge_menu = use_signal(|| None::<(String, f64, f64)>);
     let mut node_menu = use_signal(|| None::<(String, f64, f64)>);
     let mut rename_draft = use_signal(|| None::<(String, String)>);
@@ -567,6 +704,10 @@ pub fn FlowCanvas(
     let edge_view = {
         let on_request_add = on_request_add.clone();
         let mut confirm_delete = confirm_delete;
+        // WebView2 smears when many edges each host a HTML foreignObject (+/trash).
+        // Keep paths+SVG labels for all edges; mount chrome only when selected, or
+        // when the graph is small enough that always-on controls stay cheap.
+        const ALWAYS_ON_EDGE_CHROME_MAX: usize = 24;
         Callback::new(move |ctx: EdgeViewCtx| {
             let edge = ctx.edge.clone();
             let d = ctx.path.d.clone();
@@ -584,6 +725,9 @@ pub fn FlowCanvas(
             let source = edge.source.clone();
             let source_handle = edge.source_handle.clone();
             let edge_id_ctx = edge.id.clone();
+            let edge_count = edges().len();
+            let show_chrome = !read_only
+                && (edge.selected || edge_count <= ALWAYS_ON_EDGE_CHROME_MAX);
             rsx! {
                 path {
                     class: "df-edge-path",
@@ -592,27 +736,41 @@ pub fn FlowCanvas(
                     fill: "none",
                     "marker-end": "{marker}",
                 }
-                foreignObject {
-                    // Wide enough for method chip + add + delete without clipping hits.
-                    x: lx - 64.0,
-                    y: ly - 16.0,
-                    width: 128.0,
-                    height: 32.0,
-                    div {
-                        class: "flex h-full items-center justify-center gap-1",
-                        style: "pointer-events: auto;",
-                        oncontextmenu: move |e| {
-                            if read_only { return; }
-                            e.prevent_default();
-                            e.stop_propagation();
-                            let c = e.client_coordinates();
-                            node_menu.set(None);
-                            edge_menu.set(Some((edge_id_ctx.clone(), c.x, c.y)));
-                        },
-                        if let Some(lbl) = label.clone() {
-                            {edge_label_chip(&lbl, &style)}
+                // Lightweight label for dense graphs (no HTML foreignObject).
+                if !show_chrome {
+                    if let Some(lbl) = label.clone() {
+                        text {
+                            class: "df-edge-label fill-muted-foreground",
+                            style: "font-size: 10px; font-weight: 500; text-anchor: middle; dominant-baseline: central; pointer-events: none;",
+                            x: lx,
+                            y: ly,
+                            "{lbl}"
                         }
-                        if !read_only {
+                    }
+                }
+                if show_chrome {
+                    foreignObject {
+                        // Wide enough for method chip + add + delete without clipping hits.
+                        x: lx - 64.0,
+                        y: ly - 16.0,
+                        width: 128.0,
+                        height: 32.0,
+                        // Isolate HTML layer — reduces WebView2 transform ghosting.
+                        style: "overflow: visible;",
+                        div {
+                            class: "flex h-full items-center justify-center gap-1",
+                            style: "pointer-events: auto; transform: translateZ(0);",
+                            oncontextmenu: move |e| {
+                                if read_only { return; }
+                                e.prevent_default();
+                                e.stop_propagation();
+                                let c = e.client_coordinates();
+                                node_menu.set(None);
+                                edge_menu.set(Some((edge_id_ctx.clone(), c.x, c.y)));
+                            },
+                            if let Some(lbl) = label.clone() {
+                                {edge_label_chip(&lbl, &style)}
+                            }
                             button {
                                 r#type: "button",
                                 class: "flex h-5 w-5 items-center justify-center rounded-full border bg-card text-muted-foreground shadow-sm hover:border-[var(--brand)] hover:text-foreground",
@@ -677,7 +835,18 @@ pub fn FlowCanvas(
             onkeydown: move |e| {
                 if read_only { return; }
                 let key = e.key();
-                let mod_key = e.modifiers().ctrl() || e.modifiers().meta();
+                let mods = e.modifiers();
+                let mod_key = mods.ctrl() || mods.meta();
+                // Shift+Alt+T — tidy + fit (same as Fit view control).
+                if mods.shift()
+                    && mods.alt()
+                    && !mod_key
+                    && matches!(key, Key::Character(ref c) if c.eq_ignore_ascii_case("t"))
+                {
+                    e.prevent_default();
+                    let _ = flow.auto_layout(&tidy_layout_options());
+                    return;
+                }
                 let selected: Vec<String> = nodes()
                     .into_iter()
                     .filter(|n| n.selected)
@@ -737,6 +906,7 @@ pub fn FlowCanvas(
             Flow {
                 nodes,
                 edges,
+                handle: flow,
                 fit_view,
                 // Cap at 1× so fit_view never CSS-scales nodes up — WebView2
                 // blurs text/icons at fractional zooms above 100%.
@@ -767,21 +937,16 @@ pub fn FlowCanvas(
                         }
                     });
                 },
-                on_edge_click: move |id: String| {
-                    // Inline edge controls (+ / trash) already cover add/delete.
-                    // Do not open a context menu here — dioxus-flow only passes the
-                    // edge id (no pointer coords), and a hardcoded corner position
-                    // looked like a failed "Delete connection" toast.
+                on_edge_click: move |_id: String| {
+                    // Selection is applied by dioxus-flow; selected edges mount +/trash
+                    // chrome (always-on only when the graph is small — see edge_view).
+                    // Do not open a delete dialog or context menu here — dioxus-flow only
+                    // passes the edge id (no pointer coords).
                     if read_only {
                         return;
                     }
                     node_menu.set(None);
                     edge_menu.set(None);
-                    confirm_delete.set(Some((
-                        "edge".into(),
-                        id,
-                        "this connection".into(),
-                    )));
                 },
                 on_pane_click: move |_| {
                     close_menus();
@@ -820,28 +985,29 @@ pub fn FlowCanvas(
                     }
                 },
                 Background { variant: BackgroundVariant::Dots, gap: 18.0, size: 1.25 }
-                Controls {}
+                CanvasControls { flow, read_only }
                 MiniMap {}
             }
 
             if empty && !read_only {
                 div { class: "pointer-events-none absolute inset-0 z-10 flex items-center justify-center",
-                    div { class: "pointer-events-auto flex flex-col items-center gap-3 rounded-xl border bg-card/95 px-8 py-6 shadow-lg backdrop-blur",
-                        p { class: "text-sm text-muted-foreground", "This workflow is empty" }
-                        button {
-                            class: "inline-flex h-10 items-center gap-2 rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground",
-                            onclick: move |_| {
-                                if let Some(cb) = &on_request_add {
-                                    cb.call(PendingAddRequest {
-                                        connect_from: None,
-                                        source_handle: None,
-                                        triggers_only: true,
-                                    });
-                                }
-                            },
-                            Plus { class: Some("h-4 w-4".into()) }
-                            "Add first step"
+                    button {
+                        class: "pointer-events-auto flex flex-col items-center gap-3 rounded-md bg-transparent text-foreground outline-none focus-visible:ring-2 focus-visible:ring-[var(--brand)]",
+                        "aria-label": "Add first step",
+                        onclick: move |_| {
+                            if let Some(cb) = &on_request_add {
+                                cb.call(PendingAddRequest {
+                                    connect_from: None,
+                                    source_handle: None,
+                                    triggers_only: true,
+                                });
+                            }
+                        },
+                        div {
+                            class: "flex h-16 w-16 items-center justify-center rounded-lg border-2 border-dashed border-muted-foreground/50 bg-transparent text-muted-foreground transition-colors hover:border-foreground/70 hover:text-foreground",
+                            Plus { class: Some("h-8 w-8".into()) }
                         }
+                        span { class: "text-sm text-foreground/90", "Add first step..." }
                     }
                 }
             }

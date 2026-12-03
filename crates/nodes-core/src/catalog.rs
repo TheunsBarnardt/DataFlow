@@ -1,8 +1,8 @@
 //! Full Otto1890 Flow node catalog mirrored from TypeScript `DAY_ONE_NODE_TYPES`.
 
 use crate::{
-    api_extra, cm_com, control_extra, data, files_extra, http, logic, microsoft, triggers,
-    triggers_extra, wait,
+    api_extra, cm_com, control_extra, convert_to_file, data, files_extra, http, logic, microsoft,
+    triggers, triggers_extra, wait,
 };
 use async_trait::async_trait;
 use botflow_node_api::{
@@ -26,7 +26,7 @@ pub const ALL_NODE_SPECS: &[NodeSpec] = &[
     NodeSpec { type_name: "outlookTrigger", display_name: "Microsoft Outlook Trigger", category: "trigger", is_trigger: true },
     NodeSpec { type_name: "teamsTrigger", display_name: "Microsoft Teams Trigger", category: "trigger", is_trigger: true },
     NodeSpec { type_name: "whatsappTrigger", display_name: "WhatsApp Trigger", category: "trigger", is_trigger: true },
-    NodeSpec { type_name: "formTrigger", display_name: "Form Trigger", category: "trigger", is_trigger: true },
+    NodeSpec { type_name: "formTrigger", display_name: "On form submission", category: "trigger", is_trigger: true },
     NodeSpec { type_name: "errorTrigger", display_name: "Error Trigger", category: "trigger", is_trigger: true },
     NodeSpec { type_name: "localFileTrigger", display_name: "Local File Trigger", category: "trigger", is_trigger: true },
     NodeSpec { type_name: "sseTrigger", display_name: "SSE Trigger", category: "trigger", is_trigger: true },
@@ -56,7 +56,7 @@ pub const ALL_NODE_SPECS: &[NodeSpec] = &[
     NodeSpec { type_name: "apiRespond", display_name: "Respond to API", category: "api", is_trigger: false },
     NodeSpec { type_name: "graphql", display_name: "GraphQL", category: "api", is_trigger: false },
     NodeSpec { type_name: "jwt", display_name: "JWT", category: "api", is_trigger: false },
-    NodeSpec { type_name: "form", display_name: "Form", category: "api", is_trigger: false },
+    NodeSpec { type_name: "form", display_name: "Form", category: "api", is_trigger: false }, // n8n Form (page / ending)
     NodeSpec { type_name: "rssRead", display_name: "RSS Read", category: "api", is_trigger: false },
     NodeSpec { type_name: "sendEmail", display_name: "Send Email", category: "api", is_trigger: false },
     NodeSpec { type_name: "ftp", display_name: "FTP", category: "api", is_trigger: false },
@@ -87,6 +87,7 @@ pub const ALL_NODE_SPECS: &[NodeSpec] = &[
     NodeSpec { type_name: "compression", display_name: "Compression", category: "files", is_trigger: false },
     NodeSpec { type_name: "convertToFile", display_name: "Convert to File", category: "files", is_trigger: false },
     NodeSpec { type_name: "extractFromFile", display_name: "Extract from File", category: "files", is_trigger: false },
+    NodeSpec { type_name: "partitionFile", display_name: "Partition File", category: "files", is_trigger: false },
     NodeSpec { type_name: "readPdf", display_name: "Read PDF", category: "files", is_trigger: false },
     NodeSpec { type_name: "moveBinaryData", display_name: "Move Binary Data", category: "files", is_trigger: false },
     NodeSpec { type_name: "editImage", display_name: "Edit Image", category: "files", is_trigger: false },
@@ -173,6 +174,7 @@ pub fn register_specialized(registry: &mut NodeRegistry) {
     control_extra::register(registry);
     data::register(registry);
     files_extra::register(registry);
+    convert_to_file::register(registry);
     api_extra::register(registry);
     microsoft::register(registry);
     cm_com::register(registry);

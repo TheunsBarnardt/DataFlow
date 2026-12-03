@@ -8,9 +8,9 @@ use crate::components::flow::{
 use crate::components::layout::{MainSidebar, NavSection, WorkflowEditor};
 use crate::components::node_schemas::{get_schema, sanitize_parameters};
 use crate::components::panels::{
-    sample_from_api_endpoint_parameters, ApiProjectsPanel, AuditPanel, ConversationsPanel,
-    CredentialsPanel, InsightsPanel, LoginPage, NodeCatalogItem, NodeDetailsPanel, NodeUpdate,
-    NodesPanel, RunsPanel, VariablesPanel, WorkflowList,
+    input_for_node, ApiProjectsPanel, AuditPanel, ConversationsPanel, CredentialsPanel,
+    InsightsPanel, LoginPage, NodeCatalogItem, NodeDetailsPanel, NodeUpdate, NodesPanel,
+    RunsPanel, VariablesPanel, WorkflowList,
 };
 use crate::components::settings::{SettingsPageId, SettingsPanel, SettingsSidebar};
 use crate::components::icons::{CircleAlert, CircleCheck};
@@ -46,6 +46,98 @@ fn toast_title(variant: AlertVariant) -> &'static str {
         AlertVariant::Success => "Success",
         AlertVariant::Default => "Notice",
     }
+}
+
+/// Sanitize params, resolve NDV-equivalent input, POST `/execute-node`, pin output sample.
+fn spawn_execute_node(
+    node_id: String,
+    workflow_id: String,
+    mut doc_nodes: Signal<Vec<serde_json::Value>>,
+    doc_edges: Signal<Vec<serde_json::Value>>,
+    run_logs: Signal<Vec<serde_json::Value>>,
+    mut node_output_samples: Signal<std::collections::HashMap<String, serde_json::Value>>,
+    mut toast: Signal<Option<String>>,
+    mut details_open: Signal<bool>,
+) {
+    let nodes_snapshot = doc_nodes();
+    let doc = nodes_snapshot.iter().find(|n| {
+        n.get("id").and_then(|v| v.as_str()) == Some(node_id.as_str())
+    });
+    let params = doc
+        .and_then(|n| n.get("parameters").cloned());
+    let node_type = doc
+        .and_then(|n| n.get("type").and_then(|v| v.as_str()).map(String::from));
+    let sanitized = match (&node_type, &params) {
+        (Some(ty), Some(p)) => {
+            if let Some(schema) = get_schema(ty) {
+                match sanitize_parameters(schema, p) {
+                    Ok(clean) => Some(clean),
+                    Err(e) => {
+                        toast.set(Some(e));
+                        return;
+                    }
+                }
+            } else {
+                params.clone()
+            }
+        }
+        _ => params,
+    };
+    if let Some(clean) = sanitized.clone() {
+        doc_nodes.with_mut(|nodes| {
+            if let Some(n) = nodes.iter_mut().find(|n| {
+                n.get("id").and_then(|v| v.as_str()) == Some(node_id.as_str())
+            }) {
+                if let Some(obj) = n.as_object_mut() {
+                    obj.insert("parameters".into(), clean);
+                }
+            }
+        });
+    }
+    let ty = node_type.as_deref().unwrap_or("");
+    let empty_params = serde_json::Value::Object(Default::default());
+    let params_for_input = sanitized.as_ref().unwrap_or(&empty_params);
+    let step_input = input_for_node(
+        &node_id,
+        ty,
+        params_for_input,
+        &run_logs(),
+        &node_output_samples(),
+        &doc_nodes(),
+        &doc_edges(),
+    );
+    spawn(async move {
+        let mut body = serde_json::json!({
+            "nodeId": node_id,
+            "parameters": sanitized,
+        });
+        if let Some(input) = step_input {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("input".into(), input);
+            }
+        }
+        match crate::api::post_json(
+            &format!("/api/workflows/{workflow_id}/execute-node"),
+            body,
+        )
+        .await
+        {
+            Ok(v) => {
+                if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+                    toast.set(Some(err.to_string()));
+                } else {
+                    if let Some(out) = v.get("output") {
+                        node_output_samples.with_mut(|m| {
+                            m.insert(node_id.clone(), out.clone());
+                        });
+                    }
+                    toast.set(Some("Step executed".into()));
+                    details_open.set(true);
+                }
+            }
+            Err(e) => toast.set(Some(e)),
+        }
+    });
 }
 
 #[derive(Clone)]
@@ -134,8 +226,9 @@ pub fn App() -> Element {
         let soft = editor_open() && loaded_id.as_deref() == Some(id.as_str());
         if !soft {
             // Show the canvas when opening a workflow (e.g. API method row) —
-            // do not auto-open the first node's editor.
+            // do not auto-open the first node's editor or the add-node picker.
             details_open.set(false);
+            pending_add.set(None);
             workflow_doc.set(None);
             flow_nodes.set(vec![]);
             flow_edges.set(vec![]);
@@ -271,6 +364,8 @@ pub fn App() -> Element {
                     on_new_workflow: move |_| {
                         creating.set(true);
                         agent_open.set(false);
+                        // Empty canvas only — never auto-open the node picker.
+                        pending_add.set(None);
                         spawn(async move {
                             let body = serde_json::json!({ "name": "My workflow" });
                             match crate::api::post_json("/api/workflows", body).await {
@@ -416,6 +511,7 @@ pub fn App() -> Element {
                                     obj.remove("_id");
                                 }
                                 spawn(async move {
+                                    toast.set(Some("Starting run…".into()));
                                     let _ = crate::api::put_json(
                                         &format!("/api/workflows/{id}"),
                                         body,
@@ -446,7 +542,10 @@ pub fn App() -> Element {
                                                 run_logs.set(logs);
                                             }
                                             if let Some(run_id) = run_id {
-                                                for _ in 0..40 {
+                                                let mut last_fingerprint = String::new();
+                                                // Parallel sub-workflows often exceed 20s; keep
+                                                // polling so Execute nodes get ✓ / ✗ overlays.
+                                                for _ in 0..900 {
                                                     tokio::time::sleep(
                                                         std::time::Duration::from_millis(500),
                                                     )
@@ -459,19 +558,83 @@ pub fn App() -> Element {
                                                         continue;
                                                     };
                                                     let run = detail.get("run").unwrap_or(&detail);
+                                                    let status = run
+                                                        .get("status")
+                                                        .and_then(|s| s.as_str())
+                                                        .unwrap_or("")
+                                                        .to_string();
                                                     if let Some(logs) = run
                                                         .get("logs")
                                                         .and_then(|l| l.as_array())
                                                         .cloned()
                                                     {
-                                                        run_logs.set(logs);
+                                                        // Fingerprint statuses so we only push
+                                                        // signal updates when overlays change
+                                                        // (avoids UI jank during parallel waits).
+                                                        let fingerprint: String = logs
+                                                            .iter()
+                                                            .map(|l| {
+                                                                format!(
+                                                                    "{}:{}",
+                                                                    l.get("nodeId")
+                                                                        .and_then(|v| v.as_str())
+                                                                        .unwrap_or(""),
+                                                                    l.get("status")
+                                                                        .and_then(|v| v.as_str())
+                                                                        .unwrap_or("")
+                                                                )
+                                                            })
+                                                            .collect::<Vec<_>>()
+                                                            .join("|");
+                                                        if fingerprint != last_fingerprint {
+                                                            last_fingerprint = fingerprint;
+                                                            let prev = run_logs();
+                                                            let merged: Vec<serde_json::Value> = logs
+                                                                .into_iter()
+                                                                .map(|mut log| {
+                                                                    let nid = log
+                                                                        .get("nodeId")
+                                                                        .and_then(|v| v.as_str())
+                                                                        .unwrap_or("");
+                                                                    if log.get("output").is_none()
+                                                                        || log
+                                                                            .get("output")
+                                                                            .map(|o| o.is_null())
+                                                                            .unwrap_or(false)
+                                                                    {
+                                                                        if let Some(old) =
+                                                                            prev.iter().find(|p| {
+                                                                                p.get("nodeId")
+                                                                                    .and_then(|v| {
+                                                                                        v.as_str()
+                                                                                    })
+                                                                                    == Some(nid)
+                                                                            })
+                                                                        {
+                                                                            if let Some(out) =
+                                                                                old.get("output")
+                                                                                    .cloned()
+                                                                            {
+                                                                                if let Some(obj) =
+                                                                                    log.as_object_mut()
+                                                                                {
+                                                                                    obj.insert(
+                                                                                        "output"
+                                                                                            .into(),
+                                                                                        out,
+                                                                                    );
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    log
+                                                                })
+                                                                .collect();
+                                                            run_logs.set(merged);
+                                                        }
                                                     }
-                                                    let status = run
-                                                        .get("status")
-                                                        .and_then(|s| s.as_str())
-                                                        .unwrap_or("");
                                                     if matches!(
-                                                        status,
+                                                        status.as_str(),
                                                         "completed"
                                                             | "failed"
                                                             | "cancelled"
@@ -601,85 +764,16 @@ pub fn App() -> Element {
                                         open_nodes_tick.with_mut(|t| *t += 1);
                                     },
                                     on_execute_node: move |node_id: String| {
-                                        let wid = selected_id().unwrap_or_default();
-                                        let doc = doc_nodes().into_iter().find(|n| {
-                                            n.get("id").and_then(|v| v.as_str())
-                                                == Some(node_id.as_str())
-                                        });
-                                        let params = doc
-                                            .as_ref()
-                                            .and_then(|n| n.get("parameters").cloned());
-                                        let node_type = doc
-                                            .and_then(|n| n.get("type").and_then(|v| v.as_str()).map(String::from));
-                                        let sanitized = match (&node_type, &params) {
-                                            (Some(ty), Some(p)) => {
-                                                if let Some(schema) = get_schema(ty) {
-                                                    match sanitize_parameters(schema, p) {
-                                                        Ok(clean) => Some(clean),
-                                                        Err(e) => {
-                                                            toast.set(Some(e));
-                                                            return;
-                                                        }
-                                                    }
-                                                } else {
-                                                    params.clone()
-                                                }
-                                            }
-                                            _ => params,
-                                        };
-                                        if let Some(clean) = sanitized.clone() {
-                                            doc_nodes.with_mut(|nodes| {
-                                                if let Some(n) = nodes.iter_mut().find(|n| {
-                                                    n.get("id").and_then(|v| v.as_str())
-                                                        == Some(node_id.as_str())
-                                                }) {
-                                                    if let Some(obj) = n.as_object_mut() {
-                                                        obj.insert("parameters".into(), clean);
-                                                    }
-                                                }
-                                            });
-                                        }
-                                        let step_input = if node_type.as_deref() == Some("apiEndpoint") {
-                                            sanitized
-                                                .as_ref()
-                                                .and_then(sample_from_api_endpoint_parameters)
-                                        } else {
-                                            None
-                                        };
-                                        spawn(async move {
-                                            let mut body = serde_json::json!({
-                                                "nodeId": node_id,
-                                                "parameters": sanitized,
-                                            });
-                                            if let Some(input) = step_input {
-                                                if let Some(obj) = body.as_object_mut() {
-                                                    obj.insert("input".into(), input);
-                                                }
-                                            }
-                                            match crate::api::post_json(
-                                                &format!("/api/workflows/{wid}/execute-node"),
-                                                body,
-                                            )
-                                            .await
-                                            {
-                                                Ok(v) => {
-                                                    if let Some(err) =
-                                                        v.get("error").and_then(|e| e.as_str())
-                                                    {
-                                                        toast.set(Some(err.to_string()));
-                                                    } else {
-                                                        if let Some(out) = v.get("output") {
-                                                            node_output_samples.with_mut(|m| {
-                                                                m.insert(node_id.clone(), out.clone());
-                                                            });
-                                                        }
-                                                        toast.set(Some("Step executed".into()));
-                                                        details_open.set(true);
-                                                    }
-                                                }
-                                                Err(e) => toast.set(Some(e)),
-                                            }
-                                        });
+                                        spawn_execute_node(
+                                            node_id,
+                                            selected_id().unwrap_or_default(),
+                                            doc_nodes,
+                                            doc_edges,
+                                            run_logs,
+                                            node_output_samples,
+                                            toast,
+                                            details_open,
+                                        );
                                     },
                                     on_toast: move |msg: String| toast.set(Some(msg)),
                                 }
@@ -703,85 +797,16 @@ pub fn App() -> Element {
                                         });
                                     },
                                     on_execute_node: move |node_id: String| {
-                                        let wid = selected_id().unwrap_or_default();
-                                        let doc = doc_nodes().into_iter().find(|n| {
-                                            n.get("id").and_then(|v| v.as_str())
-                                                == Some(node_id.as_str())
-                                        });
-                                        let params = doc
-                                            .as_ref()
-                                            .and_then(|n| n.get("parameters").cloned());
-                                        let node_type = doc
-                                            .and_then(|n| n.get("type").and_then(|v| v.as_str()).map(String::from));
-                                        let sanitized = match (&node_type, &params) {
-                                            (Some(ty), Some(p)) => {
-                                                if let Some(schema) = get_schema(ty) {
-                                                    match sanitize_parameters(schema, p) {
-                                                        Ok(clean) => Some(clean),
-                                                        Err(e) => {
-                                                            toast.set(Some(e));
-                                                            return;
-                                                        }
-                                                    }
-                                                } else {
-                                                    params.clone()
-                                                }
-                                            }
-                                            _ => params,
-                                        };
-                                        if let Some(clean) = sanitized.clone() {
-                                            doc_nodes.with_mut(|nodes| {
-                                                if let Some(n) = nodes.iter_mut().find(|n| {
-                                                    n.get("id").and_then(|v| v.as_str())
-                                                        == Some(node_id.as_str())
-                                                }) {
-                                                    if let Some(obj) = n.as_object_mut() {
-                                                        obj.insert("parameters".into(), clean);
-                                                    }
-                                                }
-                                            });
-                                        }
-                                        let step_input = if node_type.as_deref() == Some("apiEndpoint") {
-                                            sanitized
-                                                .as_ref()
-                                                .and_then(sample_from_api_endpoint_parameters)
-                                        } else {
-                                            None
-                                        };
-                                        spawn(async move {
-                                            let mut body = serde_json::json!({
-                                                "nodeId": node_id,
-                                                "parameters": sanitized,
-                                            });
-                                            if let Some(input) = step_input {
-                                                if let Some(obj) = body.as_object_mut() {
-                                                    obj.insert("input".into(), input);
-                                                }
-                                            }
-                                            match crate::api::post_json(
-                                                &format!("/api/workflows/{wid}/execute-node"),
-                                                body,
-                                            )
-                                            .await
-                                            {
-                                                Ok(v) => {
-                                                    if let Some(err) =
-                                                        v.get("error").and_then(|e| e.as_str())
-                                                    {
-                                                        toast.set(Some(err.to_string()));
-                                                    } else {
-                                                        if let Some(out) = v.get("output") {
-                                                            node_output_samples.with_mut(|m| {
-                                                                m.insert(node_id.clone(), out.clone());
-                                                            });
-                                                        }
-                                                        toast.set(Some("Step executed".into()));
-                                                        details_open.set(true);
-                                                    }
-                                                }
-                                                Err(e) => toast.set(Some(e)),
-                                            }
-                                        });
+                                        spawn_execute_node(
+                                            node_id,
+                                            selected_id().unwrap_or_default(),
+                                            doc_nodes,
+                                            doc_edges,
+                                            run_logs,
+                                            node_output_samples,
+                                            toast,
+                                            details_open,
+                                        );
                                     },
                                     on_close: move |_| details_open.set(false),
                                     on_param_error: move |msg: String| toast.set(Some(msg)),
@@ -910,6 +935,7 @@ pub fn App() -> Element {
                         on_create_workflow: move |_| {
                             creating.set(true);
                             agent_open.set(false);
+                            pending_add.set(None);
                             spawn(async move {
                                 let body = serde_json::json!({ "name": "My workflow" });
                                 match crate::api::post_json("/api/workflows", body).await {
@@ -976,6 +1002,7 @@ pub fn App() -> Element {
                         on_create: move |_| {
                             creating.set(true);
                             agent_open.set(false);
+                            pending_add.set(None);
                             spawn(async move {
                                 let body = serde_json::json!({ "name": "My workflow" });
                                 match crate::api::post_json("/api/workflows", body).await {

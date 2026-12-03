@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use botflow_workflow_model::{RunDoc, WorkflowDoc};
+use botflow_workflow_model::{NodeRunState, RunDoc, WorkflowDoc};
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use mongodb::{
@@ -409,6 +409,17 @@ pub async fn update_run(db: &Db, run: &RunDoc) -> Result<()> {
     Ok(())
 }
 
+/// Mid-run progress write — no-ops if the run already finished (avoids wiping final I/O).
+pub async fn update_run_if_unfinished(db: &Db, run: &RunDoc) -> Result<bool> {
+    let id = run.id.as_deref().context("run id required")?;
+    let mut filter = id_filter(id);
+    filter.insert("finishedAt", Bson::Null);
+    let mut doc = to_doc(run)?;
+    doc.remove("_id");
+    let res = db.runs.replace_one(filter, doc).await?;
+    Ok(res.matched_count > 0)
+}
+
 pub async fn get_run(db: &Db, id: &str) -> Result<Option<RunDoc>> {
     let Some(doc) = db.runs.find_one(id_filter(id)).await? else {
         return Ok(None);
@@ -416,7 +427,106 @@ pub async fn get_run(db: &Db, id: &str) -> Result<Option<RunDoc>> {
     Ok(Some(parse_run_doc(doc)?))
 }
 
+/// Run metadata + step headers only (no run/step input/output payloads).
+pub async fn get_run_summary(db: &Db, id: &str) -> Result<Option<RunDoc>> {
+    let filter = id_filter(id);
+    let projection = doc! {
+        "input": 0,
+        "output": 0,
+        "logs.input": 0,
+        "logs.output": 0,
+        "nodeStates.input": 0,
+        "nodeStates.output": 0,
+        "node_states.input": 0,
+        "node_states.output": 0,
+    };
+    let Some(doc) = db.runs.find_one(filter).projection(projection).await? else {
+        return Ok(None);
+    };
+    Ok(Some(parse_run_doc(doc)?))
+}
+
+/// Single step I/O by index — projects only that array element from Mongo.
+pub async fn get_run_step(db: &Db, id: &str, index: usize) -> Result<Option<NodeRunState>> {
+    let idx = index as i64;
+    // Documents may store steps as `logs` (legacy) or `nodeStates` (serde camelCase).
+    let pipeline = vec![
+        doc! { "$match": id_filter(id) },
+        doc! {
+            "$project": {
+                "step": {
+                    "$cond": [
+                        { "$gt": [{ "$size": { "$ifNull": ["$logs", []] } }, 0] },
+                        { "$arrayElemAt": ["$logs", idx] },
+                        { "$arrayElemAt": [{ "$ifNull": ["$nodeStates", []] }, idx] },
+                    ]
+                }
+            }
+        },
+    ];
+    let mut cursor = db.runs.aggregate(pipeline).await?;
+    let Some(doc) = cursor.try_next().await? else {
+        return Ok(None);
+    };
+    let Some(step_bson) = doc.get("step").cloned() else {
+        return Ok(None);
+    };
+    if matches!(step_bson, Bson::Null) {
+        return Ok(None);
+    }
+    let Bson::Document(mut step_doc) = step_bson else {
+        return Ok(None);
+    };
+    normalize_dt_field(&mut step_doc, "startedAt");
+    normalize_dt_field(&mut step_doc, "finishedAt");
+    let mut step: NodeRunState = from_doc(step_doc.clone()).or_else(|e| {
+        let json = mongodb::bson::from_document::<serde_json::Value>(step_doc)?;
+        serde_json::from_value(json).map_err(|e2| anyhow::anyhow!("step decode: {e}; {e2}"))
+    })?;
+    if step.node_name.is_none() {
+        step.node_name = Some(step.node_id.clone());
+    }
+    Ok(Some(step))
+}
+
 pub async fn list_runs(db: &Db, workflow_id: Option<&str>, limit: i64) -> Result<Vec<RunDoc>> {
+    list_runs_lean(db, workflow_id, limit).await
+}
+
+/// List runs without bulky `input` / `output` / step payloads.
+/// The executions UI only needs metadata for the list; step I/O is loaded via [`get_run`].
+pub async fn list_runs_lean(db: &Db, workflow_id: Option<&str>, limit: i64) -> Result<Vec<RunDoc>> {
+    let filter = match workflow_id {
+        Some(wid) => doc! { "workflowId": wid },
+        None => doc! {},
+    };
+    // Exclude heavy fields — full list payloads were multi‑MB and made Executions crawl.
+    let projection = doc! {
+        "input": 0,
+        "output": 0,
+        "logs": 0,
+        "nodeStates": 0,
+        "node_states": 0,
+    };
+    let mut cursor = db
+        .runs
+        .find(filter)
+        .projection(projection)
+        .sort(doc! { "startedAt": -1 })
+        .limit(limit)
+        .await?;
+    let mut out = Vec::new();
+    while let Some(doc) = cursor.try_next().await? {
+        match parse_run_doc(doc) {
+            Ok(run) => out.push(run),
+            Err(e) => tracing::warn!(error = %e, "skipping unreadable run document"),
+        }
+    }
+    Ok(out)
+}
+
+/// Full run documents (including step I/O). Prefer [`list_runs_lean`] for UI lists.
+pub async fn list_runs_full(db: &Db, workflow_id: Option<&str>, limit: i64) -> Result<Vec<RunDoc>> {
     let filter = match workflow_id {
         Some(wid) => doc! { "workflowId": wid },
         None => doc! {},

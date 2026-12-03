@@ -944,7 +944,16 @@ fn editor_canvas_stack(
     canvas: Element,
 ) -> Element {
     rsx! {
-        div { class: "relative h-full min-h-0 min-w-0 w-full",
+        div {
+            class: "relative h-full min-h-0 min-w-0 w-full",
+            // Esc closes the nodes side panel from anywhere in the editor stack.
+            onkeydown: move |e| {
+                if nodes_open() && e.key() == Key::Escape {
+                    e.prevent_default();
+                    nodes_open.set(false);
+                    triggers_only.set(false);
+                }
+            },
             // Fill the editor pane explicitly — percentage height alone collapses
             // when an ancestor is not a flex/sized box, leaving a blank canvas.
             // isolate: dioxus-flow raises selected/dragged nodes to z-index 1000;
@@ -954,7 +963,8 @@ fn editor_canvas_stack(
                 {canvas}
             }
 
-            div { class: "absolute right-3 top-3 z-10 flex items-center gap-2",
+            // Above the nodes dismiss layer (z-19) so Agent/Nodes stay clickable.
+            div { class: "absolute right-3 top-3 z-30 flex items-center gap-2",
                 Button {
                     size: ButtonSize::Sm,
                     variant: ButtonVariant::Outline,
@@ -992,67 +1002,67 @@ fn editor_canvas_stack(
             }
 
             if nodes_open() {
-                // fixed + z-[200] (compiled; matches Dialog) so this sits above the
-                // node details sheet (z-40) and selected canvas nodes (z-1000, but
-                // trapped by isolate on the canvas wrapper above).
+                // Transparent hit-target over the canvas; aside sits above at z-20.
+                // pointerdown (not only click) so dioxus-flow pan/select can't swallow it.
                 div {
-                    class: "fixed inset-0 z-[200] flex items-start justify-center bg-black/40 p-4 pt-[8vh] backdrop-blur-[1px]",
-                    onclick: move |_| {
+                    class: "absolute inset-0 z-[19] bg-transparent",
+                    "aria-hidden": "true",
+                    onpointerdown: move |_| {
                         nodes_open.set(false);
                         triggers_only.set(false);
                     },
-                    div {
-                        class: "flex max-h-[80vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border bg-card shadow-2xl",
-                        onclick: move |e| e.stop_propagation(),
-                        role: "dialog",
-                        "aria-modal": "true",
-                        "aria-label": if triggers_only() { "Choose a trigger" } else { "Add node" },
-                        div { class: "flex items-start justify-between gap-3 border-b px-4 py-3",
-                            div {
-                                h2 { class: "text-base font-semibold",
-                                    if triggers_only() {
-                                        "Choose a trigger"
-                                    } else {
-                                        "What happens next?"
-                                    }
-                                }
-                                p { class: "text-xs text-muted-foreground",
-                                    if triggers_only() {
-                                        "Pick how this workflow should start."
-                                    } else {
-                                        "Search or pick a node. Tab opens this panel · Esc closes."
-                                    }
+                }
+                // Right dock (AgentDrawer pattern). Canvas uses isolate so selected
+                // dioxus-flow nodes (z-1000) stay behind this sibling overlay.
+                aside {
+                    class: "absolute inset-y-0 right-0 z-20 flex w-[min(28rem,100%)] flex-col border-l bg-card shadow-xl",
+                    role: "complementary",
+                    "aria-label": if triggers_only() { "Choose a trigger" } else { "Add node" },
+                    div { class: "flex shrink-0 items-start justify-between gap-3 border-b px-4 py-3",
+                        div {
+                            h2 { class: "text-base font-semibold",
+                                if triggers_only() {
+                                    "What triggers this workflow?"
+                                } else {
+                                    "What happens next?"
                                 }
                             }
-                            button {
-                                class: "inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-muted",
-                                "aria-label": "Close",
-                                onclick: move |_| {
-                                    nodes_open.set(false);
-                                    triggers_only.set(false);
-                                },
-                                X { class: Some("h-4 w-4".into()) }
+                            p { class: "text-xs text-muted-foreground",
+                                if triggers_only() {
+                                    "A trigger is a step that starts your workflow."
+                                } else {
+                                    "Search or pick a node. Tab opens this panel · Esc or click canvas closes."
+                                }
                             }
                         }
-                        div { class: "min-h-0 flex-1 overflow-hidden",
-                            NodesPanel {
-                                compact: true,
-                                hide_header: true,
-                                can_add: true,
-                                variant: NodesPanelVariant::Grid,
-                                triggers_only: triggers_only(),
-                                on_add_node: move |item: NodeCatalogItem| {
-                                    on_add_node.call(item);
-                                    nodes_open.set(false);
-                                    triggers_only.set(false);
-                                },
-                            }
+                        button {
+                            class: "inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-muted",
+                            "aria-label": "Close",
+                            onclick: move |_| {
+                                nodes_open.set(false);
+                                triggers_only.set(false);
+                            },
+                            X { class: Some("h-4 w-4".into()) }
+                        }
+                    }
+                    div { class: "min-h-0 flex-1 overflow-hidden",
+                        NodesPanel {
+                            compact: true,
+                            hide_header: true,
+                            can_add: true,
+                            variant: NodesPanelVariant::Grid,
+                            triggers_only: triggers_only(),
+                            on_add_node: move |item: NodeCatalogItem| {
+                                on_add_node.call(item);
+                                nodes_open.set(false);
+                                triggers_only.set(false);
+                            },
                         }
                     }
                 }
             }
 
-            div { class: "pointer-events-none absolute inset-x-0 bottom-4 z-10 flex justify-center",
+            div { class: "pointer-events-none absolute inset-x-0 bottom-4 z-30 flex justify-center",
                 Button {
                     size: ButtonSize::Lg,
                     class: Some("pointer-events-auto h-11 rounded-xl px-6 text-[13px] font-semibold tracking-tight shadow-[0_8px_28px_color-mix(in_oklch,var(--brand)_35%,transparent)]".into()),

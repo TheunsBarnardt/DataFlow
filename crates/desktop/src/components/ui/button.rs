@@ -70,11 +70,13 @@ pub fn Button(
         size.as_str(),
         class.as_deref().unwrap_or("")
     );
+    let type_attr = r#type.as_deref().unwrap_or("button");
+    let title_attr = title.as_deref();
     rsx! {
         button {
-            r#type: r#type.unwrap_or_else(|| "button".into()),
+            r#type: type_attr,
             class: "{class}",
-            title: title,
+            title: title_attr,
             disabled,
             onclick: move |e| {
                 if let Some(h) = &onclick {

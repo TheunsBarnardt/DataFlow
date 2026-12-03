@@ -6,7 +6,7 @@
 | webhook | yes | — | main | `path` |
 | schedule | yes | — | main | `triggerTimes[]` (mode → hour/minute/every X/custom cron); legacy `cron` / `intervalMinutes` still accepted — poller uses Mongo `schedules` (`crons`, `next_run_at`) |
 | interval | yes | — | main | same cron compilation as schedule |
-| httpRequest | no | main | main | `url`, `method`, `headers`, `body` |
+| httpRequest | no | main | main | `url`, `method`; auth via credential select/create (no inline secrets) |
 | set | no | main | main | `values` / `json`, `keepOnlySet` |
 | if | no | main | true, false | `field`, `operator`, `rightValue` / `value` |
 | merge | no | main | main | — |
@@ -25,14 +25,16 @@
 | popiaScrub | `deniedSubstrings`, `allowedKeys` — strip keys before respond |
 | postgres | `query`, `connectionString`/`POSTGRES_URL`; MCP/API query-override blocked |
 | postgresStoredProc | `procedure`, `parameters` object; preferred for MCP/AI |
-| sendEmail | `to`, `subject`, `text`; prefer `credentialId` (smtp), else `SMTP_HOST`/`USER`/`PASSWORD`/`FROM` |
+| sendEmail | `credentialId` (smtp select/create), `to`, `subject`, `text`/`html`; env `SMTP_*` only as runtime fallback |
 | readFile / writeFile | `path` under `BOTFLOW_FILE_ROOT` |
-| ftp / ssh / git / ldap | credential-backed remote ops |
+| ftp / ssh / ldap | `credentialId` select/create (connection secrets not on the node) |
 | llm / aiTransform | `prompt`, `model`, `maxTokens`; allowlist via `LLM_MODEL_ALLOWLIST` |
 | approval | `decision` or `APPROVAL_AUTO=1` |
-| outlook | `operation`/`action` `listMessages`, `top`, `select`, `filter`, `unreadOnly`; prefer `credentialId` with `accessToken`, else `MS_GRAPH_TOKEN` |
-| microsoftGraph / excelOnline / sharepoint | Graph paths / workbook / sites+lists |
-| form / formTrigger | Map form fields; HTTP form posts via webhook path ingress |
+| outlook | `credentialId` select/create; `operation`/`action` `listMessages`, `top`, `select`, `filter`, `unreadOnly` |
+| microsoftGraph / excelOnline / sharepoint | `credentialId` select/create; Graph paths / workbook / sites+lists |
+| formTrigger (On form submission) | n8n Form Trigger: fields UI, `/form` + `/form-test`, IP allowlist, ignore bots, basic auth, CSS/attribution, respond text/redirect; files → `binary.Media_Attachments` |
+| form | n8n Form page / Form Ending (`text` / `redirect` / `showText` / `returnBinary`) after Form Trigger |
+| convertToFile | n8n ops csv/html/rtf/ods/xls/xlsx/toJson/toText/toBinary/iCal + encoding/BOM → named binary bag |
 
 ## Event triggers
 

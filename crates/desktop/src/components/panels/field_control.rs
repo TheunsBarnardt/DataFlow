@@ -4,14 +4,17 @@ use serde_json::Value;
 use super::condition_builder::{AssignmentsEditor, ConditionBuilder};
 use super::credentials_picker::{is_credential_field, CredentialsPicker};
 use super::expression_field::ExpressionField;
+use super::form_fields_editor::FormFieldsEditor;
 use super::key_value_editor::KeyValueEditor;
 use super::switch_rules_editor::SwitchRulesEditor;
 use super::trigger_times_editor::TriggerTimesEditor;
 use super::variable_aware_field::VariableAwareTextarea;
+use crate::components::icons::Folder;
 use crate::components::node_schemas::FieldDef;
 use super::json_schema_properties_editor::JsonSchemaPropertiesEditor;
 use crate::components::ui::{
-    CodeEditor, Input, Label, Select, SelectOption, Switch, Textarea,
+    Button, ButtonSize, ButtonVariant, CodeEditor, Input, Label, Select, SelectOption, Switch,
+    Textarea,
 };
 use crate::format_code::CodeLanguage;
 
@@ -21,6 +24,17 @@ fn value_as_string(value: &Value) -> String {
         Value::Null => String::new(),
         other => other.to_string(),
     }
+}
+
+/// Native OS file/folder picker for local disk path parameters.
+fn pick_disk_path(browse: &str) -> Option<String> {
+    let dialog = rfd::FileDialog::new();
+    let path = match browse {
+        "directory" => dialog.set_title("Select folder").pick_folder(),
+        "save" => dialog.set_title("Choose save location").save_file(),
+        _ => dialog.set_title("Select file").pick_file(),
+    };
+    path.map(|p| p.to_string_lossy().into_owned())
 }
 
 #[component]
@@ -90,6 +104,59 @@ pub fn FieldControl(
                         selected: current == opt.value,
                         "{opt.label}"
                     }
+                }
+            }
+        };
+    }
+
+    if field.kind == "color" {
+        let current = value
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| {
+                field
+                    .default
+                    .as_ref()
+                    .and_then(|v| v.as_str().map(str::to_string))
+            })
+            .unwrap_or_default();
+        let options = field.options.clone().unwrap_or_default();
+        let custom_id = format!("{id}-custom");
+        return rsx! {
+            div { class: "flex flex-wrap items-center gap-2",
+                for opt in options {
+                    {
+                        let selected = current.eq_ignore_ascii_case(&opt.value);
+                        let ring = if selected {
+                            "ring-2 ring-[var(--brand)] ring-offset-2 ring-offset-background"
+                        } else {
+                            "ring-1 ring-border hover:ring-muted-foreground/50"
+                        };
+                        let swatch = opt.value.clone();
+                        let title = opt.label.clone();
+                        rsx! {
+                            button {
+                                r#type: "button",
+                                class: "size-7 shrink-0 rounded-full {ring}",
+                                style: "background:{swatch}",
+                                title: "{title}",
+                                aria_label: "{title}",
+                                onclick: move |_| on_change.call(Value::String(swatch.clone())),
+                            }
+                        }
+                    }
+                }
+                input {
+                    id: "{custom_id}",
+                    r#type: "color",
+                    class: "h-7 w-7 cursor-pointer rounded-full border border-border bg-transparent p-0",
+                    value: if current.starts_with('#') && (current.len() == 4 || current.len() == 7) {
+                        current.clone()
+                    } else {
+                        "#7A5533".into()
+                    },
+                    title: "Custom color",
+                    oninput: move |e: FormEvent| on_change.call(Value::String(e.value())),
                 }
             }
         };
@@ -322,8 +389,57 @@ pub fn FieldControl(
         };
     }
 
-    // Default / string → ExpressionField
+    if field.kind == "formFields" {
+        return rsx! {
+            FormFieldsEditor {
+                value: value.clone(),
+                on_change,
+                id_prefix: Some(id.clone()),
+            }
+        };
+    }
+
+    // Default / string → ExpressionField (+ optional native Browse for disk paths)
     let text = value_as_string(&value);
+    if let Some(browse) = field.browse.clone() {
+        let browse_title = match browse.as_str() {
+            "directory" => "Browse for a folder on this computer",
+            "save" => "Choose a save location on this computer",
+            _ => "Browse for a file on this computer",
+        };
+        let browse_label = match browse.as_str() {
+            "directory" => "Browse folder",
+            "save" => "Browse…",
+            _ => "Browse",
+        };
+        return rsx! {
+            div { class: "flex items-end gap-2",
+                div { class: "min-w-0 flex-1",
+                    ExpressionField {
+                        id: Some(id),
+                        value: text,
+                        placeholder: field.placeholder.clone(),
+                        expr_bus,
+                        active_field,
+                        on_change: move |next: String| on_change.call(Value::String(next)),
+                    }
+                }
+                Button {
+                    variant: ButtonVariant::Outline,
+                    size: ButtonSize::Sm,
+                    class: Some("mb-0.5 shrink-0 gap-1.5".into()),
+                    title: Some(browse_title.into()),
+                    onclick: move |_| {
+                        if let Some(path) = pick_disk_path(&browse) {
+                            on_change.call(Value::String(path));
+                        }
+                    },
+                    Folder { class: Some("size-3.5".into()) }
+                    "{browse_label}"
+                }
+            }
+        };
+    }
     rsx! {
         ExpressionField {
             id: Some(id),

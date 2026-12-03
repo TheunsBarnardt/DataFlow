@@ -103,7 +103,7 @@ fn output_for_node(
 }
 
 /// React `detailsInputSample` parity: log.input → upstream output/sample → apiEndpoint schema.
-fn input_for_node(
+pub(crate) fn input_for_node(
     node_id: &str,
     node_type: &str,
     parameters: &Value,
@@ -619,9 +619,9 @@ pub fn NodeDetailsPanel(
                         let current_input = input_items.get(safe_in).cloned();
                         let current_output = output_items.get(safe_out).cloned();
                         let is_webhook = ty == "webhook";
-                        let can_execute = workflow_id.is_some()
-                            && on_execute_node.is_some()
-                            && !is_webhook;
+                        let is_form_trigger = ty == "formTrigger";
+                        let is_trigger = crate::components::flow::handles::is_trigger_type(&ty);
+                        let can_execute = workflow_id.is_some() && on_execute_node.is_some();
                         let input_hint = if ty == "apiEndpoint" {
                             "Add Query Params / Body (Key + Value) like Postman to preview $json.query / $json.body here."
                         } else {
@@ -629,11 +629,24 @@ pub fn NodeDetailsPanel(
                         };
                         let output_hint = if is_webhook {
                             "Listen for a test event to map incoming fields."
+                        } else if is_form_trigger {
+                            "Open the Test URL, submit the form, then inspect Binary / JSON output."
                         } else if ty == "apiEndpoint" {
                             "Add Query Params / Body values to preview request output for mapping."
+                        } else if is_trigger {
+                            "No trigger output yet. Execute or test this trigger."
                         } else {
                             "Execute step or open a run in Executions."
                         };
+                        let ndv_panel_count = if is_trigger { 2 } else { 3 };
+                        let ndv_sizes = if is_trigger {
+                            vec![45.0, 55.0]
+                        } else {
+                            vec![25.0, 50.0, 25.0]
+                        };
+                        let params_panel_index = if is_trigger { 0 } else { 1 };
+                        let output_panel_index = if is_trigger { 1 } else { 2 };
+                        let params_handle_index = if is_trigger { 0 } else { 1 };
 
                         rsx! {
                             div {
@@ -718,41 +731,42 @@ pub fn NodeDetailsPanel(
 
                             ResizablePanelGroup {
                                 orientation: ResizableOrientation::Horizontal,
-                                panel_count: 3,
-                                initial_sizes: vec![25.0, 50.0, 25.0],
+                                panel_count: ndv_panel_count,
+                                initial_sizes: ndv_sizes,
                                 class: Some("min-h-0 flex-1".into()),
 
-                                ResizablePanel {
-                                    panel_index: 0,
-                                    min_pct: 18.0,
-                                    max_pct: 45.0,
-                                    class: Some("flex h-full min-h-0 flex-col border-r".into()),
-                                    div { class: "flex shrink-0 items-center justify-between border-b px-3 py-2",
-                                        h3 { class: "text-xs font-semibold uppercase tracking-wide text-muted-foreground", "Input" }
-                                        if input_items.len() > 1 {
-                                            ItemPager {
-                                                index: safe_in,
-                                                total: input_items.len(),
-                                                on_change: move |i| input_index.set(i),
+                                if !is_trigger {
+                                    ResizablePanel {
+                                        panel_index: 0,
+                                        min_pct: 18.0,
+                                        max_pct: 45.0,
+                                        class: Some("flex h-full min-h-0 flex-col border-r".into()),
+                                        div { class: "flex shrink-0 items-center justify-between border-b px-3 py-2",
+                                            h3 { class: "text-xs font-semibold uppercase tracking-wide text-muted-foreground", "Input" }
+                                            if input_items.len() > 1 {
+                                                ItemPager {
+                                                    index: safe_in,
+                                                    total: input_items.len(),
+                                                    on_change: move |i| input_index.set(i),
+                                                }
+                                            } else if input_items.len() == 1 {
+                                                span { class: "text-[10px] text-muted-foreground", "1 item" }
                                             }
-                                        } else if input_items.len() == 1 {
-                                            span { class: "text-[10px] text-muted-foreground", "1 item" }
+                                        }
+                                        div { class: "flex min-h-0 flex-1 flex-col overflow-hidden p-3",
+                                            NdvDataPane {
+                                                title: "Input data".to_string(),
+                                                data: effective_input.clone().or(current_input),
+                                                empty_hint: input_hint.to_string(),
+                                                on_insert_expr: move |expr: String| expr_bus.set(Some(expr)),
+                                            }
                                         }
                                     }
-                                    div { class: "flex min-h-0 flex-1 flex-col overflow-hidden p-3",
-                                        NdvDataPane {
-                                            title: "Input data".to_string(),
-                                            data: effective_input.clone().or(current_input),
-                                            empty_hint: input_hint.to_string(),
-                                            on_insert_expr: move |expr: String| expr_bus.set(Some(expr)),
-                                        }
-                                    }
+                                    ResizableHandle { handle_index: 0 }
                                 }
 
-                                ResizableHandle { handle_index: 0 }
-
                                 ResizablePanel {
-                                    panel_index: 1,
+                                    panel_index: params_panel_index,
                                     min_pct: 30.0,
                                     max_pct: 70.0,
                                     class: Some("flex h-full min-h-0 flex-col".into()),
@@ -784,15 +798,29 @@ pub fn NodeDetailsPanel(
                                     }
                                     div { class: "flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto overscroll-contain p-3",
                                         if center_tab() == "parameters" {
-                                            if is_webhook {
+                                            if is_webhook || is_form_trigger {
                                                 if let Some(wid) = workflow_id.clone() {
                                                     WebhookListenPanel {
                                                         workflow_id: wid,
                                                         path: webhook_path.clone(),
-                                                        method: webhook_method.clone(),
+                                                        method: if is_form_trigger {
+                                                            "POST".into()
+                                                        } else {
+                                                            webhook_method.clone()
+                                                        },
                                                         workflow_enabled,
                                                         sample: webhook_sample(),
                                                         on_toast,
+                                                        production_prefix: if is_form_trigger {
+                                                            "/form".to_string()
+                                                        } else {
+                                                            "/hooks".to_string()
+                                                        },
+                                                        test_prefix: if is_form_trigger {
+                                                            "/form-test".to_string()
+                                                        } else {
+                                                            "/hooks-test".to_string()
+                                                        },
                                                         on_sample: {
                                                             let node_id = id.clone();
                                                             move |s: Option<WebhookSample>| {
@@ -861,10 +889,10 @@ pub fn NodeDetailsPanel(
                                     }
                                 }
 
-                                ResizableHandle { handle_index: 1 }
+                                ResizableHandle { handle_index: params_handle_index }
 
                                 ResizablePanel {
-                                    panel_index: 2,
+                                    panel_index: output_panel_index,
                                     min_pct: 18.0,
                                     max_pct: 45.0,
                                     class: Some("flex h-full min-h-0 flex-col border-l".into()),

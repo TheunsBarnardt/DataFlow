@@ -82,6 +82,12 @@ pub fn WebhookListenPanel(
     sample: Option<WebhookSample>,
     on_sample: EventHandler<Option<WebhookSample>>,
     #[props(default)] on_toast: Option<EventHandler<String>>,
+    /// Production URL path prefix (default `/hooks`).
+    #[props(default = "/hooks".to_string())]
+    production_prefix: String,
+    /// Test URL path prefix (default `/hooks-test`).
+    #[props(default = "/hooks-test".to_string())]
+    test_prefix: String,
 ) -> Element {
     let mut mode = use_signal(|| UrlMode::Test);
     let mut listening = use_signal(|| false);
@@ -91,14 +97,16 @@ pub fn WebhookListenPanel(
 
     let path_for_empty = path.clone();
     let path_for_url = path.clone();
+    let prod_prefix = production_prefix.clone();
+    let test_pref = test_prefix.clone();
     let absolute_url = use_memo(move || {
         let p = path_for_url.trim();
         if p.is_empty() {
             return String::new();
         }
         let suffix = match mode() {
-            UrlMode::Test => format!("/hooks-test/{p}"),
-            UrlMode::Production => format!("/hooks/{p}"),
+            UrlMode::Test => format!("{}/{p}", test_pref.trim_end_matches('/')),
+            UrlMode::Production => format!("{}/{p}", prod_prefix.trim_end_matches('/')),
         };
         format!("{}{}", public_origin(), suffix)
     });

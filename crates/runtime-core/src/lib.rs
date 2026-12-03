@@ -19,7 +19,8 @@ impl Default for RuntimeLimits {
         Self {
             max_concurrent_nodes: 8,
             default_node_timeout_ms: 60_000,
-            max_payload_bytes: 8 * 1024 * 1024,
+            // Keep step I/O inspectable without multi‑MB run docs (Executions / history).
+            max_payload_bytes: 64 * 1024,
         }
     }
 }
@@ -91,15 +92,23 @@ pub struct NodeOutputStore {
 
 impl NodeOutputStore {
     pub fn set(&mut self, node_id: &str, handle: Option<&str>, items: Vec<Value>) {
-        // Clone only when a branch handle also needs the items; otherwise move once.
         if let Some(h) = handle {
             self.by_handle
                 .entry(node_id.to_string())
                 .or_default()
                 .insert(h.to_string(), items.clone());
+            // Aggregate all branch items for generic consumers / UI.
+            let mut all = match self.by_node.get(node_id) {
+                Some(Value::Array(arr)) => arr.clone(),
+                _ => Vec::new(),
+            };
+            all.extend(items);
+            self.by_node
+                .insert(node_id.to_string(), Value::Array(all));
+        } else {
+            self.by_node
+                .insert(node_id.to_string(), Value::Array(items));
         }
-        self.by_node
-            .insert(node_id.to_string(), Value::Array(items));
     }
 
     pub fn get_items(&self, node_id: &str) -> Vec<Value> {
@@ -108,5 +117,13 @@ impl NodeOutputStore {
             Some(other) => vec![other.clone()],
             None => vec![],
         }
+    }
+
+    pub fn get_handle_items(&self, node_id: &str, handle: &str) -> Vec<Value> {
+        self.by_handle
+            .get(node_id)
+            .and_then(|m| m.get(handle))
+            .cloned()
+            .unwrap_or_default()
     }
 }

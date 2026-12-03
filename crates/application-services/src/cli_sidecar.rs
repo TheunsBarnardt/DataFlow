@@ -4,6 +4,7 @@
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
@@ -53,7 +54,7 @@ impl CliKind {
     pub fn install_hint(self) -> &'static str {
         match self {
             Self::Cursor => {
-                "Install Cursor Agent CLI, then run `agent login` (Windows: irm 'https://cursor.com/install?win32=true' | iex)."
+                "Install Cursor Agent CLI (Windows: irm 'https://cursor.com/install?win32=true' | iex), then run `agent login` and confirm with `agent status`."
             }
             Self::Claude => {
                 "Install Claude Code (`claude`), then sign in with your Claude Pro/Max account (`claude` / login)."
@@ -98,22 +99,60 @@ pub struct CliToolCall {
     pub arguments: Value,
 }
 
+/// How we invoke a local CLI. On Windows, Cursor's `agent.cmd` must be unwrapped to
+/// `node.exe` + `index.js` — CreateProcess cannot pass multi-line / quoted prompts through
+/// batch files (`batch file arguments are invalid`).
+#[derive(Clone, Debug)]
+struct CliLaunch {
+    /// Path shown in status UI (e.g. `agent.cmd`).
+    display: String,
+    /// Executable actually spawned.
+    program: String,
+    /// Args inserted before user/CLI args (e.g. path to `index.js`).
+    prefix_args: Vec<String>,
+}
+
 /// Resolve `agent` / `claude` on PATH (Windows: also try `.cmd` / `.exe`).
+#[allow(dead_code)] // public helper for diagnostics / future callers
 pub fn resolve_binary(kind: CliKind) -> Option<String> {
+    resolve_launch(kind).map(|l| l.display)
+}
+
+fn resolve_launch(kind: CliKind) -> Option<CliLaunch> {
     let name = kind.binary_name();
-    if which_ok(name) {
-        return Some(name.to_string());
-    }
+    let mut candidates: Vec<String> = vec![name.to_string()];
     #[cfg(windows)]
     {
         for ext in [".cmd", ".exe", ".bat"] {
-            let candidate = format!("{name}{ext}");
-            if which_ok(&candidate) {
-                return Some(candidate);
-            }
+            candidates.push(format!("{name}{ext}"));
         }
     }
-    None
+
+    let mut found: Option<String> = None;
+    for candidate in &candidates {
+        if which_ok(candidate) {
+            found = Some(candidate.clone());
+            break;
+        }
+    }
+    let display = found?;
+
+    #[cfg(windows)]
+    if kind == CliKind::Cursor {
+        if let Some((program, prefix_args)) = resolve_cursor_node_launch(&display) {
+            return Some(CliLaunch {
+                display,
+                program,
+                prefix_args,
+            });
+        }
+    }
+
+    Some(CliLaunch {
+        display: display.clone(),
+        program: display,
+        prefix_args: Vec::new(),
+    })
 }
 
 fn which_ok(bin: &str) -> bool {
@@ -126,8 +165,99 @@ fn which_ok(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn base_command(bin: &str) -> Command {
-    let mut cmd = Command::new(bin);
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let direct = dir.join(name);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        #[cfg(windows)]
+        {
+            let lower = name.to_ascii_lowercase();
+            if !(lower.ends_with(".cmd")
+                || lower.ends_with(".exe")
+                || lower.ends_with(".bat")
+                || lower.ends_with(".ps1"))
+            {
+                for ext in [".cmd", ".exe", ".bat"] {
+                    let candidate = dir.join(format!("{name}{ext}"));
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Mirror `cursor-agent.ps1`: prefer `node.exe` + `index.js` next to the shim, else latest
+/// `versions/<ver>/`.
+#[cfg(windows)]
+fn resolve_cursor_node_launch(display_bin: &str) -> Option<(String, Vec<String>)> {
+    let shim = find_on_path(display_bin).or_else(|| find_on_path("agent"))?;
+    let script_dir = shim.parent()?;
+
+    if let Some(pair) = cursor_node_pair(script_dir) {
+        return Some(pair);
+    }
+
+    let versions_dir = script_dir.join("versions");
+    let version = latest_cursor_version_dir(&versions_dir)?;
+    cursor_node_pair(&version)
+}
+
+#[cfg(windows)]
+fn cursor_node_pair(dir: &Path) -> Option<(String, Vec<String>)> {
+    let node = dir.join("node.exe");
+    let index = dir.join("index.js");
+    if node.is_file() && index.is_file() {
+        Some((
+            node.to_string_lossy().into_owned(),
+            vec![index.to_string_lossy().into_owned()],
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn latest_cursor_version_dir(versions_dir: &Path) -> Option<PathBuf> {
+    if !versions_dir.is_dir() {
+        return None;
+    }
+    let mut best: Option<(u64, PathBuf)> = None;
+    let rd = std::fs::read_dir(versions_dir).ok()?;
+    for entry in rd.flatten() {
+        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // YYYY.MM.DD-commit or YYYY.MM.DD-HH-MM-SS-commit
+        let date_part = name.split('-').next()?;
+        let mut parts = date_part.split('.');
+        let y: u64 = parts.next()?.parse().ok()?;
+        let m: u64 = parts.next()?.parse().ok()?;
+        let d: u64 = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            continue;
+        }
+        let key = y * 10_000 + m * 100 + d;
+        match &best {
+            Some((prev, _)) if *prev >= key => {}
+            _ => best = Some((key, entry.path())),
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn base_command(launch: &CliLaunch) -> Command {
+    let mut cmd = Command::new(&launch.program);
+    if !launch.prefix_args.is_empty() {
+        cmd.args(&launch.prefix_args);
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -183,7 +313,7 @@ async fn run_capture(
 }
 
 pub async fn cli_status(kind: CliKind, optional_token: Option<&str>) -> CliStatus {
-    let Some(bin) = resolve_binary(kind) else {
+    let Some(launch) = resolve_launch(kind) else {
         return CliStatus {
             kind,
             installed: false,
@@ -199,7 +329,7 @@ pub async fn cli_status(kind: CliKind, optional_token: Option<&str>) -> CliStatu
         };
     };
 
-    let mut ver_cmd = base_command(&bin);
+    let mut ver_cmd = base_command(&launch);
     apply_auth_env(&mut ver_cmd, kind, optional_token);
     ver_cmd.arg("--version");
     let version = match run_capture(ver_cmd, STATUS_TIMEOUT).await {
@@ -223,31 +353,31 @@ pub async fn cli_status(kind: CliKind, optional_token: Option<&str>) -> CliStatu
             return CliStatus {
                 kind,
                 installed: true,
-                binary: bin.clone(),
+                binary: launch.display.clone(),
                 version: None,
                 authenticated: false,
-                detail: format!("Found `{bin}` but --version failed: {e}"),
+                detail: format!("Found `{}` but --version failed: {e}", launch.display),
             };
         }
     };
 
     let (authenticated, detail) = match kind {
-        CliKind::Cursor => probe_cursor_auth(&bin, optional_token).await,
-        CliKind::Claude => probe_claude_auth(&bin, optional_token).await,
+        CliKind::Cursor => probe_cursor_auth(&launch, optional_token).await,
+        CliKind::Claude => probe_claude_auth(&launch, optional_token).await,
     };
 
     CliStatus {
         kind,
         installed: true,
-        binary: bin,
+        binary: launch.display,
         version,
         authenticated,
         detail,
     }
 }
 
-async fn probe_cursor_auth(bin: &str, optional_token: Option<&str>) -> (bool, String) {
-    let mut cmd = base_command(bin);
+async fn probe_cursor_auth(launch: &CliLaunch, optional_token: Option<&str>) -> (bool, String) {
+    let mut cmd = base_command(launch);
     apply_auth_env(&mut cmd, CliKind::Cursor, optional_token);
     cmd.arg("status");
     match run_capture(cmd, STATUS_TIMEOUT).await {
@@ -269,7 +399,7 @@ async fn probe_cursor_auth(bin: &str, optional_token: Option<&str>) -> (bool, St
             } else {
                 (
                     false,
-                    "Cursor CLI is not logged in. Click Sign in or run `agent login` in a terminal."
+                    "Cursor CLI is not logged in. In a terminal run `agent login`, complete browser sign-in, then `agent status` and Refresh status here."
                         .into(),
                 )
             }
@@ -278,9 +408,9 @@ async fn probe_cursor_auth(bin: &str, optional_token: Option<&str>) -> (bool, St
     }
 }
 
-async fn probe_claude_auth(bin: &str, optional_token: Option<&str>) -> (bool, String) {
+async fn probe_claude_auth(launch: &CliLaunch, optional_token: Option<&str>) -> (bool, String) {
     // A tiny print call is the most reliable non-interactive auth probe.
-    let mut cmd = base_command(bin);
+    let mut cmd = base_command(launch);
     apply_auth_env(&mut cmd, CliKind::Claude, optional_token);
     cmd.args([
         "-p",
@@ -331,7 +461,7 @@ async fn probe_claude_auth(bin: &str, optional_token: Option<&str>) -> (bool, St
 
 /// Best-effort: start interactive login (browser). Returns immediately with instructions.
 pub async fn start_cli_login(kind: CliKind) -> Result<Value> {
-    let bin = resolve_binary(kind).ok_or_else(|| {
+    let launch = resolve_launch(kind).ok_or_else(|| {
         anyhow!(
             "{} not found on PATH. {}",
             kind.display_name(),
@@ -342,7 +472,10 @@ pub async fn start_cli_login(kind: CliKind) -> Result<Value> {
     match kind {
         CliKind::Cursor => {
             // Prefer detaching so the browser flow can complete outside Otto1890 Flow.
-            let mut cmd = Command::new(&bin);
+            let mut cmd = Command::new(&launch.program);
+            if !launch.prefix_args.is_empty() {
+                cmd.args(&launch.prefix_args);
+            }
             cmd.arg("login")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -356,7 +489,7 @@ pub async fn start_cli_login(kind: CliKind) -> Result<Value> {
                 Ok(_) => Ok(json!({
                     "ok": true,
                     "provider": kind.as_str(),
-                    "message": "Started `agent login`. Complete sign-in in the browser, then Refresh status.",
+                    "message": "Started `agent login`. Complete browser sign-in, run `agent status` in a terminal to confirm, then Refresh status here.",
                 })),
                 Err(e) => Ok(json!({
                     "ok": false,
@@ -370,7 +503,10 @@ pub async fn start_cli_login(kind: CliKind) -> Result<Value> {
         CliKind::Claude => {
             // Claude login is interactive TUI — guide the user rather than hanging the server.
             let _ = timeout(LOGIN_TIMEOUT, async {
-                let mut cmd = Command::new(&bin);
+                let mut cmd = Command::new(&launch.program);
+                if !launch.prefix_args.is_empty() {
+                    cmd.args(&launch.prefix_args);
+                }
                 cmd.arg("--help")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -388,7 +524,7 @@ pub async fn start_cli_login(kind: CliKind) -> Result<Value> {
 }
 
 pub async fn list_cli_models(kind: CliKind, optional_token: Option<&str>) -> Result<Vec<String>> {
-    let bin = resolve_binary(kind).ok_or_else(|| {
+    let launch = resolve_launch(kind).ok_or_else(|| {
         anyhow!(
             "{} not found on PATH. {}",
             kind.display_name(),
@@ -398,13 +534,13 @@ pub async fn list_cli_models(kind: CliKind, optional_token: Option<&str>) -> Res
 
     let mut models = match kind {
         CliKind::Cursor => {
-            let mut cmd = base_command(&bin);
+            let mut cmd = base_command(&launch);
             apply_auth_env(&mut cmd, kind, optional_token);
             cmd.arg("models");
             let (code, out, err) = run_capture(cmd, STATUS_TIMEOUT).await?;
             if code != 0 {
                 // Fallback flag used by some builds.
-                let mut cmd2 = base_command(&bin);
+                let mut cmd2 = base_command(&launch);
                 apply_auth_env(&mut cmd2, kind, optional_token);
                 cmd2.arg("--list-models");
                 let (code2, out2, err2) = run_capture(cmd2, STATUS_TIMEOUT).await?;
@@ -432,7 +568,7 @@ pub async fn list_cli_models(kind: CliKind, optional_token: Option<&str>) -> Res
                 "opus".into(),
                 "haiku".into(),
             ];
-            let mut cmd = base_command(&bin);
+            let mut cmd = base_command(&launch);
             apply_auth_env(&mut cmd, kind, optional_token);
             cmd.args(["-p", "--help"]);
             if let Ok((0, out, err)) = run_capture(cmd, STATUS_TIMEOUT).await {
@@ -551,7 +687,7 @@ pub async fn complete_round(
     prompt: &str,
     optional_token: Option<&str>,
 ) -> Result<CliRoundResult> {
-    let bin = resolve_binary(kind).ok_or_else(|| {
+    let launch = resolve_launch(kind).ok_or_else(|| {
         anyhow!(
             "{} not found on PATH. {}",
             kind.display_name(),
@@ -559,7 +695,7 @@ pub async fn complete_round(
         )
     })?;
 
-    let mut cmd = base_command(&bin);
+    let mut cmd = base_command(&launch);
     apply_auth_env(&mut cmd, kind, optional_token);
 
     match kind {
@@ -569,6 +705,8 @@ pub async fn complete_round(
             cmd.arg("ask");
             cmd.arg("--output-format");
             cmd.arg("text");
+            // Headless: never block on the interactive workspace-trust TUI.
+            cmd.arg("--trust");
             if !model.trim().is_empty() && model != "auto" {
                 cmd.arg("--model");
                 cmd.arg(model);
@@ -740,5 +878,41 @@ mod tests {
             CliRoundResult::Message(m) => assert_eq!(m, "just text"),
             _ => panic!("expected message"),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn picks_latest_cursor_version_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "botflow-cursor-ver-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("2026.01.01-aaaaaaa")).unwrap();
+        std::fs::create_dir_all(root.join("2026.12.02-8b70b6c")).unwrap();
+        std::fs::create_dir_all(root.join("2025.12.31-ffffff")).unwrap();
+        let latest = latest_cursor_version_dir(&root).expect("latest");
+        assert!(latest.ends_with("2026.12.02-8b70b6c"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cursor_node_pair_requires_both_files() {
+        let root = std::env::temp_dir().join(format!(
+            "botflow-cursor-node-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(cursor_node_pair(&root).is_none());
+        std::fs::write(root.join("node.exe"), b"x").unwrap();
+        assert!(cursor_node_pair(&root).is_none());
+        std::fs::write(root.join("index.js"), b"x").unwrap();
+        let (prog, prefix) = cursor_node_pair(&root).expect("pair");
+        assert!(prog.ends_with("node.exe"));
+        assert_eq!(prefix.len(), 1);
+        assert!(prefix[0].ends_with("index.js"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

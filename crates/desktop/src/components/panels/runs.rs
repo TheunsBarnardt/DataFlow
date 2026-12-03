@@ -1,7 +1,7 @@
 use dioxus::prelude::*;
 use serde_json::Value;
 
-use crate::components::icons::{ChevronDown, ChevronRight, RefreshCw, Trash2};
+use crate::components::icons::{ChevronLeft, ChevronRight, RefreshCw, Trash2};
 use crate::components::panels::{
     format_local_datetime, has_binary_data, json_id, json_string, BinaryViewer,
 };
@@ -10,7 +10,7 @@ use crate::components::ui::{
     Alert, AlertDescription, AlertVariant, Badge, BadgeVariant, Button, ButtonSize, ButtonVariant,
     Card, CardContent, CardHeader, CardSize, CardTitle, CodeEditor, ConfirmDeleteDialog, Empty,
     EmptyDescription, EmptyHeader, EmptyTitle, PageLoader, ResizableHandle, ResizableOrientation,
-    ResizablePanel, ResizablePanelGroup,
+    ResizablePanel, ResizablePanelGroup, Tabs, TabsList, TabsTrigger, TabsVariant,
 };
 use crate::format_code::CodeLanguage;
 
@@ -97,94 +97,220 @@ fn JsonBlock(value: Option<serde_json::Value>, editor_id: String) -> Element {
         };
     }
     rsx! {
-        CodeEditor {
-            value: json_value,
-            language: CodeLanguage::Json,
-            height_px: 160,
-            read_only: true,
-            show_format: false,
-            id: Some(editor_id),
-            on_change: move |_| {},
+        div { class: "flex min-h-0 flex-1 flex-col",
+            CodeEditor {
+                value: json_value,
+                language: CodeLanguage::Json,
+                fill: true,
+                read_only: true,
+                show_format: false,
+                id: Some(editor_id),
+                on_change: move |_| {},
+            }
         }
     }
 }
 
+/// One step at a time — Input/Output tabs; I/O fetched only for the active step.
 #[component]
-fn StepRow(log: serde_json::Value) -> Element {
+fn StepHistoryPager(run_id: String, logs: Vec<serde_json::Value>) -> Element {
+    let total = logs.len();
+    let first_failed = logs.iter().position(|l| {
+        l.get("status").and_then(|s| s.as_str()) == Some("failed")
+    });
+    let mut step_idx = use_signal(|| first_failed.unwrap_or(0));
+    let mut io_tab = use_signal(|| "output".to_string());
+    let mut step_payload = use_signal(|| None::<serde_json::Value>);
+    let mut step_loading = use_signal(|| false);
+    let mut step_err = use_signal(|| None::<String>);
+    let mut fetch_gen = use_signal(|| 0u32);
+
+    // Reset when the run changes.
+    let mut bound_run = use_signal(|| run_id.clone());
+    if *bound_run.peek() != run_id {
+        bound_run.set(run_id.clone());
+        step_idx.set(first_failed.unwrap_or(0));
+        io_tab.set("output".into());
+        step_payload.set(None);
+        step_err.set(None);
+    }
+
+    // Lazy-load I/O for the current step only.
+    use_effect(move || {
+        let idx = step_idx();
+        let rid = bound_run();
+        let mut gen = 0u32;
+        fetch_gen.with_mut(|g| {
+            *g += 1;
+            gen = *g;
+        });
+        if total == 0 || rid.is_empty() {
+            step_payload.set(None);
+            step_loading.set(false);
+            return;
+        }
+        step_loading.set(true);
+        step_err.set(None);
+        step_payload.set(None);
+        spawn(async move {
+            let path = format!("/api/runs/{rid}/steps/{idx}");
+            let result = crate::api::get_json(&path).await;
+            if fetch_gen() != gen {
+                return;
+            }
+            match result {
+                Ok(v) => {
+                    step_payload.set(v.get("step").cloned());
+                    step_err.set(None);
+                }
+                Err(e) => {
+                    step_payload.set(None);
+                    step_err.set(Some(e));
+                }
+            }
+            step_loading.set(false);
+        });
+    });
+
+    if total == 0 {
+        return rsx! {
+            Empty {
+                class: Some("border-0 p-4".into()),
+                EmptyHeader {
+                    EmptyDescription { "No step logs" }
+                }
+            }
+        };
+    }
+
+    let idx = step_idx().min(total - 1);
+    let log = &logs[idx];
+    let node = log.get("nodeName").map(json_string).unwrap_or_default();
     let step_status = log.get("status").and_then(|s| s.as_str()).unwrap_or("");
     let failed = step_status == "failed";
-    let mut open = use_signal(|| true);
-    let node = log.get("nodeName").map(json_string).unwrap_or_default();
-    let node_id = log.get("nodeId").map(json_string).unwrap_or_default();
-    let started_at = log.get("startedAt").map(json_string).unwrap_or_default();
-    let error = log
+    let duration = format_duration_ms(log_duration_ms(log));
+    let step_variant = run_status_variant(step_status, failed);
+    let meta_error = log
         .get("error")
         .and_then(|e| e.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let duration = format_duration_ms(log_duration_ms(&log));
-    let step_variant = run_status_variant(step_status, failed);
-    let row_class = if failed {
-        "rounded border border-destructive/40 bg-destructive/5"
-    } else {
-        "rounded border bg-background/80"
-    };
-    let input = log.get("input").cloned();
-    let output = log.get("output").cloned();
-    let id_base = format!("{node_id}-{started_at}");
-    let input_editor_id = format!("step-in-{id_base}");
-    let output_editor_id = format!("step-out-{id_base}");
+    let payload_error = step_payload()
+        .as_ref()
+        .and_then(|s| s.get("error"))
+        .and_then(|e| e.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let error = payload_error.or(meta_error);
+    let input = step_payload()
+        .as_ref()
+        .and_then(|s| s.get("input").cloned());
+    let output = step_payload()
+        .as_ref()
+        .and_then(|s| s.get("output").cloned());
+    let editor_base = format!("{run_id}-{idx}");
+    let can_prev = idx > 0;
+    let can_next = idx + 1 < total;
+    let tab = io_tab();
 
     rsx! {
-        div { class: "{row_class}",
-            button {
-                class: "flex w-full items-center gap-2 px-2 py-1.5 text-left text-xs",
-                onclick: move |_| open.set(!open()),
-                span { class: "font-medium", "{node}" }
-                Badge { variant: step_variant, "{step_status}" }
-                span { class: "text-muted-foreground", "{duration}" }
-                span { class: "ml-auto text-muted-foreground",
-                    if open() {
-                        ChevronDown { class: Some("size-3.5".into()) }
+        div { class: "flex min-h-0 flex-1 flex-col gap-2",
+            div { class: "flex items-center gap-1",
+                Button {
+                    variant: ButtonVariant::Outline,
+                    size: ButtonSize::Sm,
+                    class: Some("h-7 gap-1 px-2".into()),
+                    disabled: !can_prev,
+                    onclick: move |_| {
+                        if step_idx() > 0 {
+                            step_idx.set(step_idx() - 1);
+                            io_tab.set("output".into());
+                        }
+                    },
+                    ChevronLeft { class: Some("size-3.5".into()) }
+                    "Prev"
+                }
+                div { class: "min-w-0 flex-1 text-center",
+                    div { class: "flex flex-wrap items-center justify-center gap-2 text-xs",
+                        span { class: "font-medium truncate", "{node}" }
+                        Badge { variant: step_variant, "{step_status}" }
+                        span { class: "text-muted-foreground", "{duration}" }
+                    }
+                    div { class: "text-[11px] text-muted-foreground",
+                        {format!("Step {} of {}", idx + 1, total)}
+                    }
+                }
+                Button {
+                    variant: ButtonVariant::Outline,
+                    size: ButtonSize::Sm,
+                    class: Some("h-7 gap-1 px-2".into()),
+                    disabled: !can_next,
+                    onclick: move |_| {
+                        if step_idx() + 1 < total {
+                            step_idx.set(step_idx() + 1);
+                            io_tab.set("output".into());
+                        }
+                    },
+                    "Next"
+                    ChevronRight { class: Some("size-3.5".into()) }
+                }
+            }
+
+            if let Some(e) = error {
+                Alert {
+                    variant: AlertVariant::Destructive,
+                    class: Some("border-destructive/30 bg-destructive/10 px-2 py-1.5 text-xs".into()),
+                    AlertDescription {
+                        class: Some("text-destructive whitespace-pre-wrap break-words".into()),
+                        "{e}"
+                    }
+                }
+            }
+
+            if let Some(e) = step_err() {
+                Alert {
+                    variant: AlertVariant::Destructive,
+                    class: Some("px-2 py-1.5 text-xs".into()),
+                    AlertDescription { "{e}" }
+                }
+            }
+
+            Tabs {
+                class: Some("shrink-0 gap-0".into()),
+                value: Some(tab.clone()),
+                on_value_change: move |v| io_tab.set(v),
+                TabsList {
+                    variant: TabsVariant::Line,
+                    class: Some("w-full justify-start".into()),
+                    TabsTrigger { value: "input".to_string(), "Input" }
+                    TabsTrigger { value: "output".to_string(), "Output" }
+                }
+            }
+            // Only mount one editor — active tab only; fill remaining panel height.
+            div { class: "flex min-h-0 flex-1 flex-col overflow-hidden",
+                if step_loading() {
+                    if tab == "input" {
+                        PageLoader { label: "Loading input…", class: Some("min-h-[8rem]") }
                     } else {
-                        ChevronRight { class: Some("size-3.5".into()) }
+                        PageLoader { label: "Loading output…", class: Some("min-h-[8rem]") }
                     }
-                }
-            }
-            if let Some(err) = error.clone() {
-                if !open() {
-                    div {
-                        class: "border-t border-destructive/20 px-2 pb-1.5 text-[11px] leading-snug text-destructive line-clamp-2",
-                        "{err}"
+                } else if tab == "input" {
+                    JsonBlock {
+                        value: input.clone(),
+                        editor_id: format!("step-in-{editor_base}"),
                     }
-                }
-            }
-            if open() {
-                div { class: "flex flex-col gap-2 border-t px-2 py-2",
-                    if let Some(err) = error {
-                        Alert {
-                            variant: AlertVariant::Destructive,
-                            class: Some("border-destructive/30 bg-destructive/10 px-2 py-1.5 text-xs".into()),
-                            AlertDescription {
-                                class: Some("text-destructive whitespace-pre-wrap break-words".into()),
-                                "{err}"
-                            }
-                        }
+                    if input.as_ref().map(has_binary_data).unwrap_or(false) {
+                        BinaryViewer { data: input.clone().unwrap_or(Value::Null) }
                     }
-                    div {
-                        div { class: "mb-1 text-[10px] uppercase text-muted-foreground", "Input" }
-                        JsonBlock { value: input.clone(), editor_id: input_editor_id }
-                        if input.as_ref().map(has_binary_data).unwrap_or(false) {
-                            BinaryViewer { data: input.clone().unwrap_or(Value::Null) }
-                        }
+                } else {
+                    JsonBlock {
+                        value: output.clone(),
+                        editor_id: format!("step-out-{editor_base}"),
                     }
-                    div {
-                        div { class: "mb-1 text-[10px] uppercase text-muted-foreground", "Output" }
-                        JsonBlock { value: output.clone(), editor_id: output_editor_id }
-                        if output.as_ref().map(has_binary_data).unwrap_or(false) {
-                            BinaryViewer { data: output.clone().unwrap_or(Value::Null) }
-                        }
+                    if output.as_ref().map(has_binary_data).unwrap_or(false) {
+                        BinaryViewer { data: output.clone().unwrap_or(Value::Null) }
                     }
                 }
             }
@@ -538,43 +664,26 @@ pub fn RunsPanel(
                             meta.push_str(&format!(" · {actor}"));
                         }
                         meta.push_str(&time_saved);
+                        let run_id = json_id(&d);
+                        let logs = d
+                            .get("logs")
+                            .and_then(|l| l.as_array())
+                            .cloned()
+                            .unwrap_or_default();
                         rsx! {
-                            div { class: "min-h-0 flex-1 overflow-y-auto",
-                                div { class: "flex flex-col gap-2 pr-2",
-                                    div { class: "text-xs text-muted-foreground", "{meta}" }
-                                    if let Some(e) = detail_error {
-                                        Alert {
-                                            variant: AlertVariant::Destructive,
-                                            class: Some("bg-destructive/10 px-2 py-1.5 text-xs".into()),
-                                            AlertDescription {
-                                                class: Some("text-destructive whitespace-pre-wrap break-words".into()),
-                                                "{e}"
-                                            }
-                                        }
-                                    }
-                                    if let Some(logs) = d.get("logs").and_then(|l| l.as_array()) {
-                                        for log in logs.iter().cloned() {
-                                            {
-                                                let key = format!(
-                                                    "{}-{}",
-                                                    log.get("nodeId").map(json_string).unwrap_or_default(),
-                                                    log.get("startedAt").map(json_string).unwrap_or_default()
-                                                );
-                                                rsx! {
-                                                    StepRow { key: "{key}", log }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if d.get("logs").and_then(|l| l.as_array()).map(|a| a.is_empty()).unwrap_or(true) {
-                                        Empty {
-                                            class: Some("border-0 p-4".into()),
-                                            EmptyHeader {
-                                                EmptyDescription { "No step logs" }
-                                            }
+                            div { class: "flex min-h-0 flex-1 flex-col gap-2",
+                                div { class: "text-xs text-muted-foreground", "{meta}" }
+                                if let Some(e) = detail_error {
+                                    Alert {
+                                        variant: AlertVariant::Destructive,
+                                        class: Some("bg-destructive/10 px-2 py-1.5 text-xs".into()),
+                                        AlertDescription {
+                                            class: Some("text-destructive whitespace-pre-wrap break-words".into()),
+                                            "{e}"
                                         }
                                     }
                                 }
+                                StepHistoryPager { run_id, logs }
                             }
                         }
                     }

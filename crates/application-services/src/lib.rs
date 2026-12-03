@@ -45,7 +45,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::RwLock;
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -55,8 +55,53 @@ pub struct AppState {
     pub scheduler: Arc<Scheduler>,
     pub secrets: SecretBox,
     pub active_runs: Arc<RwLock<HashMap<String, RunHandle>>>,
+    /// Caps nested Execute Sub-workflow starts so parallel fan-out cannot wedge the engine/UI.
+    pub subworkflow_slots: Arc<Semaphore>,
     pub cache: RuntimeCache,
     pub mq: Option<Arc<RabbitMq>>,
+}
+
+fn lean_node_state(ns: &botflow_workflow_model::NodeRunState) -> botflow_workflow_model::NodeRunState {
+    botflow_workflow_model::NodeRunState {
+        node_id: ns.node_id.clone(),
+        node_name: ns.node_name.clone(),
+        status: ns.status,
+        started_at: ns.started_at,
+        finished_at: ns.finished_at,
+        input: None,
+        output: None,
+        error: ns.error.clone(),
+        attempt: ns.attempt,
+    }
+}
+
+fn lean_run_snapshot(run: &RunDoc) -> RunDoc {
+    RunDoc {
+        id: run.id.clone(),
+        workflow_id: run.workflow_id.clone(),
+        workflow_version: run.workflow_version,
+        workflow_name: run.workflow_name.clone(),
+        status: run.status,
+        trigger: run.trigger.clone(),
+        input: Value::Null,
+        output: None,
+        error: run.error.clone(),
+        node_states: run.node_states.iter().map(lean_node_state).collect(),
+        trace_id: run.trace_id.clone(),
+        started_at: run.started_at,
+        finished_at: run.finished_at,
+        actor: run.actor.clone(),
+        time_saved_minutes: run.time_saved_minutes,
+    }
+}
+
+fn max_parallel_subworkflows() -> usize {
+    std::env::var("MAX_PARALLEL_SUBWORKFLOWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        // Path-based partitions are cheap; allow full EOD fan-out by default.
+        .unwrap_or(7)
+        .max(1)
 }
 
 impl AppState {
@@ -74,6 +119,7 @@ impl AppState {
         let registry = Arc::new(registry);
         let events = EventBus::default();
         let scheduler = Arc::new(Scheduler::new(registry.clone(), events.clone(), limits));
+        let subworkflow_slots = Arc::new(Semaphore::new(max_parallel_subworkflows()));
         Self {
             db,
             registry,
@@ -81,6 +127,7 @@ impl AppState {
             scheduler,
             secrets,
             active_runs: Arc::new(RwLock::new(HashMap::new())),
+            subworkflow_slots,
             cache: RuntimeCache::new(),
             mq,
         }
@@ -784,6 +831,20 @@ impl AppState {
         input: Value,
         subworkflow_depth: u32,
     ) -> Result<RunDoc> {
+        // Nested runs take a slot until they finish so 7-way parallel waits cannot
+        // saturate Mongo/locks and freeze the studio HTTP API.
+        let subworkflow_permit: Option<OwnedSemaphorePermit> = if subworkflow_depth > 0 {
+            Some(
+                self.subworkflow_slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| anyhow!("subworkflow slot closed: {e}"))?,
+            )
+        } else {
+            None
+        };
+
         let wf = self
             .get_workflow(id)
             .await?
@@ -815,8 +876,47 @@ impl AppState {
         let finished = handle.finished.clone();
         let run_arc = handle.run.clone();
         let err_state = self.clone();
+        // Persist status while running so the canvas can show Execute Sub-workflow
+        // progress even if the UI poll misses live memory (or the process restarts).
+        let db_progress = db.clone();
+        let run_progress = run_arc.clone();
+        let finished_progress = finished.clone();
         tokio::spawn(async move {
-            finished.notified().await;
+            let mut ticker = tokio::time::interval(Duration::from_millis(400));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = finished_progress.notified() => break,
+                    _ = ticker.tick() => {
+                        let lean = {
+                            let guard = run_progress.lock().await;
+                            if guard.finished_at.is_some() {
+                                break;
+                            }
+                            lean_run_snapshot(&guard)
+                        };
+                        let _ = storage::update_run_if_unfinished(&db_progress, &lean).await;
+                    }
+                }
+            }
+        });
+        tokio::spawn(async move {
+            // Keep permit until the nested run completes (limits parallel children).
+            let _permit = subworkflow_permit;
+            // Poll finished_at as well as Notify — notify_waiters is lost if no waiter
+            // is registered yet (fast child workflows under parallel executeWorkflow).
+            loop {
+                {
+                    let guard = run_arc.lock().await;
+                    if guard.finished_at.is_some() {
+                        break;
+                    }
+                }
+                tokio::select! {
+                    _ = finished.notified() => {},
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {},
+                }
+            }
             let final_run = run_arc.lock().await.clone();
             let redacted = RunDoc {
                 output: final_run.output.as_ref().map(redact_value),
@@ -1053,7 +1153,13 @@ impl AppState {
     }
 
     pub async fn cancel_run(&self, id: &str) -> Result<bool> {
-        if let Some(h) = self.active_runs.read().await.get(id) {
+        // Clone handle then drop the map guard before touching the run —
+        // never hold active_runs across other locks/awaits (deadlocks under parallel waits).
+        let handle = {
+            let guard = self.active_runs.read().await;
+            guard.get(id).cloned()
+        };
+        if let Some(h) = handle {
             h.request_cancel();
             return Ok(true);
         }
@@ -1061,19 +1167,63 @@ impl AppState {
     }
 
     pub async fn get_run(&self, id: &str) -> Result<Option<RunDoc>> {
-        if let Some(h) = self.active_runs.read().await.get(id) {
-            return Ok(Some(h.run.lock().await.clone()));
+        let handle = {
+            let guard = self.active_runs.read().await;
+            guard.get(id).cloned()
+        };
+        if let Some(h) = handle {
+            // Never block the HTTP/UI path indefinitely on a busy run lock.
+            match tokio::time::timeout(Duration::from_millis(250), h.run.lock()).await {
+                Ok(guard) => return Ok(Some(guard.clone())),
+                Err(_) => {
+                    // Fall through to last persisted snapshot.
+                }
+            }
         }
         storage::get_run(&self.db, id).await
     }
 
+    /// Metadata + step headers only (no I/O payloads).
+    pub async fn get_run_summary(&self, id: &str) -> Result<Option<RunDoc>> {
+        let handle = {
+            let guard = self.active_runs.read().await;
+            guard.get(id).cloned()
+        };
+        if let Some(h) = handle {
+            match tokio::time::timeout(Duration::from_millis(250), h.run.lock()).await {
+                Ok(guard) => return Ok(Some(lean_run_snapshot(&guard))),
+                Err(_) => {}
+            }
+        }
+        storage::get_run_summary(&self.db, id).await
+    }
+
+    pub async fn get_run_step(
+        &self,
+        id: &str,
+        index: usize,
+    ) -> Result<Option<botflow_workflow_model::NodeRunState>> {
+        let handle = {
+            let guard = self.active_runs.read().await;
+            guard.get(id).cloned()
+        };
+        if let Some(h) = handle {
+            match tokio::time::timeout(Duration::from_millis(250), h.run.lock()).await {
+                Ok(run) => return Ok(run.node_states.get(index).cloned()),
+                Err(_) => {}
+            }
+        }
+        storage::get_run_step(&self.db, id, index).await
+    }
+
     pub async fn list_runs(&self, workflow_id: Option<&str>) -> Result<Vec<RunDoc>> {
-        storage::list_runs(&self.db, workflow_id, 100).await
+        storage::list_runs_lean(&self.db, workflow_id, 100).await
     }
 
     /// Broader run fetch for Insights (current + previous period).
+    /// Lean projection — insights only need status / timestamps / workflowId.
     pub async fn list_runs_for_insights(&self) -> Result<Vec<RunDoc>> {
-        storage::list_runs(&self.db, None, 5_000).await
+        storage::list_runs_lean(&self.db, None, 5_000).await
     }
 }
 

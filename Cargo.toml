@@ -20,7 +20,7 @@ members = [
 default-members = ["crates/desktop", "crates/app"]
 
 [workspace.package]
-version = "1.0.31"
+version = "1.0.32"
 edition = "2021"
 license = "UNLICENSED"
 authors = ["Otto1890 Flow"]
@@ -28,7 +28,7 @@ authors = ["Otto1890 Flow"]
 [workspace.dependencies]
 anyhow = "1"
 async-trait = "0.1"
-axum = { version = "0.8", features = ["macros"] }
+axum = { version = "0.8", features = ["macros", "multipart"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 futures = "0.3"

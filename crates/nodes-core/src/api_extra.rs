@@ -254,35 +254,116 @@ pub struct FormNode;
 #[async_trait]
 impl NodeExecutor for FormNode {
     fn metadata(&self) -> NodeMetadata {
-        meta("form", "Form", "Collect or process form field values")
+        meta(
+            "form",
+            "Form",
+            "n8n Form — next page or form ending after On form submission",
+        )
     }
     async fn execute(&self, ctx: ExecutionContext) -> Result<NodeResult, NodeError> {
-        let mut out = serde_json::Map::new();
-        if let Some(Value::Object(vals)) = ctx.node.parameters.get("values") {
-            for (k, v) in vals {
-                out.insert(k.clone(), v.clone());
-            }
-        }
-        if let Some(Value::Object(fields)) = ctx.node.parameters.get("fields") {
-            for (k, v) in fields {
-                out.entry(k.clone()).or_insert(v.clone());
-            }
-        }
+        let op = ctx
+            .node
+            .parameters
+            .get("operation")
+            .and_then(|v| v.as_str())
+            .unwrap_or("page");
+
+        // Pass through n8n-shaped items (json + binary) and merge page field defaults.
+        let mut out_items = Vec::new();
         for item in &ctx.input_items {
-            if let Value::Object(m) = item {
-                if let Some(form) = m.get("form").and_then(|v| v.as_object()) {
-                    for (k, v) in form {
-                        out.insert(k.clone(), v.clone());
-                    }
-                }
+            let mut json_obj = serde_json::Map::new();
+            let mut binary = item.get("binary").cloned();
+
+            let source_json = item
+                .get("json")
+                .cloned()
+                .unwrap_or_else(|| item.clone());
+            if let Value::Object(m) = source_json {
                 for (k, v) in m {
-                    if k != "form" {
-                        out.entry(k.clone()).or_insert(v.clone());
-                    }
+                    json_obj.insert(k, v);
                 }
             }
+            if let Some(Value::Object(form)) = item.get("form") {
+                for (k, v) in form {
+                    json_obj.insert(k.clone(), v.clone());
+                }
+            }
+            // Legacy flat values/fields
+            if let Some(Value::Object(vals)) = ctx.node.parameters.get("values") {
+                for (k, v) in vals {
+                    json_obj.insert(k.clone(), v.clone());
+                }
+            }
+
+            if op == "page" {
+                json_obj.insert("formPage".into(), json!("next"));
+                let page_title = ctx
+                    .node
+                    .parameters
+                    .get("formTitle")
+                    .or_else(|| {
+                        ctx.node
+                            .parameters
+                            .get("options")
+                            .and_then(|o| o.get("formTitle"))
+                    })
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !page_title.is_empty() {
+                    json_obj.insert("formPageTitle".into(), json!(page_title));
+                }
+                json_obj.insert(
+                    "_formPage".into(),
+                    json!({
+                        "operation": "page",
+                        "formFields": ctx.node.parameters.get("formFields").cloned().unwrap_or(json!([])),
+                        "buttonLabel": ctx.node.parameters.get("buttonLabel").cloned().unwrap_or(json!("Submit")),
+                    }),
+                );
+            } else {
+                // Form Ending / completion
+                let respond_with = ctx
+                    .node
+                    .parameters
+                    .get("respondWith")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("text");
+                let completion = json!({
+                    "operation": "completion",
+                    "respondWith": respond_with,
+                    "redirectUrl": ctx.node.parameters.get("redirectUrl").cloned().unwrap_or(json!("")),
+                    "completionTitle": ctx.node.parameters.get("completionTitle").cloned().unwrap_or(json!("Form submitted")),
+                    "completionMessage": ctx.node.parameters.get("completionMessage").cloned().unwrap_or(json!("")),
+                    "responseText": ctx.node.parameters.get("responseText").cloned().unwrap_or(json!("")),
+                    "inputDataFieldName": ctx.node.parameters.get("inputDataFieldName").cloned().unwrap_or(json!("data")),
+                    "appendAttribution": ctx.node.parameters.get("appendAttribution").cloned().unwrap_or(json!(true)),
+                });
+                json_obj.insert("_formCompletion".into(), completion);
+            }
+
+            let mut wrapped = serde_json::Map::new();
+            wrapped.insert("json".into(), Value::Object(json_obj));
+            if let Some(b) = binary.take() {
+                wrapped.insert("binary".into(), b);
+            } else if let Some(b) = item.get("binary") {
+                wrapped.insert("binary".into(), b.clone());
+            }
+            out_items.push(Value::Object(wrapped));
         }
-        Ok(NodeResult::single(vec![Value::Object(out)]))
+        if out_items.is_empty() {
+            out_items.push(json!({
+                "json": {
+                    "_formCompletion": {
+                        "operation": "completion",
+                        "respondWith": ctx.node.parameters.get("respondWith").cloned().unwrap_or(json!("text")),
+                        "completionTitle": "Form submitted",
+                        "completionMessage": "",
+                        "inputDataFieldName": "data",
+                    }
+                }
+            }));
+        }
+        Ok(NodeResult::single(out_items))
     }
 }
 

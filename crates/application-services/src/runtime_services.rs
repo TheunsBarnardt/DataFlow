@@ -22,6 +22,7 @@ impl RuntimeServices for AppRuntimeServices {
         input: Value,
         wait: bool,
         depth: u32,
+        wait_timeout: Option<Duration>,
     ) -> Result<Value, NodeError> {
         let max = self.max_subworkflow_depth();
         if depth >= max {
@@ -29,34 +30,70 @@ impl RuntimeServices for AppRuntimeServices {
                 "sub-workflow depth {depth} exceeds max {max}"
             )));
         }
-        if wait {
-            let run = self
-                .app
-                .run_workflow_and_wait_at_depth(
-                    workflow_id,
-                    input,
-                    Duration::from_secs(120),
-                    depth + 1,
-                )
-                .await
-                .map_err(|e| NodeError::msg(e.to_string()))?;
-            Ok(json!({
-                "runId": run.id,
-                "status": format!("{:?}", run.status),
-                "output": run.output,
-                "error": run.error,
-            }))
-        } else {
-            let run = self
-                .app
-                .run_workflow_at_depth(workflow_id, input, depth + 1)
-                .await
-                .map_err(|e| NodeError::msg(e.to_string()))?;
-            Ok(json!({
+        // Always start via the non-blocking path so parallel Execute Sub-workflow
+        // nodes share one completion model (active_runs + DB), then optionally wait.
+        let run = self
+            .app
+            .run_workflow_at_depth(workflow_id, input, depth + 1)
+            .await
+            .map_err(|e| NodeError::msg(e.to_string()))?;
+        if !wait {
+            return Ok(json!({
                 "runId": run.id,
                 "status": "queued",
                 "note": "child workflow started without waiting",
-            }))
+            }));
+        }
+        let run_id = run
+            .id
+            .clone()
+            .ok_or_else(|| NodeError::msg("child run missing id"))?;
+        // Prefer executeWorkflow.timeoutMs; default 120s; never below 30s.
+        let wait_for = wait_timeout
+            .unwrap_or(Duration::from_secs(120))
+            .max(Duration::from_secs(30));
+        let deadline = tokio::time::Instant::now() + wait_for;
+        loop {
+            let handle = {
+                let guard = self.app.active_runs.read().await;
+                guard.get(&run_id).cloned()
+            };
+            if let Some(h) = handle {
+                // Lean check — avoid cloning full step I/O on every poll tick.
+                let done = {
+                    let guard = h.run.lock().await;
+                    if guard.finished_at.is_none() {
+                        None
+                    } else {
+                        Some(json!({
+                            "runId": guard.id,
+                            "status": guard.status,
+                            "output": guard.output,
+                            "error": guard.error,
+                        }))
+                    }
+                };
+                if let Some(result) = done {
+                    return Ok(result);
+                }
+            } else if let Ok(Some(doc)) = self.app.get_run(&run_id).await {
+                if doc.finished_at.is_some() {
+                    return Ok(json!({
+                        "runId": doc.id,
+                        "status": doc.status,
+                        "output": doc.output,
+                        "error": doc.error,
+                    }));
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let _ = self.app.cancel_run(&run_id).await;
+                return Err(NodeError::msg(format!(
+                    "sub-workflow timed out after {}s",
+                    wait_for.as_secs()
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
