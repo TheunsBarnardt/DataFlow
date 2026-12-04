@@ -19,7 +19,7 @@ Prove an authenticated ping works with Claude and ChatGPT MCP connectors before 
 
 1. Enable instance MCP (`settings.mcp.enabled`).
 2. Create Otto1890 Flow user `AFRICA\<sam>` with `api.invoke` (plus `execute` / `workflows.read` for MCP tools).
-3. Optionally set API project `dataApi.pilotPrincipals` to that user.
+3. Optionally set API project `dataApi.pilotPrincipals` to that user (project setting only — not on the accessFilter node). Prefer granting Flow User Access.
 4. Obtain session JWT (Profile → Session JWT) or API Integration client credentials.
 5. Point Claude / ChatGPT connector at `https://<host>/mcp` with Bearer token.
 6. Confirm discovery hits `/.well-known/oauth-protected-resource`.

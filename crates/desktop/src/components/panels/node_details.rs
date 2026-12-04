@@ -14,6 +14,7 @@ use crate::components::ui::{
 };
 
 use super::field_control::FieldControl;
+use super::mssql_proc_params_editor::MssqlProcParamsEditor;
 use super::ndv_data_pane::{normalize_io_data, NdvDataPane};
 use super::webhook_listen_panel::{WebhookListenPanel, WebhookSample};
 
@@ -185,6 +186,7 @@ fn emit_parameters_update(
         name: None,
         parameters: Some(parameters),
         parameter_patch: None,
+        parameter_patches: None,
         settings: None,
         delete: false,
     });
@@ -201,6 +203,23 @@ fn emit_parameter_patch(
         name: None,
         parameters: None,
         parameter_patch: Some((key, value)),
+        parameter_patches: None,
+        settings: None,
+        delete: false,
+    });
+}
+
+fn emit_parameter_patches(
+    id: String,
+    patches: Vec<(String, Value)>,
+    on_update: EventHandler<NodeUpdate>,
+) {
+    on_update.call(NodeUpdate {
+        id,
+        name: None,
+        parameters: None,
+        parameter_patch: None,
+        parameter_patches: Some(patches),
         settings: None,
         delete: false,
     });
@@ -221,6 +240,7 @@ fn patch_settings(
         name: None,
         parameters: None,
         parameter_patch: None,
+        parameter_patches: None,
         settings: Some(settings),
         delete: false,
     });
@@ -234,6 +254,8 @@ pub struct NodeUpdate {
     pub parameters: Option<Value>,
     /// Atomic single-key update merged into the node's current parameters.
     pub parameter_patch: Option<(String, Value)>,
+    /// Multiple keys patched in one doc update (e.g. procedure + parameters + TVP meta).
+    pub parameter_patches: Option<Vec<(String, Value)>>,
     pub settings: Option<Value>,
     pub delete: bool,
 }
@@ -469,6 +491,8 @@ pub fn NodeDetailsPanel(
     #[props(default)] on_pin_sample: Option<EventHandler<(String, Value)>>,
     #[props(default)] on_toast: Option<EventHandler<String>>,
     #[props(default)] run_logs: Signal<Vec<Value>>,
+    /// Lean run summaries omit step I/O — hydrate from `/steps/{index}` for NDV.
+    #[props(default)] active_run_id: Signal<Option<String>>,
     #[props(default)] node_samples: Signal<std::collections::HashMap<String, Value>>,
     #[props(default)] sample_output: Option<Value>,
     #[props(default)] on_param_error: Option<EventHandler<String>>,
@@ -481,6 +505,10 @@ pub fn NodeDetailsPanel(
     let mut executing = use_signal(|| false);
     let mut webhook_sample = use_signal(|| None::<WebhookSample>);
     let mut confirm_delete = use_signal(|| None::<(String, String)>);
+    // (runId, nodeId, status, finishedAt) — re-fetch when the step finishes
+    // after an early empty response from a lean progress snapshot.
+    let mut hydrate_attempted = use_signal(|| None::<(String, String, String, String)>);
+    let mut hydrate_inflight = use_signal(|| false);
 
     let selected_id = use_memo(move || {
         flow_nodes()
@@ -500,7 +528,104 @@ pub fn NodeDetailsPanel(
 
     use_effect(move || {
         let _ = node_samples();
+        let _ = run_logs();
         executing.set(false);
+    });
+
+    // Step history loads I/O via `/steps/{i}`; NDV must do the same when
+    // `run_logs` came from a lean summary (status only, no input/output).
+    use_effect(move || {
+        let Some(nid) = selected_id() else {
+            return;
+        };
+        let Some(rid) = active_run_id() else {
+            return;
+        };
+        let logs = run_logs();
+        let Some(idx) = logs.iter().enumerate().rev().find_map(|(i, l)| {
+            if l.get("nodeId").and_then(|v| v.as_str()) == Some(nid.as_str()) {
+                Some(i)
+            } else {
+                None
+            }
+        }) else {
+            return;
+        };
+        let log = &logs[idx];
+        // Samples alone only fill Output — still hydrate so Input can load.
+        let has_io = log.get("output").and_then(usable_io).is_some()
+            || log.get("input").and_then(usable_io).is_some();
+        if has_io {
+            return;
+        }
+        let status = log
+            .get("status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        let finished = log
+            .get("finishedAt")
+            .map(|v| v.to_string())
+            .unwrap_or_default();
+        let key = (rid.clone(), nid.clone(), status.clone(), finished);
+        if hydrate_attempted() == Some(key.clone()) || hydrate_inflight() {
+            return;
+        }
+        hydrate_inflight.set(true);
+        spawn(async move {
+            let path = format!("/api/runs/{rid}/steps/{idx}");
+            let mut apply = |step: &Value| {
+                let mut got = false;
+                run_logs.with_mut(|logs| {
+                    if let Some(log) = logs.get_mut(idx) {
+                        if let Some(obj) = log.as_object_mut() {
+                            if let Some(inp) = step.get("input").cloned() {
+                                if usable_io(&inp).is_some() {
+                                    obj.insert("input".into(), inp);
+                                    got = true;
+                                }
+                            }
+                            if let Some(out) = step.get("output").cloned() {
+                                if usable_io(&out).is_some() {
+                                    obj.insert("output".into(), out);
+                                    got = true;
+                                }
+                            }
+                            if let Some(err) = step.get("error").cloned() {
+                                if !err.is_null() {
+                                    obj.insert("error".into(), err);
+                                }
+                            }
+                        }
+                    }
+                });
+                got
+            };
+            let mut got = false;
+            if let Ok(v) = crate::api::get_json(&path).await {
+                if let Some(step) = v.get("step") {
+                    got = apply(step);
+                }
+            }
+            // Progress ticker persists lean steps (no I/O); the final write lands
+            // shortly after. One short retry matches Step history's lazy load.
+            let terminal = matches!(
+                status.as_str(),
+                "completed" | "failed" | "succeeded" | "cancelled" | "canceled"
+            );
+            if !got && terminal {
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                if let Ok(v) = crate::api::get_json(&path).await {
+                    if let Some(step) = v.get("step") {
+                        got = apply(step);
+                    }
+                }
+            }
+            if got || terminal {
+                hydrate_attempted.set(Some(key));
+            }
+            hydrate_inflight.set(false);
+        });
     });
 
     let selected_doc = use_memo(move || {
@@ -677,6 +802,7 @@ pub fn NodeDetailsPanel(
                                                     name: Some(e.value()),
                                                     parameters: None,
                                                     parameter_patch: None,
+                                                    parameter_patches: None,
                                                     settings: None,
                                                     delete: false,
                                                 });
@@ -986,6 +1112,7 @@ pub fn NodeDetailsPanel(
                                     name: None,
                                     parameters: None,
                                     parameter_patch: None,
+                                    parameter_patches: None,
                                     settings: None,
                                     delete: true,
                                 });
@@ -1024,6 +1151,36 @@ fn SchemaFieldEditor(
         .unwrap_or(Value::Null);
     let show_label = field.kind != "boolean";
     let _ = &node_type;
+
+    // Composite MSSQL proc editor owns procedure + parameters + tableParameters + parameterMeta.
+    if field.kind == "mssqlProcParams" {
+        let row_key = format!("{id}-mssql-proc-params");
+        let id_for_editor = id.clone();
+        return rsx! {
+            div {
+                class: "mb-3 flex shrink-0 flex-col gap-1.5",
+                key: "{row_key}",
+                if show_label {
+                    Label {
+                        class: Some("text-[11px] font-normal text-muted-foreground".into()),
+                        "{field.label}"
+                    }
+                }
+                if let Some(desc) = &field.description {
+                    p { class: "text-[11px] text-muted-foreground/80", "{desc}" }
+                }
+                MssqlProcParamsEditor {
+                    parameters: parameters.clone(),
+                    expr_bus: Some(expr_bus),
+                    active_field: Some(active_field),
+                    id_prefix: Some(id_for_editor.clone()),
+                    on_patches: move |patches: Vec<(String, Value)>| {
+                        emit_parameter_patches(id_for_editor.clone(), patches, on_update);
+                    },
+                }
+            }
+        };
+    }
 
     let commit = {
         let id = id.clone();

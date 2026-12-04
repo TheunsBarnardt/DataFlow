@@ -1720,6 +1720,9 @@ fn apply_step_parameter_defaults(node_type: &str, params: &mut serde_json::Map<S
             if !params.contains_key("parameters") {
                 params.insert("parameters".into(), json!({}));
             }
+            if !params.contains_key("tableParameters") {
+                params.insert("tableParameters".into(), json!({}));
+            }
         }
         "popiaScrub" => {
             if !params.contains_key("deniedSubstrings") {

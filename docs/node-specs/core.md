@@ -21,7 +21,7 @@
 |------|-------|
 | mssql | `query`, `server`/`MSSQL_SERVER`, `database`; Tiberius pooled TCP; MCP/API runs cannot override `query` from inputs |
 | mssqlStoredProc | `procedure`, `parameters`, optional `tableParameters` (real SQL TVP / UDT); preferred for MCP/AI |
-| accessFilter | `mode` (v1 `principalBranches`), credential, `principalPaths`, `pilotPrincipals` |
+| accessFilter | `mode` (v1 `principalBranches`), credential, `principalPaths` — branches from user access; pilot allow-list is API project `dataApi.pilotPrincipals` only |
 | popiaScrub | `deniedSubstrings`, `allowedKeys` — strip keys before respond |
 | postgres | `query`, `connectionString`/`POSTGRES_URL`; MCP/API query-override blocked |
 | postgresStoredProc | `procedure`, `parameters` object; preferred for MCP/AI |

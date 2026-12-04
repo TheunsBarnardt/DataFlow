@@ -102,18 +102,17 @@ async function api(method, urlPath, body) {
 function buildSteps(ep, settings) {
   const {
     principalPaths,
-    pilotPrincipals,
     deniedSubstrings,
     allowedKeys,
     credentialId,
   } = settings;
+  // Pilot allow-list stays on API project dataApi.pilotPrincipals only — never on the node.
   const steps = [
     {
       type: "accessFilter",
       name: "Access Filter",
       mode: "principalBranches",
       principalPaths,
-      pilotPrincipals,
       ...(credentialId ? { credentialId } : {}),
     },
     {

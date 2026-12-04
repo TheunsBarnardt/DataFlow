@@ -136,7 +136,7 @@ Record Claude / ChatGPT connector results in [phase0/03_oauth_mcp_spike.md](../.
 
 1. Enable instance MCP.
 2. Grant Flow user / API client `api.invoke` (plus `execute` / `workflows.read` as needed for MCP tools).
-3. Keep `dataApi.pilotPrincipals` to named pilot users.
+3. Prefer Flow User Access (roles + project mapping) for who may call; optional `dataApi.pilotPrincipals` on the API project only (not on the accessFilter node).
 4. Point the connector at `https://<host>/mcp` with Bearer (Session JWT or API Integration).
 5. Confirm discovery via `/.well-known/oauth-protected-resource`.
 6. Smoke-test `list_my_branches` (and a scoped holdings/client ask).
@@ -173,7 +173,7 @@ Each Data Api MCP tool is a workflow shaped as:
 
 `apiEndpoint` → **`accessFilter`** (principal → branches, fail closed) → **`mssqlStoredProc`** (optional TVP `ai.BranchList`) → **`popiaScrub`** → **`apiRespond`**
 
-See [README.md](./README.md). Settings (`pilotPrincipals`, `deniedSubstrings`, domains) live on the API project / nodes (seeded from `scripts/data-api-settings-seed.json`).
+See [README.md](./README.md). Branch ACL is EmployeeLookup via `accessFilter`. Optional `pilotPrincipals` / domains live on the API project; POPIA lists on `popiaScrub` (seeded from `scripts/data-api-settings-seed.json`).
 
 ## Databases
 

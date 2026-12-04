@@ -20,7 +20,7 @@ members = [
 default-members = ["crates/desktop", "crates/app"]
 
 [workspace.package]
-version = "1.0.33"
+version = "1.0.34"
 edition = "2021"
 license = "UNLICENSED"
 authors = ["Otto1890 Flow"]
@@ -98,3 +98,7 @@ botflow-worker = { path = "crates/worker" }
 # Keep MSVC debug PDBs under the default page-size limit (LNK1318 LIMIT).
 [profile.dev]
 debug = 1
+
+# WebView2-safe tile positioning (left/top instead of CSS transform on SVG tiles).
+[patch.crates-io]
+dioxus-flow = { path = "vendor/dioxus-flow" }

@@ -191,16 +191,9 @@ async fn run_principal_branches(ctx: &ExecutionContext) -> Result<NodeResult, No
         ));
     }
 
-    let pilots = string_list_param(ctx.node.parameters.get("pilotPrincipals"));
-    if !pilots.is_empty()
-        && !pilots
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(&principal))
-    {
-        return Err(NodeError::msg(
-            "forbidden: principal not in pilotPrincipals allow-list",
-        ));
-    }
+    // Pilot / who-may-call is Flow user access (roles + project mapping) and optional
+    // API project `dataApi.pilotPrincipals` — never a canvas-editable node allow-list.
+    // This node only resolves the caller and loads branches from EmployeeLookup.
 
     let allowed = load_branches_for_principal(ctx, &principal).await?;
     if allowed.is_empty() {
@@ -241,7 +234,7 @@ impl NodeExecutor for AccessFilterNode {
             type_name: "accessFilter".into(),
             display_name: "Access Filter".into(),
             category: "control".into(),
-            description: "Mode-based access filter (v1: principalBranches — resolve caller allow-list and attach branches)".into(),
+            description: "Resolve caller from identity, load allowed branches from user access (EmployeeLookup), fail closed, attach principal/branches for downstream TVPs. Who may call is Flow roles/mapping (not a node allow-list).".into(),
             version: 1,
             is_trigger: false,
             runtime_ready: true,

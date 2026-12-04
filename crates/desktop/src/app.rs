@@ -8,9 +8,9 @@ use crate::components::flow::{
 use crate::components::layout::{MainSidebar, NavSection, WorkflowEditor};
 use crate::components::node_schemas::{get_schema, sanitize_parameters};
 use crate::components::panels::{
-    input_for_node, ApiProjectsPanel, AuditPanel, ConversationsPanel, CredentialsPanel,
-    InsightsPanel, LoginPage, NodeCatalogItem, NodeDetailsPanel, NodeUpdate, NodesPanel,
-    RunsPanel, VariablesPanel, WorkflowList,
+    input_for_node, merge_log_io_from_prev, ApiProjectsPanel, AuditPanel, ConversationsPanel,
+    CredentialsPanel, InsightsPanel, LoginPage, NodeCatalogItem, NodeDetailsPanel, NodeUpdate,
+    NodesPanel, RunsPanel, VariablesPanel, WorkflowList,
 };
 use crate::components::settings::{SettingsPageId, SettingsPanel, SettingsSidebar};
 use crate::components::icons::{CircleAlert, CircleCheck};
@@ -54,7 +54,7 @@ fn spawn_execute_node(
     workflow_id: String,
     mut doc_nodes: Signal<Vec<serde_json::Value>>,
     doc_edges: Signal<Vec<serde_json::Value>>,
-    run_logs: Signal<Vec<serde_json::Value>>,
+    mut run_logs: Signal<Vec<serde_json::Value>>,
     mut node_output_samples: Signal<std::collections::HashMap<String, serde_json::Value>>,
     mut toast: Signal<Option<String>>,
     mut details_open: Signal<bool>,
@@ -63,6 +63,10 @@ fn spawn_execute_node(
     let doc = nodes_snapshot.iter().find(|n| {
         n.get("id").and_then(|v| v.as_str()) == Some(node_id.as_str())
     });
+    let node_name = doc
+        .and_then(|n| n.get("name").and_then(|v| v.as_str()))
+        .unwrap_or(node_id.as_str())
+        .to_string();
     let params = doc
         .and_then(|n| n.get("parameters").cloned());
     let node_type = doc
@@ -111,9 +115,9 @@ fn spawn_execute_node(
             "nodeId": node_id,
             "parameters": sanitized,
         });
-        if let Some(input) = step_input {
+        if let Some(ref input) = step_input {
             if let Some(obj) = body.as_object_mut() {
-                obj.insert("input".into(), input);
+                obj.insert("input".into(), input.clone());
             }
         }
         match crate::api::post_json(
@@ -129,6 +133,25 @@ fn spawn_execute_node(
                     if let Some(out) = v.get("output") {
                         node_output_samples.with_mut(|m| {
                             m.insert(node_id.clone(), out.clone());
+                        });
+                        // NDV reads Input/Output from run_logs — write a step
+                        // entry so Execute step fills both panes (samples alone
+                        // only cover Output).
+                        let entry = serde_json::json!({
+                            "nodeId": node_id,
+                            "nodeName": node_name,
+                            "status": "completed",
+                            "input": step_input.clone().unwrap_or(serde_json::Value::Null),
+                            "output": out,
+                        });
+                        run_logs.with_mut(|logs| {
+                            if let Some(existing) = logs.iter_mut().rev().find(|l| {
+                                l.get("nodeId").and_then(|v| v.as_str()) == Some(node_id.as_str())
+                            }) {
+                                *existing = entry;
+                            } else {
+                                logs.push(entry);
+                            }
                         });
                     }
                     toast.set(Some("Step executed".into()));
@@ -173,6 +196,8 @@ pub fn App() -> Element {
     let mut toast = use_signal(|| None::<String>);
     let mut details_open = use_signal(|| false);
     let mut run_logs = use_signal(Vec::<serde_json::Value>::new);
+    // Latest run id for NDV step I/O hydration (lean `/api/runs/:id` omits payloads).
+    let mut active_run_id = use_signal(|| None::<String>);
     let mut pending_add = use_signal(|| None::<PendingAddRequest>);
     let mut open_nodes_tick = use_signal(|| 0u32);
     let mut node_output_samples = use_signal(std::collections::HashMap::<String, serde_json::Value>::new);
@@ -221,8 +246,10 @@ pub fn App() -> Element {
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
         });
-        // Same workflow already on canvas (agent send / update_workflow): refresh in place
-        // so WorkflowEditor + Agent drawer are not unmounted.
+        // Soft reload only when the editor is *already* open on this workflow
+        // (agent send / update_workflow). Callers that open from a list must
+        // leave editor_open false until after reload_workflow, otherwise a
+        // closed→reopen of the same id looks soft and keeps stale run overlays.
         let soft = editor_open() && loaded_id.as_deref() == Some(id.as_str());
         if !soft {
             // Show the canvas when opening a workflow (e.g. API method row) —
@@ -235,6 +262,8 @@ pub fn App() -> Element {
             doc_nodes.set(vec![]);
             doc_edges.set(vec![]);
             run_logs.set(vec![]);
+            active_run_id.set(None);
+            node_output_samples.set(Default::default());
             workflow_name.set("Loading…".into());
         }
         spawn(async move {
@@ -312,6 +341,24 @@ pub fn App() -> Element {
                 LoginPage {
                     theme: theme(),
                     on_logged_in: move |(name, role)| {
+                        // Fresh session: never keep the previous principal's
+                        // canvas, run overlays, or selected workflow.
+                        editor_open.set(false);
+                        agent_open.set(false);
+                        selected_id.set(None);
+                        api_project_id.set(None);
+                        workflow_doc.set(None);
+                        workflow_name.set("Workflow".into());
+                        flow_nodes.set(vec![]);
+                        flow_edges.set(vec![]);
+                        doc_nodes.set(vec![]);
+                        doc_edges.set(vec![]);
+                        run_logs.set(vec![]);
+                        active_run_id.set(None);
+                        node_output_samples.set(Default::default());
+                        details_open.set(false);
+                        pending_add.set(None);
+                        section.set(NavSection::Dashboard);
                         session.set(Some(SessionUser { name, role }));
                     }
                 }
@@ -379,8 +426,9 @@ pub fn App() -> Element {
                                     if let Some(id) = id {
                                         selected_id.set(Some(id.clone()));
                                         section.set(NavSection::Workflows);
-                                        editor_open.set(true);
+                                        // Hard open: reload while editor_open is still false.
                                         reload_workflow(id);
+                                        editor_open.set(true);
                                     }
                                     toast.set(Some("Workflow created".into()));
                                 }
@@ -405,7 +453,23 @@ pub fn App() -> Element {
                         crate::api::set_auth_token(None);
                         session.set(None);
                         section.set(NavSection::Dashboard);
+                        // Drop canvas + run overlays so the next login never
+                        // inherits another user's last execution state.
                         editor_open.set(false);
+                        agent_open.set(false);
+                        selected_id.set(None);
+                        api_project_id.set(None);
+                        workflow_doc.set(None);
+                        workflow_name.set("Workflow".into());
+                        flow_nodes.set(vec![]);
+                        flow_edges.set(vec![]);
+                        doc_nodes.set(vec![]);
+                        doc_edges.set(vec![]);
+                        run_logs.set(vec![]);
+                        active_run_id.set(None);
+                        node_output_samples.set(Default::default());
+                        details_open.set(false);
+                        pending_add.set(None);
                     },
                 }
             }
@@ -533,6 +597,9 @@ pub fn App() -> Element {
                                                 .and_then(|r| r.get("_id").or_else(|| r.get("id")))
                                                 .and_then(|v| v.as_str())
                                                 .map(str::to_string);
+                                            if let Some(ref rid) = run_id {
+                                                active_run_id.set(Some(rid.clone()));
+                                            }
                                             if let Some(logs) = started
                                                 .get("run")
                                                 .and_then(|r| r.get("logs"))
@@ -591,43 +658,8 @@ pub fn App() -> Element {
                                                             let prev = run_logs();
                                                             let merged: Vec<serde_json::Value> = logs
                                                                 .into_iter()
-                                                                .map(|mut log| {
-                                                                    let nid = log
-                                                                        .get("nodeId")
-                                                                        .and_then(|v| v.as_str())
-                                                                        .unwrap_or("");
-                                                                    if log.get("output").is_none()
-                                                                        || log
-                                                                            .get("output")
-                                                                            .map(|o| o.is_null())
-                                                                            .unwrap_or(false)
-                                                                    {
-                                                                        if let Some(old) =
-                                                                            prev.iter().find(|p| {
-                                                                                p.get("nodeId")
-                                                                                    .and_then(|v| {
-                                                                                        v.as_str()
-                                                                                    })
-                                                                                    == Some(nid)
-                                                                            })
-                                                                        {
-                                                                            if let Some(out) =
-                                                                                old.get("output")
-                                                                                    .cloned()
-                                                                            {
-                                                                                if let Some(obj) =
-                                                                                    log.as_object_mut()
-                                                                                {
-                                                                                    obj.insert(
-                                                                                        "output"
-                                                                                            .into(),
-                                                                                        out,
-                                                                                    );
-                                                                                }
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                    log
+                                                                .map(|log| {
+                                                                    merge_log_io_from_prev(log, &prev)
                                                                 })
                                                                 .collect();
                                                             run_logs.set(merged);
@@ -736,6 +768,7 @@ pub fn App() -> Element {
                             on_open_child_run: move |(wf_id, run_id): (String, String)| {
                                 selected_id.set(Some(wf_id.clone()));
                                 editor_open.set(true);
+                                active_run_id.set(Some(run_id.clone()));
                                 reload_workflow(wf_id);
                                 refresh_key.with_mut(|k| *k += 1);
                                 spawn(async move {
@@ -754,6 +787,7 @@ pub fn App() -> Element {
                                 });
                             },
                             run_logs,
+                            active_run_id,
                             open_nodes_tick,
                             pending_add,
                             canvas: rsx! {
@@ -804,6 +838,7 @@ pub fn App() -> Element {
                                     doc_nodes,
                                     doc_edges,
                                     run_logs,
+                                    active_run_id,
                                     node_samples: node_output_samples,
                                     workflow_id: selected_id(),
                                     workflow_enabled: workflow_doc()
@@ -867,10 +902,18 @@ pub fn App() -> Element {
                                                 }
                                             });
                                         }
-                                        if let Some((key, value)) = &upd.parameter_patch {
+                                        let patches: Vec<(String, serde_json::Value)> = {
+                                            let mut list = Vec::new();
+                                            if let Some((key, value)) = &upd.parameter_patch {
+                                                list.push((key.clone(), value.clone()));
+                                            }
+                                            if let Some(multi) = &upd.parameter_patches {
+                                                list.extend(multi.iter().cloned());
+                                            }
+                                            list
+                                        };
+                                        if !patches.is_empty() {
                                             let id = upd.id.clone();
-                                            let key = key.clone();
-                                            let value = value.clone();
                                             doc_nodes.with_mut(|nodes| {
                                                 if let Some(n) = nodes.iter_mut().find(|n| {
                                                     n.get("id").and_then(|v| v.as_str())
@@ -883,10 +926,15 @@ pub fn App() -> Element {
                                                                 serde_json::json!({})
                                                             });
                                                         if let Some(p) = params.as_object_mut() {
-                                                            if value.is_null() {
-                                                                p.remove(&key);
-                                                            } else {
-                                                                p.insert(key, value);
+                                                            for (key, value) in &patches {
+                                                                if value.is_null() {
+                                                                    p.remove(key);
+                                                                } else {
+                                                                    p.insert(
+                                                                        key.clone(),
+                                                                        value.clone(),
+                                                                    );
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -943,8 +991,8 @@ pub fn App() -> Element {
                             agent_open.set(false);
                             selected_id.set(Some(id.clone()));
                             section.set(NavSection::Workflows);
-                            editor_open.set(true);
                             reload_workflow(id);
+                            editor_open.set(true);
                         },
                         on_open_api_project: move |id: String| {
                             agent_open.set(false);
@@ -969,8 +1017,8 @@ pub fn App() -> Element {
                                         if let Some(id) = id {
                                             selected_id.set(Some(id.clone()));
                                             section.set(NavSection::Workflows);
-                                            editor_open.set(true);
                                             reload_workflow(id);
+                                            editor_open.set(true);
                                         }
                                         toast.set(Some("Workflow created".into()));
                                     }
@@ -1016,8 +1064,8 @@ pub fn App() -> Element {
                         on_open: move |id: String| {
                             agent_open.set(false);
                             selected_id.set(Some(id.clone()));
-                            editor_open.set(true);
                             reload_workflow(id);
+                            editor_open.set(true);
                         },
                         on_create: move |_| {
                             creating.set(true);
@@ -1034,8 +1082,8 @@ pub fn App() -> Element {
                                             .and_then(|x| x.as_str())
                                         {
                                             selected_id.set(Some(id.to_string()));
-                                            editor_open.set(true);
                                             reload_workflow(id.to_string());
+                                            editor_open.set(true);
                                         }
                                     }
                                     Err(e) => toast.set(Some(e)),
@@ -1067,8 +1115,8 @@ pub fn App() -> Element {
                             agent_open.set(false);
                             selected_id.set(Some(id.clone()));
                             section.set(NavSection::Apis);
-                            editor_open.set(true);
                             reload_workflow(id);
+                            editor_open.set(true);
                         },
                     }
                 }

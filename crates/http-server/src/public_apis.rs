@@ -9,7 +9,7 @@ use axum::{
     routing::{any, get},
     Json, Router,
 };
-use botflow_security::verify_hs256_jwt;
+use botflow_security::{resolve_principal, string_list_param, verify_hs256_jwt};
 use botflow_workflow_model::RunStatus;
 use serde_json::{json, Map, Value};
 use std::{
@@ -750,6 +750,58 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
+/// Optional named pilot gate from API project `dataApi.pilotPrincipals` only.
+/// Canvas `accessFilter` must not carry / override this list — who may call is
+/// Flow user access (roles + mapping); this is an admin project setting.
+fn enforce_data_api_pilot_principals(
+    project: &Value,
+    jwt: Option<&Value>,
+) -> Result<(), Response> {
+    let data_api = project
+        .get("dataApi")
+        .or_else(|| project.pointer("/enhancements/dataApi"));
+    let pilots = string_list_param(data_api.and_then(|d| d.get("pilotPrincipals")));
+    if pilots.is_empty() {
+        return Ok(());
+    }
+    let paths = {
+        let configured = string_list_param(data_api.and_then(|d| d.get("principalPaths")));
+        if configured.is_empty() {
+            vec![
+                "/jwt/upn".into(),
+                "/jwt/botflow/email".into(),
+                "/jwt/botflow/username".into(),
+                "/jwt/botflow/displayUsername".into(),
+                "/jwt/preferred_username".into(),
+                "/jwt/unique_name".into(),
+                "/jwt/nameid".into(),
+                "/jwt/sub".into(),
+                "/jwt/botflow/sub".into(),
+                "/principal".into(),
+                "/username".into(),
+            ]
+        } else {
+            configured
+        }
+    };
+    let identity = json!({ "jwt": jwt.cloned().unwrap_or(Value::Null) });
+    let principal = resolve_principal(&identity, &paths);
+    if principal.is_empty()
+        || !pilots
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&principal))
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "forbidden: principal not in pilotPrincipals allow-list"
+            })),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
 /// Enforce `api.invoke` + Level 1–3 project mapping (or legacy apiAccess).
 fn enforce_jwt_api_access(
     ctx: &Value,
@@ -1216,6 +1268,10 @@ async fn dispatch(
         Ok(v) => v,
         Err(resp) => return with_response_time(started, resp),
     };
+
+    if let Err(resp) = enforce_data_api_pilot_principals(&resolved.project, jwt.as_ref()) {
+        return with_response_time(started, resp);
+    }
 
     let mut query_obj = Map::new();
     for (k, v) in &query {

@@ -16,7 +16,9 @@ pub use email::SendEmailNode;
 pub use files::{ReadFileNode, WriteFileNode};
 pub use llm::{AiTransformNode, ApprovalNode, LlmNode};
 pub use mssql::{
-    build_mssql_exec_batch, test_mssql_connection, MssqlNode, MssqlStoredProcNode, MssqlTestResult,
+    build_mssql_exec_batch, build_mssql_exec_batch_with_meta, format_mssql_type_display,
+    get_mssql_procedure_signature, list_mssql_procedures, test_mssql_connection, MssqlNode,
+    MssqlStoredProcNode, MssqlTestResult,
 };
 pub use popia_scrub::PopiaScrubNode;
 pub use postgres::{PostgresNode, PostgresStoredProcNode};

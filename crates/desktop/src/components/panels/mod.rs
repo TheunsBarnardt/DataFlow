@@ -12,6 +12,7 @@ mod form_fields_editor;
 mod json_schema_properties_editor;
 mod json_schema_sample;
 mod key_value_editor;
+mod mssql_proc_params_editor;
 mod node_details;
 mod switch_rules_editor;
 mod trigger_times_editor;
@@ -57,6 +58,36 @@ pub(crate) fn json_string(v: &serde_json::Value) -> String {
         serde_json::Value::Null => String::new(),
         other => other.to_string(),
     }
+}
+
+/// Keep previously hydrated step I/O when a lean run summary omits payloads.
+pub(crate) fn merge_log_io_from_prev(
+    mut log: serde_json::Value,
+    prev: &[serde_json::Value],
+) -> serde_json::Value {
+    let nid = log
+        .get("nodeId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let Some(old) = prev.iter().rev().find(|p| {
+        p.get("nodeId").and_then(|v| v.as_str()) == Some(nid)
+    }) else {
+        return log;
+    };
+    let Some(obj) = log.as_object_mut() else {
+        return log;
+    };
+    for key in ["input", "output"] {
+        let missing = obj.get(key).map(|v| v.is_null()).unwrap_or(true);
+        if missing {
+            if let Some(v) = old.get(key).cloned() {
+                if !v.is_null() {
+                    obj.insert(key.into(), v);
+                }
+            }
+        }
+    }
+    log
 }
 
 pub(crate) fn json_id(v: &serde_json::Value) -> String {

@@ -150,34 +150,14 @@ fn as_items(data: &Value) -> Vec<Value> {
     }
 }
 
-/// Pretty-printed NDV JSON tab text: `[{ "json": …, "pairedItem"?, "binary"? }, …]`.
+/// Pretty-printed NDV JSON tab text: a normal array of unwrapped payloads
+/// (`[{ "client_ref": … }, …]`), not n8n-style `[{ "json": { … } }]`.
 pub fn format_io_json_display(data: &Value) -> String {
     let raw_items = as_items(data);
     if raw_items.is_empty() {
         return String::new();
     }
-    let items: Vec<Value> = raw_items.iter().map(item_json).collect();
-    let display: Vec<Value> = raw_items
-        .iter()
-        .enumerate()
-        .map(|(i, raw)| {
-            let mut obj = serde_json::Map::new();
-            obj.insert(
-                "json".into(),
-                items
-                    .get(i)
-                    .cloned()
-                    .unwrap_or(Value::Object(Default::default())),
-            );
-            if let Some(p) = raw.get("pairedItem") {
-                obj.insert("pairedItem".into(), p.clone());
-            }
-            if let Some(b) = raw.get("binary") {
-                obj.insert("binary".into(), b.clone());
-            }
-            Value::Object(obj)
-        })
-        .collect();
+    let display: Vec<Value> = raw_items.iter().map(item_json).collect();
     serde_json::to_string_pretty(&display).unwrap_or_else(|_| "[]".into())
 }
 

@@ -7,7 +7,7 @@ Closes remaining gates after Phases 0–5 so a single-tenant pilot can run witho
 | Item | Detail |
 |---|---|
 | Isolated DB | App DB is **Otto1890_DataApi** (or whatever `dataApi.database` names); DataMart/DM_Wealth read-only via three-part names |
-| Pilot allowlist | API project `dataApi.pilotPrincipals` (empty = unrestricted) |
+| Pilot allowlist | API project `dataApi.pilotPrincipals` only (empty = rely on Flow User Access + branch ACL). Not on the `accessFilter` node — canvas cannot override. |
 | POPIA scrubber | `deniedSubstrings` / optional `allowedKeys` on project or node (seeded) |
 | ShareType | **Deferred** — not on DataMart; EmployeeLookup `Share Scheme` is blank/advisor-level. Live calls with `shareType` → `INVALID_ARGS`. Taxonomy: `securityTypeGroup`. Opt-in: project `shareTypeEnabled` |
 | OAuth MCP spike | `GET /.well-known/oauth-protected-resource` (+ `/mcp`) documents Otto1890 Flow Bearer / API key auth for connectors |

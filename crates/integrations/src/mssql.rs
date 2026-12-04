@@ -1209,6 +1209,679 @@ pub async fn test_mssql_connection(data: &serde_json::Value) -> MssqlTestResult 
     }
 }
 
+/// Format a SQL Server type the way SSMS shows it (varchar(50), nvarchar(max), decimal(18,2), …).
+pub fn format_mssql_type_display(
+    base_type: &str,
+    max_length: i32,
+    precision: u8,
+    scale: u8,
+) -> String {
+    let t = base_type.trim().to_ascii_lowercase();
+    match t.as_str() {
+        "varchar" | "nvarchar" | "varbinary" | "char" | "nchar" | "binary" => {
+            if max_length < 0 {
+                format!("{t}(max)")
+            } else if t.starts_with('n') && (t == "nvarchar" || t == "nchar") {
+                // nvarchar/nchar max_length is in bytes (2 per char)
+                let chars = if max_length == 0 {
+                    0
+                } else {
+                    max_length / 2
+                };
+                if chars <= 0 {
+                    t
+                } else {
+                    format!("{t}({chars})")
+                }
+            } else if max_length <= 0 {
+                t
+            } else {
+                format!("{t}({max_length})")
+            }
+        }
+        "decimal" | "numeric" => format!("{t}({precision},{scale})"),
+        "datetime2" | "datetimeoffset" | "time" => {
+            if scale > 0 {
+                format!("{t}({scale})")
+            } else {
+                t
+            }
+        }
+        "float" if precision > 0 => format!("float({precision})"),
+        other => other.to_string(),
+    }
+}
+
+fn sql_ident_ok(s: &str) -> bool {
+    let s = s.trim();
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
+
+fn row_get<'a>(row: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    let Some(obj) = row.as_object() else {
+        return None;
+    };
+    if let Some(v) = obj.get(key) {
+        return Some(v);
+    }
+    let want = key.to_ascii_lowercase();
+    obj.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(&want))
+        .map(|(_, v)| v)
+}
+
+fn row_i32(row: &serde_json::Value, key: &str) -> i32 {
+    row_get(row, key)
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_f64().map(|f| f as i64))
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+        .unwrap_or(0) as i32
+}
+
+fn row_u8(row: &serde_json::Value, key: &str) -> u8 {
+    row_i32(row, key).clamp(0, 255) as u8
+}
+
+fn row_bool(row: &serde_json::Value, key: &str) -> bool {
+    match row_get(row, key) {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
+        Some(serde_json::Value::String(s)) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        }
+        _ => false,
+    }
+}
+
+fn row_str(row: &serde_json::Value, key: &str) -> String {
+    row_get(row, key)
+        .map(|v| match v {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Null => String::new(),
+            other => other.to_string(),
+        })
+        .unwrap_or_default()
+}
+
+/// sqlcmd / Tiberius may return a JSON payload as a string, or already-parsed value.
+#[allow(dead_code)]
+fn row_json_payload(row: &serde_json::Value, key: &str) -> Option<serde_json::Value> {
+    let v = row_get(row, key)?;
+    match v {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("null") {
+                None
+            } else {
+                serde_json::from_str(t).ok()
+            }
+        }
+        other => Some(other.clone()),
+    }
+}
+
+/// Parse `@Name type [= default]` clauses from a CREATE PROCEDURE definition.
+fn parse_proc_param_defaults(definition: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let upper = definition.to_ascii_uppercase();
+    let start = upper
+        .find("PROCEDURE")
+        .or_else(|| upper.find("PROC "))
+        .unwrap_or(0);
+    let after_proc = &definition[start..];
+    let after_upper = after_proc.to_ascii_uppercase();
+    // Use the last `\nAS` so `WITH EXECUTE AS OWNER` / `AS BEGIN` body marker wins over
+    // earlier `AS` tokens inside WITH clauses.
+    let body_at = after_upper
+        .rfind("\nAS")
+        .or_else(|| after_upper.rfind("\rAS"))
+        .unwrap_or(after_proc.len());
+    let mut header = after_proc[..body_at].to_string();
+    // Drop trailing WITH … options that sit between params and AS.
+    if let Some(idx) = header.to_ascii_uppercase().rfind("\nWITH ") {
+        header = header[..idx].to_string();
+    } else if let Some(idx) = header.to_ascii_uppercase().rfind("\rWITH ") {
+        header = header[..idx].to_string();
+    }
+    let header = header.as_str();
+    // Find each @Param … [= default] before AS
+    let bytes = header.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let name_start = i + 1;
+            let mut j = name_start;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+            {
+                j += 1;
+            }
+            if j == name_start {
+                i += 1;
+                continue;
+            }
+            let name = header[name_start..j].to_string();
+            // Scan until comma at depth 0 or end — look for '=' for default
+            let mut k = j;
+            let mut depth = 0i32;
+            let mut default_start: Option<usize> = None;
+            while k < bytes.len() {
+                let c = bytes[k] as char;
+                match c {
+                    '(' | '[' => depth += 1,
+                    ')' | ']' => depth -= 1,
+                    '=' if depth == 0 && default_start.is_none() => {
+                        default_start = Some(k + 1);
+                    }
+                    ',' if depth == 0 => break,
+                    _ => {}
+                }
+                k += 1;
+            }
+            if let Some(ds) = default_start {
+                let mut raw = header[ds..k].trim().to_string();
+                let upper_raw = raw.to_ascii_uppercase();
+                for suffix in [" OUTPUT", " READONLY"] {
+                    if upper_raw.ends_with(suffix) {
+                        raw = raw[..raw.len() - suffix.len()].trim().to_string();
+                        break;
+                    }
+                }
+                if !raw.is_empty() {
+                    out.insert(name, raw);
+                }
+            }
+            i = k.saturating_add(1);
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// List schema-qualified stored procedures visible with the given MSSQL credential data.
+pub async fn list_mssql_procedures(
+    data: &serde_json::Value,
+    schema_filter: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let cfg = resolve_from_maps(&json!({}), data, None)?;
+    let schema_filter = schema_filter.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(s) = schema_filter {
+        if !sql_ident_ok(s) || s.contains('.') {
+            return Err(format!("invalid schema filter: {s}"));
+        }
+    }
+    let sql = if let Some(schema) = schema_filter {
+        format!(
+            r#"SET NOCOUNT ON;
+SELECT s.name + N'.' + p.name AS full_name
+FROM sys.procedures p
+INNER JOIN sys.schemas s ON s.schema_id = p.schema_id
+WHERE s.name NOT IN (N'sys', N'INFORMATION_SCHEMA')
+  AND s.name = N'{schema}'
+ORDER BY s.name, p.name;"#
+        )
+    } else {
+        r#"SET NOCOUNT ON;
+SELECT s.name + N'.' + p.name AS full_name
+FROM sys.procedures p
+INNER JOIN sys.schemas s ON s.schema_id = p.schema_id
+WHERE s.name NOT IN (N'sys', N'INFORMATION_SCHEMA')
+ORDER BY s.name, p.name;"#
+            .to_string()
+    };
+    let rows = run_query(&cfg, &sql).await?;
+    let mut out = Vec::new();
+    for row in rows {
+        let name = row_str(&row, "full_name");
+        if !name.is_empty() {
+            out.push(name);
+        }
+    }
+    Ok(out)
+}
+
+fn map_tvp_column_row(row: &serde_json::Value) -> Option<serde_json::Value> {
+    let name = row_str(row, "column_name");
+    let name = if name.is_empty() {
+        row_str(row, "name")
+    } else {
+        name
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let base = row_str(row, "base_type");
+    let type_name = row_str(row, "type_name");
+    let base_type = if base.is_empty() { type_name } else { base };
+    let max_length = row_i32(row, "max_length");
+    let precision = row_u8(row, "precision");
+    let scale = row_u8(row, "scale");
+    let sql_type = format_mssql_type_display(&base_type, max_length, precision, scale);
+    Some(json!({
+        "name": name,
+        "sqlType": sql_type,
+        "baseType": base_type.to_ascii_lowercase(),
+        "maxLength": max_length,
+        "precision": precision,
+        "scale": scale,
+    }))
+}
+
+async fn load_tvp_columns(
+    cfg: &MssqlConfig,
+    type_table_object_id: i32,
+) -> Result<Vec<serde_json::Value>, String> {
+    if type_table_object_id <= 0 {
+        return Ok(vec![]);
+    }
+    let sql = format!(
+        r#"SET NOCOUNT ON;
+SELECT c.name AS column_name,
+       TYPE_NAME(c.user_type_id) AS type_name,
+       TYPE_NAME(c.system_type_id) AS base_type,
+       c.max_length,
+       c.precision,
+       c.scale
+FROM sys.columns c
+WHERE c.object_id = {type_table_object_id}
+ORDER BY c.column_id;"#
+    );
+    let rows = run_query(cfg, &sql).await?;
+    Ok(rows.iter().filter_map(map_tvp_column_row).collect())
+}
+
+#[allow(dead_code)]
+fn parse_columns_json_field(row: &serde_json::Value) -> Vec<serde_json::Value> {
+    let Some(payload) = row_json_payload(row, "columns_json")
+        .or_else(|| row_json_payload(row, "columnsJson"))
+    else {
+        return Vec::new();
+    };
+    match payload {
+        serde_json::Value::Array(arr) => arr.iter().filter_map(map_tvp_column_row).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Fallback when catalog rows are empty: synthesize params from CREATE PROCEDURE text.
+fn parameters_from_definition(definition: &str) -> Vec<serde_json::Value> {
+    let defaults = parse_proc_param_defaults(definition);
+    let upper = definition.to_ascii_uppercase();
+    let start = upper
+        .find("PROCEDURE")
+        .or_else(|| upper.find("PROC "))
+        .unwrap_or(0);
+    let after_proc = &definition[start..];
+    let after_upper = after_proc.to_ascii_uppercase();
+    let body_at = after_upper
+        .rfind("\nAS")
+        .or_else(|| after_upper.rfind("\rAS"))
+        .unwrap_or(after_proc.len());
+    let mut header = after_proc[..body_at].to_string();
+    if let Some(idx) = header.to_ascii_uppercase().rfind("\nWITH ") {
+        header = header[..idx].to_string();
+    }
+    let bytes = header.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        if bytes[i] != b'@' {
+            i += 1;
+            continue;
+        }
+        let name_start = i + 1;
+        let mut j = name_start;
+        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+            j += 1;
+        }
+        if j == name_start {
+            i += 1;
+            continue;
+        }
+        let name = header[name_start..j].to_string();
+        let mut k = j;
+        let mut depth = 0i32;
+        let mut type_end = j;
+        while k < bytes.len() {
+            let c = bytes[k] as char;
+            match c {
+                '(' | '[' => depth += 1,
+                ')' | ']' => depth -= 1,
+                '=' | ',' if depth == 0 => {
+                    type_end = k;
+                    break;
+                }
+                _ => {}
+            }
+            k += 1;
+            type_end = k;
+        }
+        let mut type_raw = header[j..type_end].trim().to_string();
+        let type_upper = type_raw.to_ascii_uppercase();
+        let had_readonly = type_upper.contains("READONLY");
+        for suffix in [" READONLY", " OUTPUT"] {
+            if type_raw.to_ascii_uppercase().ends_with(suffix) {
+                type_raw = type_raw[..type_raw.len() - suffix.len()].trim().to_string();
+            }
+        }
+        // Heuristic: schema.Type without length often means TVP/UDT.
+        let looks_like_udt = {
+            let t = type_raw.trim();
+            t.contains('.')
+                && !t.contains('(')
+                && !matches!(
+                    t.split('.').next_back().unwrap_or("").to_ascii_lowercase().as_str(),
+                    "int"
+                        | "bigint"
+                        | "smallint"
+                        | "tinyint"
+                        | "bit"
+                        | "money"
+                        | "smallmoney"
+                        | "float"
+                        | "real"
+                        | "date"
+                        | "datetime"
+                        | "datetime2"
+                        | "datetimeoffset"
+                        | "smalldatetime"
+                        | "time"
+                        | "uniqueidentifier"
+                        | "xml"
+                        | "sql_variant"
+                        | "image"
+                        | "text"
+                        | "ntext"
+                        | "sysname"
+                )
+        };
+        if had_readonly || looks_like_udt {
+            out.push(json!({
+                "name": name,
+                "kind": "tvp",
+                "sqlType": type_raw,
+                "baseType": "table",
+                "typeName": type_raw,
+                "columns": [],
+                "hasDefault": false,
+                "isOutput": false,
+            }));
+        } else {
+            let has_default = defaults.contains_key(&name);
+            let mut param = json!({
+                "name": name,
+                "kind": "scalar",
+                "sqlType": type_raw,
+                "baseType": type_raw
+                    .split('(')
+                    .next()
+                    .unwrap_or("nvarchar")
+                    .trim()
+                    .to_ascii_lowercase(),
+                "hasDefault": has_default,
+                "isOutput": false,
+            });
+            if let Some(dv) = defaults.get(&name) {
+                if let Some(obj) = param.as_object_mut() {
+                    obj.insert("defaultValue".into(), json!(dv));
+                }
+            }
+            out.push(param);
+        }
+        // advance past this param
+        while k < bytes.len() && bytes[k] != b',' {
+            k += 1;
+        }
+        i = k.saturating_add(1);
+    }
+    out
+}
+
+/// Introspect procedure parameters (scalars + TVPs) including SQL types and defaults.
+pub async fn get_mssql_procedure_signature(
+    data: &serde_json::Value,
+    procedure: &str,
+) -> Result<serde_json::Value, String> {
+    let procedure = procedure.trim();
+    if !sql_ident_ok(procedure) {
+        return Err(format!("invalid procedure name: {procedure}"));
+    }
+    let cfg = resolve_from_maps(&json!({}), data, None)?;
+    let escaped = procedure.replace('\'', "''");
+
+    // Flatten newlines so sqlcmd TSV does not split the definition across rows.
+    let def_sql = format!(
+        r#"SET NOCOUNT ON;
+SELECT REPLACE(REPLACE(ISNULL(OBJECT_DEFINITION(OBJECT_ID(N'{escaped}')), N''), CHAR(13), N' '), CHAR(10), N' ') AS def;"#
+    );
+    let def_rows = run_query(&cfg, &def_sql).await.unwrap_or_default();
+    let definition = def_rows
+        .first()
+        .map(|r| row_str(r, "def"))
+        .unwrap_or_default();
+    let parsed_defaults = parse_proc_param_defaults(&definition);
+
+    // Confirm the object exists even when it has zero parameters.
+    let exists_sql = format!(
+        r#"SET NOCOUNT ON; SELECT CASE WHEN OBJECT_ID(N'{escaped}') IS NULL THEN 0 ELSE 1 END AS ok;"#
+    );
+    let exists = run_query(&cfg, &exists_sql)
+        .await?
+        .first()
+        .map(|r| row_i32(r, "ok") == 1)
+        .unwrap_or(false);
+    if !exists {
+        return Err(format!(
+            "procedure '{procedure}' not found (use schema-qualified name)"
+        ));
+    }
+
+    // Primary path: same simple catalog query SSMS uses (proven on Otto1890_DataApi).
+    let simple_sql = format!(
+        r#"SET NOCOUNT ON;
+SELECT
+  p.parameter_id AS Position,
+  p.name AS ParameterName,
+  t.name AS DataType,
+  TYPE_NAME(p.system_type_id) AS BaseType,
+  p.max_length AS MaxBytes,
+  CAST(p.precision AS int) AS Precision,
+  CAST(p.scale AS int) AS Scale,
+  CAST(p.is_output AS int) AS IsOutput,
+  CAST(p.has_default_value AS int) AS HasDefault,
+  CAST(ISNULL(t.is_table_type, 0) AS int) AS IsTableType,
+  SCHEMA_NAME(t.schema_id) AS TypeSchema
+FROM sys.parameters p
+INNER JOIN sys.types t ON p.user_type_id = t.user_type_id
+WHERE p.object_id = OBJECT_ID(N'{escaped}')
+  AND p.parameter_id > 0
+ORDER BY p.parameter_id;"#
+    );
+
+    let rows = match run_query(&cfg, &simple_sql).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, "mssql signature simple query failed");
+            Vec::new()
+        }
+    };
+
+    let mut parameters = Vec::new();
+    for row in &rows {
+        let raw_name = row_str(row, "ParameterName");
+        let raw_name = if raw_name.is_empty() {
+            let n = row_str(row, "name");
+            if n.is_empty() {
+                row_str(row, "param_name")
+            } else {
+                n
+            }
+        } else {
+            raw_name
+        };
+        let name = raw_name.trim().trim_start_matches('@').to_string();
+        if name.is_empty() {
+            continue;
+        }
+
+        let data_type = {
+            let d = row_str(row, "DataType");
+            if d.is_empty() {
+                row_str(row, "type_name")
+            } else {
+                d
+            }
+        };
+        let base = {
+            let b = row_str(row, "BaseType");
+            if b.is_empty() {
+                row_str(row, "base_type")
+            } else {
+                b
+            }
+        };
+        let is_table = row_bool(row, "IsTableType")
+            || row_bool(row, "is_table_type")
+            || base.eq_ignore_ascii_case("table type")
+            || data_type.eq_ignore_ascii_case("table type");
+        let max_length = {
+            let m = row_i32(row, "MaxBytes");
+            if m == 0 {
+                row_i32(row, "max_length")
+            } else {
+                m
+            }
+        };
+        let precision = {
+            let p = row_u8(row, "Precision");
+            if p == 0 {
+                row_u8(row, "precision")
+            } else {
+                p
+            }
+        };
+        let scale = {
+            let s = row_u8(row, "Scale");
+            if s == 0 {
+                row_u8(row, "scale")
+            } else {
+                s
+            }
+        };
+        let has_default_flag =
+            row_bool(row, "HasDefault") || row_bool(row, "has_default_value");
+        let parsed_default = parsed_defaults.get(&name).cloned();
+        let has_default = has_default_flag || parsed_default.is_some();
+        let default_value = parsed_default.filter(|s| !s.is_empty());
+
+        if is_table {
+            let type_schema = {
+                let s = row_str(row, "TypeSchema");
+                if s.is_empty() {
+                    row_str(row, "type_schema")
+                } else {
+                    s
+                }
+            };
+            let udt = if data_type.is_empty() {
+                "table".into()
+            } else {
+                data_type.clone()
+            };
+            let type_name_full = if !type_schema.is_empty()
+                && !type_schema.eq_ignore_ascii_case("sys")
+            {
+                format!("{type_schema}.{udt}")
+            } else {
+                udt.clone()
+            };
+
+            // Resolve TVP columns via sys.table_types (type_table_object_id is there, not sys.types).
+            let oid_sql = format!(
+                r#"SET NOCOUNT ON;
+SELECT ISNULL(tt.type_table_object_id, 0) AS oid
+FROM sys.table_types tt
+WHERE tt.user_type_id = TYPE_ID(N'{type_name_full}');"#
+            );
+            let oid = run_query(&cfg, &oid_sql)
+                .await
+                .ok()
+                .and_then(|r| r.first().map(|row| row_i32(row, "oid")))
+                .unwrap_or(0);
+            let columns = load_tvp_columns(&cfg, oid).await.unwrap_or_default();
+            let col_summary: Vec<String> = columns
+                .iter()
+                .filter_map(|c| {
+                    let n = c.get("name")?.as_str()?;
+                    let t = c.get("sqlType")?.as_str()?;
+                    Some(format!("{n} {t}"))
+                })
+                .collect();
+            let sql_type = if col_summary.is_empty() {
+                type_name_full.clone()
+            } else {
+                format!("{type_name_full} ({})", col_summary.join(", "))
+            };
+            parameters.push(json!({
+                "name": name,
+                "kind": "tvp",
+                "sqlType": sql_type,
+                "baseType": "table",
+                "typeName": type_name_full,
+                "columns": columns,
+                "hasDefault": false,
+                "isOutput": false,
+            }));
+        } else {
+            let base_type = if base.is_empty() || base.eq_ignore_ascii_case("table type") {
+                data_type.clone()
+            } else {
+                base
+            };
+            let sql_type = format_mssql_type_display(&base_type, max_length, precision, scale);
+            let mut param = json!({
+                "name": name,
+                "kind": "scalar",
+                "sqlType": sql_type,
+                "baseType": base_type.to_ascii_lowercase(),
+                "maxLength": max_length,
+                "precision": precision,
+                "scale": scale,
+                "hasDefault": has_default,
+                "isOutput": false,
+            });
+            if let Some(dv) = default_value {
+                if let Some(obj) = param.as_object_mut() {
+                    obj.insert("defaultValue".into(), json!(dv));
+                }
+            }
+            parameters.push(param);
+        }
+    }
+
+    // Last resort: parse CREATE PROCEDURE text (covers strict metadata ACL).
+    if parameters.is_empty() && !definition.trim().is_empty() {
+        parameters = parameters_from_definition(&definition);
+    }
+
+    if parameters.is_empty() && definition.trim().is_empty() {
+        return Err(format!(
+            "procedure '{procedure}' was found but parameter metadata is not visible to this login (need VIEW DEFINITION / EXECUTE). Try a higher-privilege credential."
+        ));
+    }
+
+    Ok(json!({
+        "procedure": procedure,
+        "parameters": parameters,
+    }))
+}
+
 #[async_trait]
 impl NodeExecutor for MssqlNode {
     fn metadata(&self) -> NodeMetadata {
@@ -1348,15 +2021,107 @@ fn validate_column_name(name: &str) -> Result<String, NodeError> {
     Ok(name.to_string())
 }
 
+#[allow(dead_code)]
 fn sql_literal(v: &serde_json::Value) -> String {
+    sql_literal_typed(v, None)
+}
+
+fn base_type_is_unicode(base: &str) -> bool {
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "nvarchar" | "nchar" | "ntext" | "xml" | "sysname"
+    )
+}
+
+fn base_type_is_numeric(base: &str) -> bool {
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "int"
+            | "bigint"
+            | "smallint"
+            | "tinyint"
+            | "decimal"
+            | "numeric"
+            | "float"
+            | "real"
+            | "money"
+            | "smallmoney"
+            | "bit"
+    )
+}
+
+fn base_type_is_binary(base: &str) -> bool {
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "binary" | "varbinary" | "image" | "timestamp" | "rowversion"
+    )
+}
+
+fn base_type_is_temporal(base: &str) -> bool {
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "date"
+            | "time"
+            | "datetime"
+            | "datetime2"
+            | "datetimeoffset"
+            | "smalldatetime"
+    )
+}
+
+/// Emit a SQL literal, optionally guided by the parameter's MSSQL base type.
+fn sql_literal_typed(v: &serde_json::Value, base_type: Option<&str>) -> String {
+    let base = base_type.map(|s| s.trim().to_ascii_lowercase());
     match v {
         serde_json::Value::Null => "NULL".to_string(),
-        serde_json::Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+        serde_json::Value::Bool(b) => {
+            if base.as_deref() == Some("bit") || base.as_ref().map(|b| base_type_is_numeric(b)).unwrap_or(true) {
+                if *b { "1" } else { "0" }.to_string()
+            } else {
+                format!("N'{}'", if *b { "true" } else { "false" })
+            }
+        }
         serde_json::Value::Number(n) => n.to_string(),
         serde_json::Value::String(s) => {
             let t = s.trim();
-            // Query-string / MCP args often arrive as "1" / "50" — emit unquoted so INT
-            // proc params (Page, PageSize, SecurityKey, …) do not hit error 8114.
+            if let Some(ref b) = base {
+                if base_type_is_numeric(b) {
+                    if t.eq_ignore_ascii_case("true") {
+                        return "1".into();
+                    }
+                    if t.eq_ignore_ascii_case("false") {
+                        return "0".into();
+                    }
+                    if let Ok(n) = t.parse::<i64>() {
+                        return n.to_string();
+                    }
+                    if let Ok(n) = t.parse::<f64>() {
+                        return n.to_string();
+                    }
+                }
+                if base_type_is_binary(b) {
+                    let hex = t.strip_prefix("0x").unwrap_or(t);
+                    if !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                        return format!("0x{}", hex.to_ascii_uppercase());
+                    }
+                }
+                if base_type_is_unicode(b)
+                    || base_type_is_temporal(b)
+                    || b == "uniqueidentifier"
+                    || b == "sql_variant"
+                    || b == "text"
+                    || b == "varchar"
+                    || b == "char"
+                {
+                    let prefix = if base_type_is_unicode(b) || b == "xml" || b == "sysname" {
+                        "N"
+                    } else {
+                        ""
+                    };
+                    return format!("{prefix}'{}'", s.replace('\'', "''"));
+                }
+            }
+            // Heuristic when type unknown: numeric-looking strings unquoted for INT params.
             if let Ok(n) = t.parse::<i64>() {
                 return n.to_string();
             }
@@ -1368,6 +2133,30 @@ fn sql_literal(v: &serde_json::Value) -> String {
             format!("N'{}'", s.replace('\'', "''"))
         }
         other => format!("N'{}'", other.to_string().replace('\'', "''")),
+    }
+}
+
+fn meta_base_type(parameter_meta: &serde_json::Value, param_name: &str) -> Option<String> {
+    parameter_meta
+        .get(param_name)
+        .and_then(|m| m.get("baseType"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
+fn meta_has_default(parameter_meta: &serde_json::Value, param_name: &str) -> bool {
+    parameter_meta
+        .get(param_name)
+        .and_then(|m| m.get("hasDefault"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn value_is_empty_for_default(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => true,
+        serde_json::Value::String(s) => s.trim().is_empty(),
+        _ => false,
     }
 }
 
@@ -1600,6 +2389,17 @@ pub fn build_mssql_exec_batch(
     params: &serde_json::Value,
     table_parameters: &serde_json::Value,
 ) -> Result<String, NodeError> {
+    build_mssql_exec_batch_with_meta(procedure, params, table_parameters, &serde_json::Value::Null)
+}
+
+/// Like [`build_mssql_exec_batch`], with optional `parameterMeta` for typed literals and
+/// omitting empty scalars that have SQL defaults.
+pub fn build_mssql_exec_batch_with_meta(
+    procedure: &str,
+    params: &serde_json::Value,
+    table_parameters: &serde_json::Value,
+    parameter_meta: &serde_json::Value,
+) -> Result<String, NodeError> {
     let procedure = validate_proc_name(procedure)?;
     let mut preamble = String::new();
     let mut parts: Vec<String> = Vec::new();
@@ -1622,6 +2422,7 @@ pub fn build_mssql_exec_batch(
                 .ok_or_else(|| {
                     NodeError::Config(format!("tableParameters.{raw_name}.columns is required"))
                 })?;
+            // columns may be string names or { name, sqlType, baseType } objects
             let columns: Vec<String> = columns_val
                 .as_array()
                 .ok_or_else(|| {
@@ -1631,15 +2432,30 @@ pub fn build_mssql_exec_batch(
                 })?
                 .iter()
                 .map(|c| {
-                    c.as_str()
-                        .ok_or_else(|| {
-                            NodeError::Config(format!(
-                                "tableParameters.{raw_name}.columns entries must be strings"
-                            ))
-                        })
-                        .and_then(validate_column_name)
+                    if let Some(s) = c.as_str() {
+                        validate_column_name(s)
+                    } else if let Some(n) = c.get("name").and_then(|v| v.as_str()) {
+                        validate_column_name(n)
+                    } else {
+                        Err(NodeError::Config(format!(
+                            "tableParameters.{raw_name}.columns entries must be strings or {{name}}"
+                        )))
+                    }
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+
+            let col_base_types: Vec<Option<String>> = columns_val
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|c| {
+                            c.get("baseType")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
 
             let rows_val = spec.get("rows").unwrap_or(&serde_json::Value::Null);
             // Allow expression-resolved arrays already in place; also accept string JSON.
@@ -1662,7 +2478,14 @@ pub fn build_mssql_exec_batch(
             let normalized = normalize_tvp_rows(rows_ref, &columns)?;
             preamble.push_str(&format!("DECLARE @{key} {type_name};\n"));
             for row in &normalized {
-                let values: Vec<String> = row.iter().map(sql_literal).collect();
+                let values: Vec<String> = row
+                    .iter()
+                    .enumerate()
+                    .map(|(i, cell)| {
+                        let bt = col_base_types.get(i).and_then(|o| o.as_deref());
+                        sql_literal_typed(cell, bt)
+                    })
+                    .collect();
                 preamble.push_str(&format!(
                     "INSERT INTO @{key} ({cols}) VALUES ({vals});\n",
                     cols = columns.join(", "),
@@ -1692,7 +2515,15 @@ pub fn build_mssql_exec_batch(
             {
                 continue;
             }
-            parts.push(format!("@{key}={}", sql_literal(v)));
+            // Omit empty values when the proc declares a SQL default.
+            if value_is_empty_for_default(v) && meta_has_default(parameter_meta, &key) {
+                continue;
+            }
+            let bt = meta_base_type(parameter_meta, &key);
+            parts.push(format!(
+                "@{key}={}",
+                sql_literal_typed(v, bt.as_deref())
+            ));
         }
     } else if !params.is_null() {
         return Err(NodeError::Config("parameters must be an object".into()));
@@ -1818,7 +2649,18 @@ impl NodeExecutor for MssqlStoredProcNode {
         params = resolve_flow_expressions(&params, &item_for_expr);
         table_parameters = resolve_flow_expressions(&table_parameters, &item_for_expr);
 
-        let sql = build_mssql_exec_batch(procedure, &params, &table_parameters)?;
+        let parameter_meta = ctx
+            .node
+            .parameters
+            .get("parameterMeta")
+            .cloned()
+            .unwrap_or(json!({}));
+        let sql = build_mssql_exec_batch_with_meta(
+            procedure,
+            &params,
+            &table_parameters,
+            &parameter_meta,
+        )?;
         let cfg = resolve_config(&ctx)?;
         let work = async {
             let mut out = run_query(&cfg, &sql).await?;
@@ -1945,6 +2787,90 @@ mod tests {
         assert!(sql.contains("EXEC ai.SearchClients"));
         assert!(sql.contains("@Branches=@Branches"));
         assert!(sql.contains("@Query=N'Ann'"));
+    }
+
+    #[test]
+    fn format_mssql_types() {
+        assert_eq!(
+            format_mssql_type_display("nvarchar", 400, 0, 0),
+            "nvarchar(200)"
+        );
+        assert_eq!(format_mssql_type_display("varchar", 50, 0, 0), "varchar(50)");
+        assert_eq!(format_mssql_type_display("nvarchar", -1, 0, 0), "nvarchar(max)");
+        assert_eq!(
+            format_mssql_type_display("decimal", 0, 18, 2),
+            "decimal(18,2)"
+        );
+        assert_eq!(format_mssql_type_display("int", 4, 10, 0), "int");
+        assert_eq!(
+            format_mssql_type_display("uniqueidentifier", 16, 0, 0),
+            "uniqueidentifier"
+        );
+    }
+
+    #[test]
+    fn parse_defaults_from_proc_header() {
+        let def = r#"
+CREATE OR ALTER PROCEDURE ai.SearchClients
+    @Branches ai.BranchList READONLY,
+    @Query NVARCHAR(200),
+    @Page INT = 1,
+    @PageSize INT = 50
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SELECT 1;
+END
+"#;
+        let defaults = parse_proc_param_defaults(def);
+        assert_eq!(defaults.get("Page").map(String::as_str), Some("1"));
+        assert_eq!(defaults.get("PageSize").map(String::as_str), Some("50"));
+        assert!(!defaults.contains_key("Query"));
+    }
+
+    #[test]
+    fn definition_fallback_lists_search_clients_params() {
+        let def = r#"
+CREATE OR ALTER PROCEDURE ai.SearchClients
+    @Branches ai.BranchList READONLY,
+    @Query NVARCHAR(200),
+    @Page INT = 1,
+    @PageSize INT = 50
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SELECT 1;
+END
+"#;
+        let params = parameters_from_definition(def);
+        assert_eq!(params.len(), 4);
+        assert_eq!(params[0]["name"], json!("Branches"));
+        assert_eq!(params[0]["kind"], json!("tvp"));
+        assert_eq!(params[1]["name"], json!("Query"));
+        assert_eq!(params[1]["sqlType"], json!("NVARCHAR(200)"));
+        assert_eq!(params[2]["name"], json!("Page"));
+        assert_eq!(params[2]["hasDefault"], json!(true));
+        assert_eq!(params[2]["defaultValue"], json!("1"));
+        assert_eq!(params[3]["name"], json!("PageSize"));
+        assert_eq!(params[3]["defaultValue"], json!("50"));
+    }
+
+    #[test]
+    fn omit_empty_params_with_sql_default() {
+        let sql = build_mssql_exec_batch_with_meta(
+            "ai.SearchClients",
+            &json!({ "Query": "Ann", "Page": "", "PageSize": 10 }),
+            &json!({}),
+            &json!({
+                "Page": { "baseType": "int", "hasDefault": true, "defaultValue": "1" },
+                "PageSize": { "baseType": "int", "hasDefault": true },
+                "Query": { "baseType": "nvarchar", "hasDefault": false }
+            }),
+        )
+        .unwrap();
+        assert!(sql.contains("@Query=N'Ann'"));
+        assert!(sql.contains("@PageSize=10"));
+        assert!(!sql.contains("@Page="));
     }
 
     #[test]

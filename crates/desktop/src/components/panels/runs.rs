@@ -444,6 +444,7 @@ pub fn RunsPanel(
             *n += 1;
             req = *n;
         });
+        let select_cb = on_select_run.clone();
         spawn(async move {
             match id {
                 None => {
@@ -461,7 +462,15 @@ pub fn RunsPanel(
                         return;
                     }
                     match result {
-                        Ok(v) => detail.set(v.get("run").cloned()),
+                        Ok(v) => {
+                            let run = v.get("run").cloned();
+                            detail.set(run.clone());
+                            // Keep Editor NDV's active_run_id / lean logs in sync
+                            // on auto-select (not only on row click).
+                            if let Some(cb) = select_cb {
+                                cb.call(run);
+                            }
+                        }
                         Err(_) => detail.set(None),
                     }
                     detail_loading.set(false);

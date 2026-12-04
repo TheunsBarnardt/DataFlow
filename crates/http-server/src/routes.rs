@@ -132,6 +132,14 @@ pub fn router(app: AppState, cfg: crate::HttpConfig) -> Router {
                 .put(update_credential)
                 .delete(delete_credential),
         )
+        .route(
+            "/api/credentials/{id}/mssql/procedures",
+            post(mssql_list_procedures),
+        )
+        .route(
+            "/api/credentials/{id}/mssql/procedures/signature",
+            post(mssql_procedure_signature),
+        )
         .route("/api/variables", get(list_variables).post(upsert_variable))
         .route("/api/v1/variables", get(list_variables).post(upsert_variable))
         .route(
@@ -2747,6 +2755,94 @@ async fn test_credential_connection(
         })),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+struct MssqlProceduresBody {
+    #[serde(default)]
+    schema: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MssqlSignatureBody {
+    procedure: String,
+}
+
+async fn load_mssql_credential_data(
+    state: &HttpState,
+    id: &str,
+) -> Result<Value, Response> {
+    match botflow_storage::get_credential(&state.app.db, id).await {
+        Ok(Some(c)) => {
+            let ty = c.cred_type.trim().to_lowercase();
+            if ty != "microsoftsql" && ty != "mssql" {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": format!("credential '{id}' is type '{}', expected microsoftSql", c.cred_type),
+                    })),
+                )
+                    .into_response());
+            }
+            Ok(decrypt_credential_data(&state.app.secrets, &c.data))
+        }
+        Ok(None) => Err((StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response()),
+        Err(e) => Err(error_response(e)),
+    }
+}
+
+async fn mssql_list_procedures(
+    State(state): State<HttpState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<MssqlProceduresBody>,
+) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.read").await {
+        return r;
+    }
+    let data = match load_mssql_credential_data(&state, &id).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    match botflow_integrations::list_mssql_procedures(&data, body.schema.as_deref()).await {
+        Ok(procedures) => Json(json!({ "procedures": procedures })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn mssql_procedure_signature(
+    State(state): State<HttpState>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    Json(body): Json<MssqlSignatureBody>,
+) -> Response {
+    if let Err(r) = require_permission(&state, &user, "workflows.read").await {
+        return r;
+    }
+    let procedure = body.procedure.trim();
+    if procedure.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "procedure is required" })),
+        )
+            .into_response();
+    }
+    let data = match load_mssql_credential_data(&state, &id).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    match botflow_integrations::get_mssql_procedure_signature(&data, procedure).await {
+        Ok(sig) => Json(sig).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e })),
+        )
+            .into_response(),
+    }
 }
 
 async fn list_credentials(State(state): State<HttpState>, user: AuthUser) -> Response {

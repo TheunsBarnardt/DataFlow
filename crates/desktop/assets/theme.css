@@ -115,10 +115,14 @@ select {
 }
 
 /* WebView2: content-visibility on edge tiles clips curves after layout
-   changes (e.g. opening the NDV). Keep tiles always painted. */
+   changes (e.g. opening the NDV). Keep tiles always painted.
+   left/top positioning comes from patched dioxus-flow; no foreignObject. */
 .df-edge-tile {
   content-visibility: visible !important;
   overflow: visible !important;
+}
+.df-tile {
+  content-visibility: visible !important;
 }
 
 .df-edge-path {

@@ -71,10 +71,15 @@ select option {
 }
 
 /* WebView2: content-visibility on edge tiles clips curves after layout
-   changes (opening NDV / resize). Always paint full edge paths. */
+   changes (opening NDV / resize). Always paint full edge paths.
+   left/top positioning comes from patched dioxus-flow (avoid CSS transform
+   on SVG tiles); never put HTML foreignObject inside these tiles. */
 .df-edge-tile {
   content-visibility: visible !important;
   overflow: visible !important;
+}
+.df-tile {
+  content-visibility: visible !important;
 }
 
 .df-edge-path {

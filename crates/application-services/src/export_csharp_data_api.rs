@@ -79,7 +79,6 @@ struct ExportedEndpoint {
     denied_substrings: Vec<String>,
     allowed_keys: Vec<String>,
     scrub: bool,
-    pilot_principals: Vec<String>,
     principal_paths: Vec<String>,
     warnings: Vec<String>,
 }
@@ -127,15 +126,12 @@ pub fn export_data_api_csharp_zip(
         ));
     }
 
-    // Union governance lists from nodes (node values win when present).
-    let mut pilots: BTreeSet<String> = settings.pilot_principals.iter().cloned().collect();
+    // POPIA lists may still come from nodes; pilot allow-list is API project only
+    // (canvas must not override who may call).
     let mut paths: Vec<String> = settings.principal_paths.clone();
     let mut denied: BTreeSet<String> = settings.denied_substrings.iter().cloned().collect();
     let mut allowed: BTreeSet<String> = settings.allowed_keys.iter().cloned().collect();
     for ep in &exported {
-        for p in &ep.pilot_principals {
-            pilots.insert(p.clone());
-        }
         if !ep.principal_paths.is_empty() {
             paths = ep.principal_paths.clone();
         }
@@ -146,7 +142,6 @@ pub fn export_data_api_csharp_zip(
             allowed.insert(a.clone());
         }
     }
-    settings.pilot_principals = pilots.into_iter().collect();
     settings.principal_paths = paths;
     settings.denied_substrings = denied.into_iter().collect();
     settings.allowed_keys = allowed.into_iter().collect();
@@ -392,10 +387,6 @@ fn extract_endpoint(
         (Vec::new(), Vec::new())
     };
 
-    let access_pilots = match access.parameters.get("pilotPrincipals") {
-        Some(Value::Array(a)) if !a.is_empty() => string_list(Some(&Value::Array(a.clone())), &[]),
-        _ => project_settings.pilot_principals.clone(),
-    };
     let access_paths = match access.parameters.get("principalPaths") {
         Some(Value::Array(a)) if !a.is_empty() => string_list(Some(&Value::Array(a.clone())), &[]),
         _ => project_settings.principal_paths.clone(),
@@ -423,7 +414,6 @@ fn extract_endpoint(
         denied_substrings: denied,
         allowed_keys: allowed,
         scrub: has_scrub,
-        pilot_principals: access_pilots,
         principal_paths: access_paths,
         warnings,
     })
@@ -1063,7 +1053,8 @@ using Microsoft.Extensions.Options;
 
 namespace {ns}.Api.Security;
 
-/// Fail closed when PilotPrincipals is non-empty and caller is not listed (Flow accessFilter).
+/// Fail closed when PilotPrincipals is non-empty and caller is not listed.
+/// Source: API project dataApi.pilotPrincipals only (not canvas accessFilter params).
 public sealed class PilotPrincipalFilter : IAsyncActionFilter
 {{
     private readonly DataApiOptions _options;
@@ -1929,7 +1920,7 @@ curl -s http://localhost:5088/apis/{slug}/v1/branches ^
 | Flow | Standalone |
 |---|---|
 | Project JWT (HS256) | `DataApi:JwtSecret` |
-| `pilotPrincipals` | Fail closed allow-list |
+| Project `dataApi.pilotPrincipals` | Fail closed allow-list (not on accessFilter node) |
 | `accessFilter` principalPaths | `PrincipalResolver` |
 | Branch ACL + narrow | `BranchAccessService` |
 | `mssqlStoredProc` + TVP | `SqlProcExecutor` |
@@ -2011,8 +2002,7 @@ mod tests {
                     "accessFilter",
                     json!({
                         "mode": "principalBranches",
-                        "principalPaths": ["/jwt/upn"],
-                        "pilotPrincipals": ["advisor@example.com"]
+                        "principalPaths": ["/jwt/upn"]
                     }),
                 ),
                 node(
@@ -2276,8 +2266,7 @@ mod tests {
                 "accessFilter",
                 json!({
                     "mode": "principalBranches",
-                    "principalPaths": ["/jwt/upn", "/jwt/botflow/username"],
-                    "pilotPrincipals": []
+                    "principalPaths": ["/jwt/upn", "/jwt/botflow/username"]
                 }),
             ),
             node(

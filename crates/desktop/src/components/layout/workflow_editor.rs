@@ -64,6 +64,8 @@ pub fn WorkflowEditor(
     details: Option<Element>,
     #[props(default)] details_open: bool,
     #[props(default)] run_logs: Signal<Vec<serde_json::Value>>,
+    /// Set when a run is selected so NDV can hydrate step I/O.
+    #[props(default)] active_run_id: Signal<Option<String>>,
     #[props(default)] open_nodes_tick: Signal<u32>,
     #[props(default)] pending_add: Signal<Option<PendingAddRequest>>,
     #[props(default)] workflow_doc: Signal<Option<serde_json::Value>>,
@@ -725,14 +727,30 @@ pub fn WorkflowEditor(
                             workflow_id: Some(wf_id_runs.clone()),
                             on_select_run: {
                                 let mut logs_sig = run_logs;
+                                let mut run_id_sig = active_run_id;
                                 EventHandler::new(move |run: Option<serde_json::Value>| {
                                     if let Some(run) = run {
+                                        let rid = run
+                                            .get("_id")
+                                            .or_else(|| run.get("id"))
+                                            .and_then(|v| v.as_str())
+                                            .map(str::to_string);
+                                        run_id_sig.set(rid);
                                         if let Some(logs) = run
                                             .get("logs")
                                             .and_then(|l| l.as_array())
                                             .cloned()
                                         {
-                                            logs_sig.set(logs);
+                                            let prev = logs_sig();
+                                            let merged: Vec<serde_json::Value> = logs
+                                                .into_iter()
+                                                .map(|log| {
+                                                    crate::components::panels::merge_log_io_from_prev(
+                                                        log, &prev,
+                                                    )
+                                                })
+                                                .collect();
+                                            logs_sig.set(merged);
                                         }
                                     }
                                 })

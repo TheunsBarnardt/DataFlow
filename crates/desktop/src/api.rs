@@ -64,10 +64,11 @@ fn client_timeout(path: &str) -> std::time::Duration {
     if path.contains("/messages") && path.contains("/threads/") {
         std::time::Duration::from_secs(180)
     } else if path.contains("/credentials/test")
+        || path.contains("/mssql/procedures")
         || path.contains("/settings/agent/test")
         || path.contains("/settings/agent/models")
     {
-        // Credential / assistant probes can take longer than a normal API call.
+        // Credential / assistant / MSSQL discovery probes can take longer than a normal API call.
         std::time::Duration::from_secs(60)
     } else if path.contains("/settings/mongodb/backup")
         || path.contains("/settings/mongodb/restore")

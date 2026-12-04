@@ -14,9 +14,7 @@ use super::handles::{
     is_trigger_type, node_accent, source_handle_label, source_handles_for_type, target_handle_label,
     target_handles_for_type,
 };
-use super::http_method_styles::{
-    http_method_badge_class, is_http_method_label, is_item_count_label,
-};
+use super::http_method_styles::{is_http_method_label, is_item_count_label};
 use super::node_glyphs::NodeGlyph;
 use crate::components::icons::{Copy, Pencil, Play, Plus, Trash2, X};
 use crate::components::ui::ConfirmDeleteDialog;
@@ -165,31 +163,80 @@ fn sticky_note_text_color(bg_hex: &str) -> &'static str {
     }
 }
 
-fn edge_label_chip(lbl: &str, style: &str) -> Element {
-    if is_item_count_label(lbl) {
-        let failed = style.contains("--destructive");
-        let pill = if failed {
-            "rounded-full border border-destructive/40 bg-destructive/10 px-1.5 py-0.5 text-[10px] font-medium text-destructive shadow-sm"
+/// SVG edge midpoint label — never use HTML `foreignObject` (WebView2 drops
+/// the parent SVG tile's CSS transform when mixed with HTML chrome).
+#[component]
+fn EdgeLabelSvg(
+    lbl: String,
+    style: String,
+    x: f64,
+    y: f64,
+    #[props(default)] end_anchor: bool,
+) -> Element {
+    let fill = if is_item_count_label(&lbl) {
+        if style.contains("--destructive") {
+            "var(--destructive)"
         } else {
-            "rounded-full border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300 shadow-sm"
-        };
-        return rsx! {
-            span { class: "{pill}", "{lbl}" }
-        };
-    }
-    if is_http_method_label(lbl) {
-        let badge = http_method_badge_class(lbl);
-        return rsx! {
-            span {
-                class: "rounded px-1 py-0.5 text-[10px] font-semibold shadow-sm {badge}",
-                "{lbl}"
-            }
-        };
-    }
+            "#059669"
+        }
+    } else if is_http_method_label(&lbl) {
+        "var(--foreground)"
+    } else {
+        "var(--muted-foreground)"
+    };
+    let anchor = if end_anchor { "end" } else { "middle" };
     rsx! {
-        span {
-            class: "rounded bg-[var(--canvas)] px-1 py-0.5 text-[10px] font-medium text-muted-foreground shadow-sm",
+        text {
+            class: "df-edge-label",
+            style: "font-size: 10px; font-weight: 600; text-anchor: {anchor}; dominant-baseline: central; pointer-events: none; fill: {fill};",
+            x: x,
+            y: y,
             "{lbl}"
+        }
+    }
+}
+
+/// Pure-SVG round control on an edge (+ / trash). SVG `transform` attributes
+/// are fine; CSS transform + `foreignObject` on the tile is what breaks WebView2.
+#[component]
+fn EdgeSvgButton(
+    cx: f64,
+    cy: f64,
+    title: &'static str,
+    #[props(default)] destructive: bool,
+    icon: Element,
+    onclick: EventHandler<()>,
+) -> Element {
+    let stroke = if destructive {
+        "var(--destructive)"
+    } else {
+        "var(--muted-foreground)"
+    };
+    rsx! {
+        g {
+            style: "pointer-events: auto; cursor: pointer; color: {stroke};",
+            transform: "translate({cx} {cy})",
+            "aria-label": "{title}",
+            onpointerdown: move |e| {
+                e.stop_propagation();
+            },
+            onclick: move |e| {
+                e.stop_propagation();
+                onclick.call(());
+            },
+            circle {
+                r: 10.0,
+                cx: 0.0,
+                cy: 0.0,
+                fill: "var(--card)",
+                stroke: "var(--border)",
+                stroke_width: "1",
+            }
+            g {
+                style: "pointer-events: none;",
+                transform: "translate(-6 -6) scale(0.5)",
+                {icon}
+            }
         }
     }
 }
@@ -704,10 +751,9 @@ pub fn FlowCanvas(
     let edge_view = {
         let on_request_add = on_request_add.clone();
         let mut confirm_delete = confirm_delete;
-        // WebView2 smears when many edges each host a HTML foreignObject (+/trash).
-        // Keep paths+SVG labels for all edges; mount chrome only when selected, or
-        // when the graph is small enough that always-on controls stay cheap.
-        const ALWAYS_ON_EDGE_CHROME_MAX: usize = 24;
+        // Pure SVG only — HTML foreignObject inside dioxus-flow edge tiles makes
+        // WebView2 drop the tile CSS transform, so paths float at the viewport
+        // origin (leaf/wing blobs) while nodes stay put.
         Callback::new(move |ctx: EdgeViewCtx| {
             let edge = ctx.edge.clone();
             let d = ctx.path.d.clone();
@@ -725,9 +771,11 @@ pub fn FlowCanvas(
             let source = edge.source.clone();
             let source_handle = edge.source_handle.clone();
             let edge_id_ctx = edge.id.clone();
-            let edge_count = edges().len();
-            let show_chrome = !read_only
-                && (edge.selected || edge_count <= ALWAYS_ON_EDGE_CHROME_MAX);
+            let show_chrome = !read_only;
+            // Label left of controls when chrome is on; centered when not.
+            let label_x = if show_chrome { lx - 14.0 } else { lx };
+            let add_x = if label.is_some() { lx + 8.0 } else { lx - 12.0 };
+            let del_x = if label.is_some() { lx + 30.0 } else { lx + 12.0 };
             rsx! {
                 path {
                     class: "df-edge-path",
@@ -735,84 +783,97 @@ pub fn FlowCanvas(
                     style: "{style}",
                     fill: "none",
                     "marker-end": "{marker}",
+                    oncontextmenu: move |e| {
+                        if read_only { return; }
+                        e.prevent_default();
+                        e.stop_propagation();
+                        let c = e.client_coordinates();
+                        node_menu.set(None);
+                        edge_menu.set(Some((edge_id_ctx.clone(), c.x, c.y)));
+                    },
                 }
-                // Lightweight label for dense graphs (no HTML foreignObject).
-                if !show_chrome {
-                    if let Some(lbl) = label.clone() {
-                        text {
-                            class: "df-edge-label fill-muted-foreground",
-                            style: "font-size: 10px; font-weight: 500; text-anchor: middle; dominant-baseline: central; pointer-events: none;",
-                            x: lx,
-                            y: ly,
-                            "{lbl}"
-                        }
+                if let Some(lbl) = label.clone() {
+                    EdgeLabelSvg {
+                        lbl,
+                        style: style.clone(),
+                        x: label_x,
+                        y: ly,
+                        end_anchor: show_chrome,
                     }
                 }
                 if show_chrome {
-                    foreignObject {
-                        // Wide enough for method chip + add + delete without clipping hits.
-                        x: lx - 64.0,
-                        y: ly - 16.0,
-                        width: 128.0,
-                        height: 32.0,
-                        // Isolate HTML layer — reduces WebView2 transform ghosting.
-                        style: "overflow: visible;",
-                        div {
-                            class: "flex h-full items-center justify-center gap-1",
-                            style: "pointer-events: auto; transform: translateZ(0);",
-                            oncontextmenu: move |e| {
-                                if read_only { return; }
-                                e.prevent_default();
-                                e.stop_propagation();
-                                let c = e.client_coordinates();
+                    EdgeSvgButton {
+                        cx: add_x,
+                        cy: ly,
+                        title: "Add node",
+                        icon: rsx! {
+                            path {
+                                d: "M5 12h14M12 5v14",
+                                fill: "none",
+                                stroke: "currentColor",
+                                stroke_width: "2",
+                                stroke_linecap: "round",
+                            }
+                        },
+                        onclick: {
+                            let on_request_add = on_request_add.clone();
+                            let source = source.clone();
+                            let source_handle = source_handle.clone();
+                            move |_| {
+                                if let Some(cb) = &on_request_add {
+                                    cb.call(PendingAddRequest {
+                                        connect_from: Some(source.clone()),
+                                        source_handle: source_handle.clone(),
+                                        triggers_only: false,
+                                    });
+                                }
+                            }
+                        },
+                    }
+                    EdgeSvgButton {
+                        cx: del_x,
+                        cy: ly,
+                        title: "Delete connection",
+                        destructive: true,
+                        icon: rsx! {
+                            g {
+                                path {
+                                    d: "M3 6h18",
+                                    fill: "none",
+                                    stroke: "currentColor",
+                                    stroke_width: "2",
+                                    stroke_linecap: "round",
+                                }
+                                path {
+                                    d: "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6",
+                                    fill: "none",
+                                    stroke: "currentColor",
+                                    stroke_width: "2",
+                                    stroke_linecap: "round",
+                                    stroke_linejoin: "round",
+                                }
+                                path {
+                                    d: "M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2",
+                                    fill: "none",
+                                    stroke: "currentColor",
+                                    stroke_width: "2",
+                                    stroke_linecap: "round",
+                                    stroke_linejoin: "round",
+                                }
+                            }
+                        },
+                        onclick: {
+                            let edge_id = edge_id.clone();
+                            move |_| {
+                                edge_menu.set(None);
                                 node_menu.set(None);
-                                edge_menu.set(Some((edge_id_ctx.clone(), c.x, c.y)));
-                            },
-                            if let Some(lbl) = label.clone() {
-                                {edge_label_chip(&lbl, &style)}
+                                confirm_delete.set(Some((
+                                    "edge".into(),
+                                    edge_id.clone(),
+                                    "this connection".into(),
+                                )));
                             }
-                            button {
-                                r#type: "button",
-                                class: "flex h-5 w-5 items-center justify-center rounded-full border bg-card text-muted-foreground shadow-sm hover:border-[var(--brand)] hover:text-foreground",
-                                title: "Add node",
-                                onclick: {
-                                    let on_request_add = on_request_add.clone();
-                                    let source = source.clone();
-                                    let source_handle = source_handle.clone();
-                                    move |e: Event<MouseData>| {
-                                        e.stop_propagation();
-                                        if let Some(cb) = &on_request_add {
-                                            cb.call(PendingAddRequest {
-                                                connect_from: Some(source.clone()),
-                                                source_handle: source_handle.clone(),
-                                                triggers_only: false,
-                                            });
-                                        }
-                                    }
-                                },
-                                Plus { class: Some("size-3".into()) }
-                            }
-                            button {
-                                r#type: "button",
-                                class: "flex h-5 w-5 items-center justify-center rounded-full border bg-card text-muted-foreground shadow-sm hover:border-destructive hover:bg-destructive/10 hover:text-destructive",
-                                title: "Delete connection",
-                                onclick: {
-                                    let edge_id = edge_id.clone();
-                                    move |e: Event<MouseData>| {
-                                        e.prevent_default();
-                                        e.stop_propagation();
-                                        edge_menu.set(None);
-                                        node_menu.set(None);
-                                        confirm_delete.set(Some((
-                                            "edge".into(),
-                                            edge_id.clone(),
-                                            "this connection".into(),
-                                        )));
-                                    }
-                                },
-                                Trash2 { class: Some("size-3".into()) }
-                            }
-                        }
+                        },
                     }
                 }
             }

@@ -78,4 +78,6 @@ cd sql/data_api
 
 ## Settings / POPIA
 
-`deniedSubstrings` / `allowedKeys` / `principalPaths` / `pilotPrincipals` live on the **nodes** (seeded from `scripts/data-api-settings-seed.json`). Edit them in the UI on `accessFilter` / `popiaScrub` without changing Rust.
+- `accessFilter`: `principalPaths` + MSSQL credential — resolves caller and loads **branches from user access** (EmployeeLookup). No pilot allow-list on the node (canvas cannot override who may call).
+- `popiaScrub`: `deniedSubstrings` / `allowedKeys` on the node (seeded from `scripts/data-api-settings-seed.json`).
+- Optional named pilot gate: API project `dataApi.pilotPrincipals` only (admin). Prefer Flow **User Access** (roles + project mapping); leave pilots empty when access is granted that way.

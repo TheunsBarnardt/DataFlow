@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-app"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "anyhow",
  "botflow-application-services",
@@ -755,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-application-services"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "anyhow",
  "async-reactor-trait",
@@ -792,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-desktop"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "anyhow",
  "arboard",
@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-events"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "botflow-workflow-model",
  "chrono",
@@ -831,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-http-server"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "anyhow",
  "axum",
@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-integrations"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -879,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-node-api"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -894,7 +894,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-nodes-core"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-runtime-core"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "botflow-events",
  "botflow-node-api",
@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-runtime-scheduler"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "anyhow",
  "botflow-events",
@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-security"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -980,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-storage"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "anyhow",
  "botflow-workflow-model",
@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-worker"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "anyhow",
  "botflow-application-services",
@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-workflow-model"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "chrono",
  "serde",
@@ -1031,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-workflow-validation"
-version = "1.0.33"
+version = "1.0.34"
 dependencies = [
  "botflow-node-api",
  "botflow-workflow-model",
@@ -2131,8 +2131,6 @@ dependencies = [
 [[package]]
 name = "dioxus-flow"
 version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed7b58a152578a5b1caf660f2fcc2d0989cfa7fa2f1224a9b4c829b87bc5aba3"
 dependencies = [
  "dioxus",
  "futures-timer",

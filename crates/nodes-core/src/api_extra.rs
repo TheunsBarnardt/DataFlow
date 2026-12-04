@@ -34,6 +34,29 @@ fn meta(ty: &str, name: &str, description: &str) -> NodeMetadata {
     }
 }
 
+/// Strip n8n-style `{ json, pairedItem?, binary? }` envelope so API bodies are plain row objects.
+fn unwrap_item_envelope(item: &Value) -> Value {
+    let Some(obj) = item.as_object() else {
+        return item.clone();
+    };
+    if !obj.contains_key("json") || !obj.get("json").map(|v| v.is_object()).unwrap_or(false) {
+        return item.clone();
+    }
+    let envelope_only = obj.contains_key("pairedItem")
+        || obj.contains_key("binary")
+        || obj
+            .keys()
+            .all(|k| matches!(k.as_str(), "json" | "pairedItem" | "binary"));
+    if !envelope_only {
+        return item.clone();
+    }
+    obj.get("json").cloned().unwrap_or_else(|| item.clone())
+}
+
+fn unwrap_items_for_response(items: &[Value]) -> Vec<Value> {
+    items.iter().map(unwrap_item_envelope).collect()
+}
+
 pub struct WebhookRespondNode;
 #[async_trait]
 impl NodeExecutor for WebhookRespondNode {
@@ -95,11 +118,11 @@ impl NodeExecutor for ApiRespondNode {
             .get("body")
             .cloned()
             .unwrap_or_else(|| match mode {
-                "allEntries" => Value::Array(ctx.input_items.clone()),
+                "allEntries" => Value::Array(unwrap_items_for_response(&ctx.input_items)),
                 _ => ctx
                     .input_items
                     .first()
-                    .cloned()
+                    .map(unwrap_item_envelope)
                     .unwrap_or_else(|| json!({})),
             });
         Ok(NodeResult::single(vec![json!({

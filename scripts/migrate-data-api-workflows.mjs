@@ -65,13 +65,13 @@ function nodeParamsFromStep(step) {
 }
 
 function buildSteps(ep, settings) {
+  // Pilot allow-list stays on API project dataApi.pilotPrincipals only — never on the node.
   const steps = [
     {
       type: "accessFilter",
       name: "Access Filter",
       mode: "principalBranches",
       principalPaths: settings.principalPaths,
-      pilotPrincipals: settings.pilotPrincipals,
       ...(settings.credentialId ? { credentialId: settings.credentialId } : {}),
     },
     {

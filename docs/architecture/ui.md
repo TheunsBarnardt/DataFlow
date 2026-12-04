@@ -6,7 +6,7 @@ Otto1890 Flow desktop is a **native Dioxus 0.7 studio** (shadcn-style tokens, si
 |-------|----------------|
 | Window | Dioxus desktop (`tao`/`wry` under the hood) |
 | UI | **Dioxus** + Tailwind utilities |
-| Canvas | `dioxus-flow` |
+| Canvas | `dioxus-flow` (vendored patch: tile `left`/`top`, no SVG `foreignObject`) |
 | Engine | Rust Axum + MongoDB on loopback |
 
 ## Run

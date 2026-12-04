@@ -58,6 +58,9 @@ pub fn ExpressionField(
     #[props(default)] id: Option<String>,
     #[props(default)] expr_bus: Option<Signal<Option<String>>>,
     #[props(default)] active_field: Option<Signal<Option<String>>>,
+    /// When false, hide the `$json.` / `$vars.` shortcut chips (tight panels).
+    #[props(default = true)]
+    show_suggestions: bool,
 ) -> Element {
     let field_id = id.clone().unwrap_or_else(|| "expr-field".into());
 
@@ -182,7 +185,7 @@ pub fn ExpressionField(
                     "Expression"
                 }
             }
-            if mode() == "expression" {
+            if show_suggestions && mode() == "expression" {
                 div { class: "flex flex-wrap gap-0.5",
                     for s in SUGGESTIONS {
                         {
