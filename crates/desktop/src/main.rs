@@ -246,8 +246,57 @@ mod web_main {
         "http://127.0.0.1:8788".into()
     }
 
-    pub fn run() -> Result<()> {
+    /// `tracing_subscriber` default writer targets stderr; on `wasm32-unknown-unknown`
+    /// that path is unimplemented and panics with `RuntimeError: unreachable`.
+    #[cfg(target_arch = "wasm32")]
+    fn init_tracing() {
+        use std::io::Write;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Debug)]
+        struct ConsoleWriter;
+
+        impl Write for ConsoleWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let text = String::from_utf8_lossy(buf);
+                let trimmed = text.trim_end();
+                if !trimmed.is_empty() {
+                    web_sys::console::log_1(&trimmed.into());
+                }
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> MakeWriter<'a> for ConsoleWriter {
+            type Writer = ConsoleWriter;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                ConsoleWriter
+            }
+        }
+
+        std::panic::set_hook(Box::new(|info| {
+            web_sys::console::error_1(&info.to_string().into());
+        }));
+
+        let _ = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(ConsoleWriter)
+            .try_init();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn init_tracing() {
         let _ = tracing_subscriber::fmt().try_init();
+    }
+
+    pub fn run() -> Result<()> {
+        init_tracing();
         let url = resolve_api_base();
         api::set_base_url(&url);
         tracing::info!(%url, "Otto1890 Flow web studio → engine");

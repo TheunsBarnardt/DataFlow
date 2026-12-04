@@ -27,8 +27,45 @@ pub fn set_base_url(url: impl Into<String>) {
         .unwrap() = url.into();
 }
 
+const AUTH_TOKEN_KEY: &str = "botflow.authToken";
+const REFRESH_TOKEN_KEY: &str = "botflow.refreshToken";
+
+#[cfg(target_arch = "wasm32")]
+fn storage_set(key: &str, value: Option<&str>) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let Ok(Some(storage)) = window.local_storage() else {
+        return;
+    };
+    match value {
+        Some(v) => {
+            let _ = storage.set_item(key, v);
+        }
+        None => {
+            let _ = storage.remove_item(key);
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn storage_get(key: &str) -> Option<String> {
+    let window = web_sys::window()?;
+    let storage = window.local_storage().ok()??;
+    storage.get_item(key).ok()?
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn storage_set(_key: &str, _value: Option<&str>) {}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn storage_get(_key: &str) -> Option<String> {
+    None
+}
+
 #[allow(dead_code)]
 pub fn set_auth_token(token: Option<String>) {
+    storage_set(AUTH_TOKEN_KEY, token.as_deref());
     *AUTH_TOKEN
         .get_or_init(|| RwLock::new(None))
         .write()
@@ -36,13 +73,20 @@ pub fn set_auth_token(token: Option<String>) {
 }
 
 pub fn auth_token() -> Option<String> {
-    AUTH_TOKEN
-        .get()
-        .and_then(|t| t.read().unwrap().clone())
+    if let Some(t) = AUTH_TOKEN.get().and_then(|t| t.read().unwrap().clone()) {
+        return Some(t);
+    }
+    let stored = storage_get(AUTH_TOKEN_KEY)?;
+    *AUTH_TOKEN
+        .get_or_init(|| RwLock::new(None))
+        .write()
+        .unwrap() = Some(stored.clone());
+    Some(stored)
 }
 
 #[allow(dead_code)]
 pub fn set_refresh_token(token: Option<String>) {
+    storage_set(REFRESH_TOKEN_KEY, token.as_deref());
     *REFRESH_TOKEN
         .get_or_init(|| RwLock::new(None))
         .write()
@@ -51,9 +95,15 @@ pub fn set_refresh_token(token: Option<String>) {
 
 #[allow(dead_code)]
 pub fn refresh_token() -> Option<String> {
-    REFRESH_TOKEN
-        .get()
-        .and_then(|t| t.read().unwrap().clone())
+    if let Some(t) = REFRESH_TOKEN.get().and_then(|t| t.read().unwrap().clone()) {
+        return Some(t);
+    }
+    let stored = storage_get(REFRESH_TOKEN_KEY)?;
+    *REFRESH_TOKEN
+        .get_or_init(|| RwLock::new(None))
+        .write()
+        .unwrap() = Some(stored.clone());
+    Some(stored)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -136,7 +186,7 @@ fn url(path: &str) -> String {
 
 async fn send(method: reqwest::Method, path: &str, body: Option<Value>) -> Result<Value, String> {
     let mut req = client(path).request(method, url(path));
-    if let Some(Some(token)) = AUTH_TOKEN.get().map(|t| t.read().unwrap().clone()) {
+    if let Some(token) = auth_token() {
         req = req.bearer_auth(token);
     }
     req = req.header("content-type", "application/json");
@@ -235,7 +285,7 @@ pub async fn get_bytes(path: &str) -> Result<(Vec<u8>, Option<String>), String> 
     let path = path.to_string();
     on_engine_runtime(async move {
         let mut req = client(&path).request(reqwest::Method::GET, url(&path));
-        if let Some(Some(token)) = AUTH_TOKEN.get().map(|t| t.read().unwrap().clone()) {
+        if let Some(token) = auth_token() {
             req = req.bearer_auth(token);
         }
         let res = req.send().await.map_err(format_reqwest_err)?;

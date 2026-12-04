@@ -57,7 +57,11 @@ Write-Host "Open that URL in Cursor's browser to inspect/fix UI errors."
 
 try {
     Push-Location (Join-Path (Split-Path $PSScriptRoot -Parent) "crates\desktop")
-    dx serve --web --no-default-features --features web -p botflow-desktop --port $webPort --addr 127.0.0.1 --open false
+    # Hot reload's "Your app is being rebuilt" overlay often sticks on Windows and
+    # leaves the studio half-broken (flows won't open). Default to a stable serve.
+    $hotReload = if ($env:BOTFLOW_WEB_HOT_RELOAD -eq '1') { 'true' } else { 'false' }
+    $watch = if ($env:BOTFLOW_WEB_HOT_RELOAD -eq '1') { 'true' } else { 'false' }
+    dx serve --web --no-default-features --features web -p botflow-desktop --port $webPort --addr 127.0.0.1 --open false --hot-reload $hotReload --watch $watch
 } finally {
     Pop-Location
     if ($engine -and -not $env:BOTFLOW_WEB_KEEP_ENGINE) {

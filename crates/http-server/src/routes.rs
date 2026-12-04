@@ -1662,7 +1662,11 @@ async fn list_workflows(State(state): State<HttpState>, user: AuthUser) -> Respo
         return r;
     }
     match state.app.list_workflows().await {
-        Ok(list) => Json(json!({ "workflows": list })).into_response(),
+        // Omit nodes/edges — list UIs only need metadata; open loads GET /api/workflows/{id}.
+        Ok(list) => Json(json!({
+            "workflows": list.iter().map(workflow_list_summary).collect::<Vec<_>>(),
+        }))
+        .into_response(),
         Err(e) => error_response(e),
     }
 }
@@ -3404,6 +3408,56 @@ async fn list_api_projects(State(state): State<HttpState>, user: AuthUser) -> Re
     }
 }
 
+fn lean_api_endpoint(mut ep: serde_json::Value) -> serde_json::Value {
+    // Studio endpoint tables only need routing metadata — drop OpenAPI schemas so
+    // large projects (200+ routes) don't crash the WASM UI.
+    if let Some(obj) = ep.as_object_mut() {
+        for key in [
+            "responseSchema",
+            "requestBodySchema",
+            "requestQuerySchema",
+            "requestHeaderSchema",
+            "requestPathSchema",
+            "parametersSchema",
+        ] {
+            obj.remove(key);
+        }
+    }
+    ep
+}
+
+fn workflow_list_summary(w: &botflow_workflow_model::WorkflowDoc) -> serde_json::Value {
+    // Match WorkflowDoc skip_serializing_if so list UIs that check
+    // `apiProjectId` / `kind` with `.is_some()` keep working (null ≠ missing).
+    let mut obj = serde_json::Map::new();
+    if let Some(id) = &w.id {
+        obj.insert("_id".into(), json!(id));
+        obj.insert("id".into(), json!(id));
+    }
+    obj.insert("name".into(), json!(w.name));
+    obj.insert("enabled".into(), json!(w.enabled));
+    obj.insert("version".into(), json!(w.version));
+    if let Some(kind) = &w.kind {
+        obj.insert("kind".into(), json!(kind));
+    }
+    if let Some(folder_id) = &w.folder_id {
+        obj.insert("folderId".into(), json!(folder_id));
+    }
+    if let Some(api_project_id) = &w.api_project_id {
+        obj.insert("apiProjectId".into(), json!(api_project_id));
+    }
+    if let Some(updated_at) = &w.updated_at {
+        obj.insert("updatedAt".into(), json!(updated_at));
+    }
+    if let Some(created_at) = &w.created_at {
+        obj.insert("createdAt".into(), json!(created_at));
+    }
+    if let Some(tags) = &w.tags {
+        obj.insert("tags".into(), json!(tags));
+    }
+    serde_json::Value::Object(obj)
+}
+
 async fn get_api_project(
     State(state): State<HttpState>,
     user: AuthUser,
@@ -3416,12 +3470,13 @@ async fn get_api_project(
         Ok(Some(project)) => {
             let endpoints =
                 match botflow_storage::list_api_endpoints_for_project(&state.app.db, &id).await {
-                    Ok(v) => v,
+                    Ok(v) => v.into_iter().map(lean_api_endpoint).collect::<Vec<_>>(),
                     Err(e) => return error_response(e),
                 };
+            // Summaries only — full workflow docs belong on GET /api/workflows/{id}.
             let workflows =
                 match botflow_storage::list_api_endpoint_workflows(&state.app.db, &id).await {
-                    Ok(v) => v,
+                    Ok(v) => v.iter().map(workflow_list_summary).collect::<Vec<_>>(),
                     Err(e) => return error_response(e),
                 };
             Json(json!({

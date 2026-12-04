@@ -13,6 +13,10 @@ watch_path = ["src", "assets"]
 style = []
 script = []
 
+[web.resource.dev]
+style = []
+script = []
+
 [bundle]
 identifier = "com.botflow.app"
 publisher = "Otto1890 Flow"

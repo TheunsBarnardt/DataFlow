@@ -48,7 +48,9 @@ pub fn LoginPage(
                 }
                 form {
                     class: "flex flex-col gap-4",
-                    onsubmit: move |_| {
+                    onsubmit: move |evt| {
+                        // Dioxus 0.7: web allows native form navigation unless prevented.
+                        evt.prevent_default();
                         busy.set(true);
                         let em = email().trim().to_string();
                         let pw = password();

@@ -159,7 +159,13 @@ pub fn ApiProjectsPanel(
             detail_loading.set(true);
             let clear_selected = on_selected_project_id_change;
             spawn(async move {
-                match crate::api::get_json(&format!("/api/api-projects/{id}")).await {
+                let result = crate::platform_sleep::with_timeout_result(
+                    std::time::Duration::from_secs(30),
+                    "Timed out loading API project — is the engine running on :8788?".into(),
+                    crate::api::get_json(&format!("/api/api-projects/{id}")),
+                )
+                .await;
+                match result {
                     Ok(v) => {
                         detail.set(Some(v));
                         err.set(None);

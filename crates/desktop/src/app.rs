@@ -14,7 +14,9 @@ use crate::components::panels::{
 };
 use crate::components::settings::{SettingsPageId, SettingsPanel, SettingsSidebar};
 use crate::components::icons::{CircleAlert, CircleCheck};
-use crate::components::ui::{Alert, AlertDescription, AlertTitle, AlertVariant, PageLoader};
+use crate::components::ui::{
+    Alert, AlertDescription, AlertTitle, AlertVariant, Button, PageLoader,
+};
 use crate::theme::Theme;
 
 fn toast_variant(msg: &str) -> AlertVariant {
@@ -186,6 +188,7 @@ pub fn App() -> Element {
     let mut api_project_id = use_signal(|| None::<String>);
     let mut workflow_name = use_signal(|| "Workflow".to_string());
     let mut workflow_doc = use_signal(|| None::<serde_json::Value>);
+    let mut workflow_load_error = use_signal(|| None::<String>);
     let mut doc_nodes = use_signal(Vec::<serde_json::Value>::new);
     let mut doc_edges = use_signal(Vec::<serde_json::Value>::new);
     let mut flow_nodes = use_signal(Vec::<Node<StudioNodeData>>::new);
@@ -255,6 +258,7 @@ pub fn App() -> Element {
         // leave editor_open false until after reload_workflow, otherwise a
         // closed→reopen of the same id looks soft and keeps stale run overlays.
         let soft = editor_open() && loaded_id.as_deref() == Some(id.as_str());
+        workflow_load_error.set(None);
         if !soft {
             // Show the canvas when opening a workflow (e.g. API method row) —
             // do not auto-open the first node's editor or the add-node picker.
@@ -271,7 +275,13 @@ pub fn App() -> Element {
             workflow_name.set("Loading…".into());
         }
         spawn(async move {
-            match crate::api::get_json(&format!("/api/workflows/{id}")).await {
+            let result = crate::platform_sleep::with_timeout_result(
+                std::time::Duration::from_secs(20),
+                "Timed out loading workflow — is the engine running on :8788?".into(),
+                crate::api::get_json(&format!("/api/workflows/{id}")),
+            )
+            .await;
+            match result {
                 Ok(v) => {
                     let wf = v.get("workflow").cloned().unwrap_or(v);
                     let name = wf
@@ -295,9 +305,16 @@ pub fn App() -> Element {
                     doc_edges.set(edges);
                     flow_nodes.set(fnodes);
                     flow_edges.set(fedges);
+                    workflow_load_error.set(None);
                     workflow_doc.set(Some(wf));
                 }
                 Err(e) => {
+                    // Hard open cleared workflow_doc — surface the error instead of
+                    // spinning forever on "Loading workflow…".
+                    if !soft {
+                        workflow_load_error.set(Some(e.clone()));
+                        workflow_name.set("Workflow".into());
+                    }
                     toast.set(Some(e));
                 }
             }
@@ -455,6 +472,7 @@ pub fn App() -> Element {
                     },
                     on_logout: move |_| {
                         crate::api::set_auth_token(None);
+                        crate::api::set_refresh_token(None);
                         session.set(None);
                         section.set(NavSection::Dashboard);
                         // Drop canvas + run overlays so the next login never
@@ -464,6 +482,7 @@ pub fn App() -> Element {
                         selected_id.set(None);
                         api_project_id.set(None);
                         workflow_doc.set(None);
+                        workflow_load_error.set(None);
                         workflow_name.set("Workflow".into());
                         flow_nodes.set(vec![]);
                         flow_edges.set(vec![]);
@@ -482,7 +501,21 @@ pub fn App() -> Element {
                 if show_editor {
                     // Only unmount when there is no doc yet. Soft reload (agent send /
                     // canvas update) keeps workflow_doc so Agent stays mounted.
-                    if workflow_doc().is_none() {
+                    if let Some(message) = workflow_load_error() {
+                        div { class: "flex h-full flex-col items-center justify-center gap-4 p-8 text-center",
+                            p { class: "max-w-md text-sm text-destructive", "{message}" }
+                            Button {
+                                class: Some("min-w-28".into()),
+                                onclick: move |_| {
+                                    workflow_load_error.set(None);
+                                    editor_open.set(false);
+                                    selected_id.set(None);
+                                    workflow_doc.set(None);
+                                },
+                                "Back"
+                            }
+                        }
+                    } else if workflow_doc().is_none() {
                         PageLoader { label: "Loading workflow…" }
                     } else if let Some(id) = selected_id() {
                         WorkflowEditor {

@@ -67,7 +67,13 @@ pub fn WorkflowList(
 
     let reload = move || {
         spawn(async move {
-            if let Ok(v) = crate::api::get_json("/api/workflows").await {
+            let wf = crate::platform_sleep::with_timeout_result(
+                std::time::Duration::from_secs(20),
+                "Timed out loading workflows — is the engine running on :8788?".into(),
+                crate::api::get_json("/api/workflows"),
+            )
+            .await;
+            if let Ok(v) = wf {
                 workflows.set(
                     v.get("workflows")
                         .and_then(|w| w.as_array())
@@ -75,7 +81,13 @@ pub fn WorkflowList(
                         .unwrap_or_default(),
                 );
             }
-            if let Ok(v) = crate::api::get_json("/api/folders").await {
+            let fd = crate::platform_sleep::with_timeout_result(
+                std::time::Duration::from_secs(20),
+                "Timed out loading folders — is the engine running on :8788?".into(),
+                crate::api::get_json("/api/folders"),
+            )
+            .await;
+            if let Ok(v) = fd {
                 let list = v
                     .get("folders")
                     .and_then(|w| w.as_array())
@@ -96,8 +108,18 @@ pub fn WorkflowList(
         let _ = refresh_key;
         loading.set(true);
         spawn(async move {
-            let wf = crate::api::get_json("/api/workflows").await;
-            let fd = crate::api::get_json("/api/folders").await;
+            let wf = crate::platform_sleep::with_timeout_result(
+                std::time::Duration::from_secs(20),
+                "Timed out loading workflows — is the engine running on :8788?".into(),
+                crate::api::get_json("/api/workflows"),
+            )
+            .await;
+            let fd = crate::platform_sleep::with_timeout_result(
+                std::time::Duration::from_secs(20),
+                "Timed out loading folders — is the engine running on :8788?".into(),
+                crate::api::get_json("/api/folders"),
+            )
+            .await;
             match wf {
                 Ok(v) => {
                     workflows.set(
@@ -141,8 +163,18 @@ pub fn WorkflowList(
     let filtered: Vec<serde_json::Value> = workflows()
         .into_iter()
         .filter(|w| {
-            let kind = w.get("kind").map(json_string).unwrap_or_default();
-            let is_api = kind == "apiEndpoint" || w.get("apiProjectId").is_some();
+            let kind = w
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            // Null/empty apiProjectId must not count — JSON null is still `.is_some()`.
+            let api_project = w
+                .get("apiProjectId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .is_some();
+            let is_api = kind == "apiEndpoint" || api_project;
             if exclude_api && is_api {
                 return false;
             }
