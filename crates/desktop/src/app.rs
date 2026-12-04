@@ -202,6 +202,10 @@ pub fn App() -> Element {
     let mut open_nodes_tick = use_signal(|| 0u32);
     let mut node_output_samples = use_signal(std::collections::HashMap::<String, serde_json::Value>::new);
 
+    // Web builds talk to a remote engine; always show login (env is unavailable in WASM).
+    #[cfg(feature = "web")]
+    let auth_disabled = false;
+    #[cfg(feature = "desktop")]
     let auth_disabled = std::env::var("BOTFLOW_AUTH_DISABLED")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
@@ -318,7 +322,7 @@ pub fn App() -> Element {
     use_effect(move || {
         let Some(msg) = toast() else { return };
         spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            crate::platform_sleep::sleep(std::time::Duration::from_secs(4)).await;
             if toast.peek().as_ref() == Some(&msg) {
                 toast.set(None);
             }
@@ -613,7 +617,7 @@ pub fn App() -> Element {
                                                 // Parallel sub-workflows often exceed 20s; keep
                                                 // polling so Execute nodes get ✓ / ✗ overlays.
                                                 for _ in 0..900 {
-                                                    tokio::time::sleep(
+                                                    crate::platform_sleep::sleep(
                                                         std::time::Duration::from_millis(500),
                                                     )
                                                     .await;

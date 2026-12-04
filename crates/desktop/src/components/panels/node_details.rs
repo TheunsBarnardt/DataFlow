@@ -614,7 +614,7 @@ pub fn NodeDetailsPanel(
                 "completed" | "failed" | "succeeded" | "cancelled" | "canceled"
             );
             if !got && terminal {
-                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                crate::platform_sleep::sleep(std::time::Duration::from_millis(600)).await;
                 if let Ok(v) = crate::api::get_json(&path).await {
                     if let Some(step) = v.get("step") {
                         got = apply(step);

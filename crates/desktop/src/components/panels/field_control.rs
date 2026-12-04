@@ -27,7 +27,8 @@ fn value_as_string(value: &Value) -> String {
     }
 }
 
-/// Native OS file/folder picker for local disk path parameters.
+/// Native OS file/folder picker for local disk path parameters (desktop only).
+#[cfg(feature = "desktop")]
 fn pick_disk_path(browse: &str) -> Option<String> {
     let dialog = rfd::FileDialog::new();
     let path = match browse {
@@ -36,6 +37,12 @@ fn pick_disk_path(browse: &str) -> Option<String> {
         _ => dialog.set_title("Select file").pick_file(),
     };
     path.map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Browsers cannot pick arbitrary disk paths; leave the text field editable.
+#[cfg(feature = "web")]
+fn pick_disk_path(_browse: &str) -> Option<String> {
+    None
 }
 
 #[component]

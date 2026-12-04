@@ -1,4 +1,4 @@
-use botflow_security::credentials::{is_valid_email, PasswordChecks};
+use crate::credentials_rules::{is_valid_email, PasswordChecks};
 use dioxus::prelude::*;
 
 use crate::components::icons::{CircleCheck, CircleX};

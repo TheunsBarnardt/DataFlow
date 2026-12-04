@@ -47,11 +47,14 @@ pub fn SelectOption(
     #[props(default)] disabled: bool,
     children: Element,
 ) -> Element {
+    // Never emit selected=false: in the desktop WebView `selected` is volatile and
+    // rewriting false on every option clears a value-controlled <select>, snaps to
+    // the first option, and fires a blank onchange.
     rsx! {
         option {
             value: "{value}",
-            selected,
-            disabled,
+            selected: if selected { Some(true) } else { None },
+            disabled: if disabled { Some(true) } else { None },
             {children}
         }
     }

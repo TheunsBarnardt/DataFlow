@@ -2,31 +2,53 @@
 name = "botflow-desktop"
 version.workspace = true
 edition.workspace = true
-description = "Otto1890 Flow desktop — Rust engine + Dioxus studio (Rust/UI / shadcn-style)"
+description = "Otto1890 Flow studio — Dioxus desktop + web (shadcn-style)"
 default-run = "botflow"
 
 [[bin]]
 name = "botflow"
 path = "src/main.rs"
 
+[features]
+default = ["desktop"]
+desktop = ["dioxus/desktop", "dep:botflow-app", "dep:arboard", "dep:rfd"]
+web = ["dioxus/web"]
+
 [dependencies]
 anyhow = { workspace = true }
-arboard = "3"
 base64 = { workspace = true }
-botflow-app = { workspace = true }
-botflow-application-services = { workspace = true }
-botflow-node-api = { workspace = true }
-botflow-security = { workspace = true }
-botflow-workflow-model = { workspace = true }
 chrono = { workspace = true }
-dioxus = { version = "0.7", features = ["desktop"] }
+dioxus = { version = "0.7", default-features = false, features = ["launch"] }
 dioxus-flow = "0.1.3"
-reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 tw_merge = "0.1.22"
 uuid = { workspace = true }
-rfd = "0.17"
+
+# Desktop-only: embeds the engine and native OS helpers.
+botflow-app = { workspace = true, optional = true }
+arboard = { version = "3", optional = true }
+rfd = { version = "0.17", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { workspace = true }
+tokio = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+getrandom = { version = "0.2", features = ["js"] }
+uuid = { version = "1", features = ["v4", "serde", "js"] }
+chrono = { version = "0.4", default-features = false, features = ["serde", "clock", "wasmbind"] }
+gloo-timers = { version = "0.3", features = ["futures"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Document",
+    "Element",
+    "Storage",
+    "Location",
+] }

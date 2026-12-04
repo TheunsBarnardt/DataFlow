@@ -129,7 +129,7 @@ pub fn WebhookListenPanel(
         }
         spawn(async move {
             loop {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                crate::platform_sleep::sleep(std::time::Duration::from_millis(500)).await;
                 if !listening() {
                     break;
                 }
@@ -193,7 +193,7 @@ pub fn WebhookListenPanel(
                                 t.call("URL copied".into());
                             }
                             spawn(async move {
-                                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                                crate::platform_sleep::sleep(std::time::Duration::from_millis(1500)).await;
                                 copied.set(false);
                             });
                         }

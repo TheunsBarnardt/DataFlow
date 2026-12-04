@@ -2,6 +2,36 @@
   "version": "0.2.0",
   "configurations": [
     {
+      "name": "Debug Web (botflow)",
+      "type": "node",
+      "request": "launch",
+      "runtimeExecutable": "powershell",
+      "runtimeArgs": [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${workspaceFolder}/scripts/run-web.ps1"
+      ],
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal",
+      "internalConsoleOptions": "neverOpen",
+      "env": {
+        "CARGO_HTTP_CHECK_REVOKE": "false",
+        "HOST": "127.0.0.1",
+        "PORT": "8788",
+        "BOTFLOW_WEB_PORT": "8080",
+        "BOTFLOW_AUTH_DISABLED": "0",
+        "BOTFLOW_ADMIN_USER": "admin",
+        "BOTFLOW_ADMIN_PASSWORD": "admin",
+        "BOTFLOW_DEV_DEFAULTS": "1",
+        "CREDENTIALS_KEY": "local-dev-credentials-key-botflow",
+        "HTTP_ALLOW_PRIVATE": "true",
+        "MONGODB_URI": "mongodb://127.0.0.1:27017/botflow",
+        "RUST_LOG": "info,botflow=debug,botflow_desktop=debug"
+      }
+    },
+    {
       "type": "lldb",
       "request": "launch",
       "name": "Debug Desktop (botflow)",
@@ -335,11 +365,9 @@
     {
       "name": "Debug All",
       "configurations": [
-        "Debug Desktop (botflow)",
-        "Debug Server (port 8789)",
+        "Debug Web (botflow)",
         "Debug Worker (botflow-worker)"
       ],
-      "preLaunchTask": "build: debug bins",
       "stopAll": true
     },
     {

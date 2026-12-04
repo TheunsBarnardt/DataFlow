@@ -327,7 +327,7 @@ pub fn CodeEditor(
                                     if matches!(api, Ok(Value::Bool(true))) {
                                         break;
                                     }
-                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                    crate::platform_sleep::sleep(std::time::Duration::from_millis(50)).await;
                                 }
 
                                 // Sync create; keep channel open for change events via dioxus.send.

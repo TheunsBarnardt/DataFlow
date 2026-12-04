@@ -117,7 +117,8 @@ impl BootConfig {
             cors_origins: std::env::var("CORS_ORIGINS").unwrap_or_else(|_| {
                 // Include Dioxus desktop webview origins so Monaco workers can importScripts
                 // from /vendor/monaco (engine HTTP) without CORS failures.
-                "http://127.0.0.1:8788,http://localhost:8788,http://dioxus.index.html,https://dioxus.index.html,dioxus://index.html,http://dioxus.localhost,https://dioxus.localhost,tauri://localhost,http://tauri.localhost,https://tauri.localhost".into()
+                // Desktop webview origins + Dioxus `dx serve --web` (8080) for Cursor browser debug.
+                "http://127.0.0.1:8788,http://localhost:8788,http://127.0.0.1:8080,http://localhost:8080,http://127.0.0.1:8081,http://localhost:8081,http://dioxus.index.html,https://dioxus.index.html,dioxus://index.html,http://dioxus.localhost,https://dioxus.localhost,tauri://localhost,http://tauri.localhost,https://tauri.localhost".into()
             }),
             jwt_secret: resolve_jwt_secret()?,
             auth_disabled: std::env::var("BOTFLOW_AUTH_DISABLED")

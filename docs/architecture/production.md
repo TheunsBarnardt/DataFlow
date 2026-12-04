@@ -81,5 +81,6 @@ $env:PORT="8788"
 | Binary | Start | Notes |
 |--------|-------|-------|
 | Desktop | `dx serve --desktop` (dev) / `cargo run -p botflow-desktop` | Native app + loopback engine |
+| Web | `.\scripts\run-web.ps1` / `dx serve --web --no-default-features --features web -p botflow-desktop` | WASM studio + separate `botflow-server` (Cursor browser debug) |
 | Headless | `cargo run -p botflow-app` | API (default 8788); schedule uses RabbitMQ when `RABBITMQ_URL` set |
 | Worker | `cargo run -p botflow-worker` | Consumes `botflow.jobs`; requires `RABBITMQ_URL` |

@@ -8,8 +8,9 @@ Otto1890 Flow needs a self-hostable automation engine. Operators run the API/run
 
 ## Decision
 - Ship `botflow-server` as a headless Axum process (API + SSE + engine).
-- Ship a **Dioxus** desktop studio (`botflow-desktop`) as the primary UI.
+- Ship a **Dioxus** studio (`botflow-desktop`) as the primary UI, with **desktop** (default) and **web** (`--features web`) targets sharing the same RSX UI.
+- Desktop embeds a loopback engine; web talks to a separate `botflow-server` (used for Cursor browser debugging).
 - This branch contains the Rust workspace only.
 
 ## Consequences
-CORS and auth must support a remote UI origin when the desktop talks to a remote engine. Production does not require the server to serve a web SPA.
+CORS and auth must support remote UI origins (desktop webview + `dx serve --web` on :8080). Production can still ship desktop-only; the web target is first-class for local debug and optional hosted studio.

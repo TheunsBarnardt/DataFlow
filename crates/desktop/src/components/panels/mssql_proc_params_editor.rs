@@ -798,8 +798,8 @@ pub fn MssqlProcParamsEditor(
                             if loading_procs() || loading_sig() { "Loading…" } else { "Refresh" }
                         }
                     }
-                    // Controlled by `value` only — do not set option `selected` (WebView
-                    // change events thrash and were wiping the parameter table).
+                    // Raw <option> only — never write option.selected (volatile in WebView).
+                    // Controlled by select.value; blank onchange must not clear procedure.
                     Select {
                         id: Some(format!("{id_prefix}-procedure")),
                         class: Some("bf-select h-8 w-full text-xs".into()),
@@ -810,41 +810,49 @@ pub fn MssqlProcParamsEditor(
                             let current = procedure.clone();
                             let mut loaded_proc = loaded_proc;
                             let mut tracked_proc = tracked_proc;
-                            let mut sig_rows = sig_rows;
                             let mut sig_error = sig_error;
                             let mut sig_status = sig_status;
                             let mut sig_reload = sig_reload;
+                            let mut loading_sig = loading_sig;
                             move |e: FormEvent| {
                                 let next = e.value();
-                                // Ignore no-op / spurious change events from option list updates.
-                                if next == current {
+                                // Ignore blank / no-op events from option-list re-renders.
+                                // A blank event must never clear a real procedure selection.
+                                if next.trim().is_empty() || next == current {
                                     return;
                                 }
                                 loaded_proc.set(String::new());
                                 tracked_proc.set(next.clone());
-                                sig_rows.set(Vec::new());
+                                // Keep existing rows visible until the new signature arrives
+                                // so thrash cannot leave an empty table.
+                                loading_sig.set(true);
                                 sig_error.set(None);
-                                sig_status.set(None);
+                                sig_status.set(Some("Loading procedure parameters…".into()));
                                 let next_reload = sig_reload().saturating_add(1);
                                 sig_reload.set(next_reload);
                                 clear_procedure_params(on_patches, next);
                             }
                         },
-                        SelectOption {
-                            value: String::new(),
+                        option {
+                            key: "proc-placeholder-{id_prefix}",
+                            value: "",
                             "Select procedure…"
                         }
-                        if !procedure.is_empty()
-                            && !filtered_procs.iter().any(|p| p == &procedure)
-                        {
-                            SelectOption {
-                                value: procedure.clone(),
+                        // Keep the current procedure mounted with a stable key so filter
+                        // diffs cannot remove it and fall through to the placeholder.
+                        if !procedure.is_empty() {
+                            option {
+                                key: "proc-current-{procedure}",
+                                value: "{procedure}",
                                 "{procedure}"
                             }
                         }
-                        for p in filtered_procs.iter() {
-                            SelectOption {
-                                value: p.clone(),
+                        for p in filtered_procs.iter().filter(|p| {
+                            procedure.is_empty() || *p != &procedure
+                        }) {
+                            option {
+                                key: "{p}",
+                                value: "{p}",
                                 "{p}"
                             }
                         }
@@ -859,20 +867,20 @@ pub fn MssqlProcParamsEditor(
                                 let current = procedure.clone();
                                 let mut loaded_proc = loaded_proc;
                                 let mut tracked_proc = tracked_proc;
-                                let mut sig_rows = sig_rows;
                                 let mut sig_error = sig_error;
                                 let mut sig_status = sig_status;
                                 let mut sig_reload = sig_reload;
+                                let mut loading_sig = loading_sig;
                                 let typed = typed_filter.clone();
                                 move |_| {
-                                    if typed == current {
+                                    if typed.trim().is_empty() || typed == current {
                                         return;
                                     }
                                     loaded_proc.set(String::new());
                                     tracked_proc.set(typed.clone());
-                                    sig_rows.set(Vec::new());
+                                    loading_sig.set(true);
                                     sig_error.set(None);
-                                    sig_status.set(None);
+                                    sig_status.set(Some("Loading procedure parameters…".into()));
                                     let next_reload = sig_reload().saturating_add(1);
                                     sig_reload.set(next_reload);
                                     clear_procedure_params(on_patches, typed.clone());
@@ -1044,7 +1052,6 @@ pub fn MssqlProcParamsEditor(
                                                     for t in type_options.iter() {
                                                         SelectOption {
                                                             value: t.clone(),
-                                                            selected: t.eq_ignore_ascii_case(&base_type),
                                                             "{t}"
                                                         }
                                                     }

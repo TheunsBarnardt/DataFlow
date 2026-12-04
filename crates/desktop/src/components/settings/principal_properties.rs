@@ -38,7 +38,7 @@ fn CopyableValue(label: String, value: String) -> Element {
                         }
                         copied.set(true);
                         spawn(async move {
-                            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                            crate::platform_sleep::sleep(std::time::Duration::from_millis(1500)).await;
                             copied.set(false);
                         });
                     },

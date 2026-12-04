@@ -61,7 +61,7 @@ pub fn ProfilePanel() -> Element {
         let new_pw = new_password();
         let confirm_pw = confirm_password();
 
-        if let Err(msg) = botflow_security::credentials::validate_email(&next_email) {
+        if let Err(msg) = crate::credentials_rules::validate_email(&next_email) {
             err.set(Some(msg.into()));
             ok.set(None);
             return;
@@ -72,7 +72,7 @@ pub fn ProfilePanel() -> Element {
                 ok.set(None);
                 return;
             }
-            if let Err(msg) = botflow_security::credentials::validate_password(&new_pw) {
+            if let Err(msg) = crate::credentials_rules::validate_password(&new_pw) {
                 err.set(Some(msg.into()));
                 ok.set(None);
                 return;
@@ -258,7 +258,7 @@ pub fn ProfilePanel() -> Element {
                                                 jwt_copied.set(true);
                                                 ok.set(Some("JWT copied — paste into Swagger Authorize as Bearer.".into()));
                                                 spawn(async move {
-                                                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                                                    crate::platform_sleep::sleep(std::time::Duration::from_millis(1500)).await;
                                                     jwt_copied.set(false);
                                                 });
                                             }

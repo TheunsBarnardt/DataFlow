@@ -426,12 +426,40 @@ pub fn AuditPanel(
                                             "events": list,
                                         });
                                         let stamp = chrono::Utc::now().format("%Y-%m-%d-%H-%M-%S");
-                                        let path = std::env::temp_dir().join(format!("dataflow-audit-{stamp}.json"));
-                                        let _ = std::fs::write(
-                                            &path,
-                                            serde_json::to_string_pretty(&payload).unwrap_or_default(),
-                                        );
-                                        tracing::info!("Audit export written to {}", path.display());
+                                        let pretty =
+                                            serde_json::to_string_pretty(&payload).unwrap_or_default();
+                                        #[cfg(feature = "desktop")]
+                                        {
+                                            let path = std::env::temp_dir()
+                                                .join(format!("dataflow-audit-{stamp}.json"));
+                                            let _ = std::fs::write(&path, &pretty);
+                                            tracing::info!(
+                                                "Audit export written to {}",
+                                                path.display()
+                                            );
+                                        }
+                                        #[cfg(feature = "web")]
+                                        {
+                                            let filename = format!("dataflow-audit-{stamp}.json");
+                                            let _ = document::eval(&format!(
+                                                concat!(
+                                                    "(function(){{\n",
+                                                    "  var blob = new Blob([{json}], {{type:'application/json'}});\n",
+                                                    "  var a = document.createElement('a');\n",
+                                                    "  a.href = URL.createObjectURL(blob);\n",
+                                                    "  a.download = {name};\n",
+                                                    "  a.click();\n",
+                                                    "  URL.revokeObjectURL(a.href);\n",
+                                                    "  return true;\n",
+                                                    "}})()"
+                                                ),
+                                                json = serde_json::to_string(&pretty)
+                                                    .unwrap_or_else(|_| "\"\"".into()),
+                                                name = serde_json::to_string(&filename)
+                                                    .unwrap_or_else(|_| "\"audit.json\"".into()),
+                                            ))
+                                            .await;
+                                        }
                                     }
                                     Err(e) => err.set(Some(e)),
                                 }

@@ -201,17 +201,17 @@ pub fn UsersPanel() -> Element {
         let status = if enabled() { "active" } else { "disabled" };
         let connect = if connect_grant() { "grant" } else { "deny" };
 
-        if let Err(msg) = botflow_security::credentials::validate_email(&body_email) {
+        if let Err(msg) = crate::credentials_rules::validate_email(&body_email) {
             err.set(Some(msg.into()));
             return;
         }
         if creating {
-            if let Err(msg) = botflow_security::credentials::validate_password(&body_pass) {
+            if let Err(msg) = crate::credentials_rules::validate_password(&body_pass) {
                 err.set(Some(msg.into()));
                 return;
             }
         } else if !body_pass.is_empty() {
-            if let Err(msg) = botflow_security::credentials::validate_password(&body_pass) {
+            if let Err(msg) = crate::credentials_rules::validate_password(&body_pass) {
                 err.set(Some(msg.into()));
                 return;
             }

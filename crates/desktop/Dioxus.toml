@@ -5,6 +5,14 @@ default_platform = "desktop"
 [web.app]
 title = "Otto1890 Flow"
 
+[web.watcher]
+reload_html = true
+watch_path = ["src", "assets"]
+
+[web.resource]
+style = []
+script = []
+
 [bundle]
 identifier = "com.botflow.app"
 publisher = "Otto1890 Flow"

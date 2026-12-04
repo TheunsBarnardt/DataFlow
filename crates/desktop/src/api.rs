@@ -4,7 +4,8 @@ use std::sync::{OnceLock, RwLock};
 static BASE_URL: OnceLock<RwLock<String>> = OnceLock::new();
 static AUTH_TOKEN: OnceLock<RwLock<Option<String>>> = OnceLock::new();
 static REFRESH_TOKEN: OnceLock<RwLock<Option<String>>> = OnceLock::new();
-/// Engine Tokio runtime — UI futures (Dioxus) must hop here for reqwest.
+/// Engine Tokio runtime — UI futures (Dioxus desktop) must hop here for reqwest.
+#[cfg(not(target_arch = "wasm32"))]
 static TOKIO_HANDLE: OnceLock<tokio::runtime::Handle> = OnceLock::new();
 
 fn base() -> String {
@@ -55,10 +56,12 @@ pub fn refresh_token() -> Option<String> {
         .and_then(|t| t.read().unwrap().clone())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn set_runtime_handle(handle: tokio::runtime::Handle) {
     let _ = TOKIO_HANDLE.set(handle);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn client_timeout(path: &str) -> std::time::Duration {
     // Agent chat waits on multi-round LLM + tool calls; 15s is far too short.
     if path.contains("/messages") && path.contains("/threads/") {
@@ -105,10 +108,19 @@ fn format_reqwest_err(err: reqwest::Error) -> String {
 }
 
 fn client(path: &str) -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(client_timeout(path))
-        .build()
-        .expect("http client")
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        // reqwest's WASM client has no `timeout` builder; browser fetch owns timing.
+        reqwest::Client::new()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        reqwest::Client::builder()
+            .timeout(client_timeout(path))
+            .build()
+            .expect("http client")
+    }
 }
 
 fn url(path: &str) -> String {
@@ -152,6 +164,7 @@ async fn send(method: reqwest::Method, path: &str, body: Option<Value>) -> Resul
     serde_json::from_str(&text).map_err(|e| e.to_string())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn on_engine_runtime<F, T>(fut: F) -> Result<T, String>
 where
     F: std::future::Future<Output = Result<T, String>> + Send + 'static,
@@ -164,6 +177,15 @@ where
             .map_err(|e| format!("engine task failed: {e}"))?,
         None => fut.await,
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn on_engine_runtime<F, T>(fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>> + 'static,
+    T: 'static,
+{
+    fut.await
 }
 
 pub async fn get_json(path: &str) -> Result<Value, String> {
