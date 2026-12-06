@@ -394,6 +394,7 @@ pub fn DataFlowApiPanel() -> Element {
                                 PropertiesActions {
                                     busy: busy(),
                                     error: err(),
+                                    on_dismiss_error: move |_| err.set(None),
                                     on_save: save,
                                     on_cancel: move |_| {
                                         editor_open.set(false);

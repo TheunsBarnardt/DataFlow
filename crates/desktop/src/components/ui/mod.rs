@@ -34,6 +34,7 @@ mod switch;
 mod table;
 mod tabs;
 mod textarea;
+mod toast;
 
 pub use alert::{Alert, AlertDescription, AlertTitle, AlertVariant};
 pub use attachment::{
@@ -98,3 +99,4 @@ pub use table::{
 };
 pub use tabs::{Tabs, TabsContent, TabsList, TabsOrientation, TabsTrigger, TabsVariant};
 pub use textarea::Textarea;
+pub use toast::{toast_title, toast_variant, Toast};

@@ -13,42 +13,10 @@ use crate::components::panels::{
     NodesPanel, RunsPanel, VariablesPanel, WorkflowList,
 };
 use crate::components::settings::{SettingsPageId, SettingsPanel, SettingsSidebar};
-use crate::components::icons::{CircleAlert, CircleCheck};
 use crate::components::ui::{
-    Alert, AlertDescription, AlertTitle, AlertVariant, Button, PageLoader,
+    Button, PageLoader, Toast,
 };
 use crate::theme::Theme;
-
-fn toast_variant(msg: &str) -> AlertVariant {
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("fail")
-        || lower.contains("error")
-        || lower.contains("denied")
-        || lower.contains("invalid")
-        || lower.contains("unable")
-        || lower.contains("not found")
-    {
-        AlertVariant::Destructive
-    } else if lower.contains("complet")
-        || lower.contains("saved")
-        || lower.contains("created")
-        || lower.contains("added")
-        || lower.contains("started")
-        || lower.contains("executed")
-    {
-        AlertVariant::Success
-    } else {
-        AlertVariant::Default
-    }
-}
-
-fn toast_title(variant: AlertVariant) -> &'static str {
-    match variant {
-        AlertVariant::Destructive => "Something went wrong",
-        AlertVariant::Success => "Success",
-        AlertVariant::Default => "Notice",
-    }
-}
 
 /// Sanitize params, resolve NDV-equivalent input, POST `/execute-node`, pin output sample.
 fn spawn_execute_node(
@@ -1232,26 +1200,10 @@ pub fn App() -> Element {
             }
 
             if let Some(msg) = toast() {
-                {
-                    let variant = toast_variant(&msg);
-                    let title = toast_title(variant);
-                    rsx! {
-                        div {
-                            class: "fixed bottom-4 right-4 z-[80] w-[min(100vw-2rem,22rem)] shadow-2xl",
-                            onclick: move |_| toast.set(None),
-                            Alert {
-                                variant,
-                                class: Some("bg-card cursor-pointer".into()),
-                                if variant == AlertVariant::Destructive {
-                                    CircleAlert { class: Some("size-4".into()) }
-                                } else if variant == AlertVariant::Success {
-                                    CircleCheck { class: Some("size-4".into()) }
-                                }
-                                AlertTitle { "{title}" }
-                                AlertDescription { "{msg}" }
-                            }
-                        }
-                    }
+                Toast {
+                    message: msg,
+                    z_class: Some("z-[80]".into()),
+                    on_dismiss: move |_| toast.set(None),
                 }
             }
         }

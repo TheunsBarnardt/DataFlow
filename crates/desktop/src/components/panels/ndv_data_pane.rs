@@ -192,6 +192,50 @@ fn to_table_rows(items: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// HTTP status of a Respond-to-API item (`status`, falling back to `statusCode`, default 200).
+fn respond_status(item: &Value) -> Value {
+    item.get("status")
+        .or_else(|| item.get("statusCode"))
+        .cloned()
+        .unwrap_or_else(|| Value::from(200))
+}
+
+/// Respond to API table: one row per entry of `body` (array → many rows, object → one row),
+/// each prefixed with the response `status`.
+fn respond_table_rows(items: &[Value]) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            rows.push(item.clone());
+            continue;
+        };
+        if !obj.contains_key("body") {
+            rows.push(item.clone());
+            continue;
+        }
+        let status = respond_status(item);
+        let body = obj.get("body").cloned().unwrap_or(Value::Null);
+        let entries: Vec<Value> = match body {
+            Value::Array(arr) if arr.is_empty() => vec![Value::Object(Default::default())],
+            Value::Array(arr) => arr,
+            other => vec![other],
+        };
+        for entry in entries {
+            let mut row = match entry {
+                Value::Object(m) => m,
+                other => {
+                    let mut m = serde_json::Map::new();
+                    m.insert("value".into(), other);
+                    m
+                }
+            };
+            row.entry("status".to_string()).or_insert_with(|| status.clone());
+            rows.push(Value::Object(row));
+        }
+    }
+    rows
+}
+
 fn cell_display(v: Option<&Value>) -> String {
     match v {
         None => String::new(),
@@ -273,6 +317,9 @@ pub fn NdvDataPane(
     #[props(default = "No data yet. Execute the node or run the workflow.".to_string())]
     empty_hint: String,
     #[props(default)] expr_prefix: Option<String>,
+    /// Respond to API only: build the Table tab from `body` (plus `status`).
+    #[props(default = false)]
+    table_from_body: bool,
     on_insert_expr: Option<EventHandler<String>>,
 ) -> Element {
     let mut view = use_signal(|| View::Schema);
@@ -296,12 +343,20 @@ pub fn NdvDataPane(
         if let Some(ref data) = active_data {
             let raw_items = as_items(data);
             let items: Vec<Value> = raw_items.iter().map(item_json).collect();
-            let table_rows = to_table_rows(&items);
-            let first = table_rows
-                .first()
-                .or_else(|| items.first())
-                .cloned()
-                .unwrap_or(Value::Null);
+            let table_rows = if table_from_body {
+                respond_table_rows(&items)
+            } else {
+                to_table_rows(&items)
+            };
+            let first = if table_from_body {
+                items.first().cloned().unwrap_or(Value::Null)
+            } else {
+                table_rows
+                    .first()
+                    .or_else(|| items.first())
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            };
             let mut fields = Vec::new();
             if !first.is_null() {
                 flatten_paths(&first, &root, &mut fields, 0);
@@ -318,7 +373,15 @@ pub fn NdvDataPane(
                     }
                 }
             }
-            let columns: Vec<String> = cols.into_iter().take(24).collect();
+            let mut columns: Vec<String> = cols.into_iter().collect();
+            if table_from_body {
+                // Always lead with status.
+                if let Some(pos) = columns.iter().position(|c| c == "status") {
+                    let status = columns.remove(pos);
+                    columns.insert(0, status);
+                }
+            }
+            columns.truncate(24);
             (fields, json_text, rows, columns)
         } else {
             (Vec::new(), String::new(), Vec::new(), Vec::new())
@@ -418,7 +481,11 @@ pub fn NdvDataPane(
                                     TableHead { class: Some("h-8 px-2 py-1".into()), "#" }
                                     for c in columns.iter() {
                                         {
-                                            let expr = format!("={{{{ {root}.{c} }}}}");
+                                            let expr = if table_from_body && c != "status" {
+                                                format!("={{{{ {root}.body[0].{c} }}}}")
+                                            } else {
+                                                format!("={{{{ {root}.{c} }}}}")
+                                            };
                                             let expr_drag = expr.clone();
                                             let expr_click = expr.clone();
                                             rsx! {

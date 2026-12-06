@@ -4,9 +4,9 @@ use dioxus::prelude::*;
 
 use crate::components::icons::Copy;
 use crate::components::ui::{
-    Alert, AlertDescription, AlertVariant, Button, ButtonSize, ButtonVariant, Checkbox, DataTable,
+    AlertVariant, Button, ButtonSize, ButtonVariant, Checkbox, DataTable,
     DataTableBody, DataTableCell, DataTableHead, DataTableHeader, DataTableRow, EmailValidationHint,
-    Input, Label, PasswordRequirementsChecklist, Select, SelectOption, Switch,
+    Input, Label, PasswordRequirementsChecklist, Select, SelectOption, Switch, Toast,
 };
 
 /// Seconds for API client expiry presets (never = empty / omit).
@@ -1094,25 +1094,28 @@ pub fn ApiClientGeneralPage(
 
 /// Shared footer actions for properties dialog.
 ///
-/// Pass `error` so validation / save failures render *inside* the dialog
-/// (alerts behind the z-[200] overlay are invisible).
+/// Pass `error` so validation / save failures show as a toast above the
+/// z-[200] overlay (the app-level toast would render behind it). Pass
+/// `on_dismiss_error` so the parent can clear its error state.
 #[component]
 pub fn PropertiesActions(
     busy: bool,
     on_save: EventHandler<()>,
     on_cancel: EventHandler<()>,
     #[props(default)] error: Option<String>,
+    #[props(default)] on_dismiss_error: Option<EventHandler<()>>,
 ) -> Element {
     rsx! {
         div { class: "shrink-0 border-t bg-background",
             if let Some(message) = error {
-                Alert {
-                    variant: AlertVariant::Destructive,
-                    class: Some("mx-4 mt-3".into()),
-                    AlertDescription {
-                        class: Some("text-destructive".into()),
-                        "{message}"
-                    }
+                Toast {
+                    message,
+                    variant: Some(AlertVariant::Destructive),
+                    on_dismiss: move |_| {
+                        if let Some(cb) = on_dismiss_error {
+                            cb.call(());
+                        }
+                    },
                 }
             }
             div { class: "flex justify-end gap-2 px-4 py-3",

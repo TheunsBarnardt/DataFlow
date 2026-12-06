@@ -1062,6 +1062,7 @@ pub fn NodeDetailsPanel(
                                             title: "Output data".to_string(),
                                             data: effective_output.clone().or(current_output),
                                             empty_hint: output_hint.to_string(),
+                                            table_from_body: ty == "apiRespond",
                                             on_insert_expr: move |expr: String| expr_bus.set(Some(expr)),
                                         }
                                     }

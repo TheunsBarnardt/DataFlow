@@ -667,6 +667,7 @@ fn extract_respond(run_output: Option<&Value>, node_states: &[botflow_workflow_m
     if let Some(obj) = candidate {
         let status = obj
             .get("statusCode")
+            .or_else(|| obj.get("status"))
             .and_then(|v| v.as_u64())
             .unwrap_or(200) as u16;
         let body = obj.get("body").cloned().unwrap_or(Value::Null);

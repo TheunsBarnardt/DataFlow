@@ -125,8 +125,10 @@ impl NodeExecutor for ApiRespondNode {
                     .map(unwrap_item_envelope)
                     .unwrap_or_else(|| json!({})),
             });
+        // Always emit `status` (alongside legacy `statusCode`) and `body`.
         Ok(NodeResult::single(vec![json!({
             "respond": true,
+            "status": status,
             "statusCode": status,
             "body": body,
         })]))
