@@ -1068,6 +1068,7 @@ pub fn MssqlProcParamsEditor(
                                                     },
                                                     for t in type_options.iter() {
                                                         SelectOption {
+                                                            key: "{t}",
                                                             value: t.clone(),
                                                             "{t}"
                                                         }

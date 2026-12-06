@@ -760,17 +760,28 @@ async fn patch_user_handler(
             )
                 .into_response();
         }
-        match botflow_storage::email_taken_by_other(&state.app.db, e, &id).await {
-            Ok(true) => {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(json!({ "error": "Email is already in use" })),
-                )
-                    .into_response();
+        let unchanged = before
+            .as_ref()
+            .and_then(|u| u.get("email").and_then(|v| v.as_str()))
+            .is_some_and(|cur| cur.trim().eq_ignore_ascii_case(e));
+        if !unchanged {
+            let self_id = before
+                .as_ref()
+                .and_then(|u| u.get("id").and_then(|v| v.as_str()))
+                .unwrap_or(&id);
+            match botflow_storage::email_taken_by_other(&state.app.db, e, self_id).await {
+                Ok(true) => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({ "error": "Email is already in use" })),
+                    )
+                        .into_response();
+                }
+                Ok(false) => {}
+                Err(err) => return error_response(err),
             }
-            Ok(false) => set.insert("email", e),
-            Err(err) => return error_response(err),
-        };
+        }
+        set.insert("email", e);
     }
     let new_password = body
         .password

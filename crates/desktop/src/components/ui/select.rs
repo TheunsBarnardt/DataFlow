@@ -50,12 +50,22 @@ pub fn SelectOption(
     // Never emit selected=false: in the desktop WebView `selected` is volatile and
     // rewriting false on every option clears a value-controlled <select>, snaps to
     // the first option, and fires a blank onchange.
-    rsx! {
-        option {
-            value: "{value}",
-            selected: if selected { Some(true) } else { None },
-            disabled: if disabled { Some(true) } else { None },
-            {children}
-        }
+    // Do not bind `selected`/`disabled` as Option attributes: a `None` makes the
+    // interpreter's removeAttribute run `option.selected = false` on every render,
+    // which wipes the user's pick in the parent <select> (e.g. type -> int reverts).
+    // Only emit those attributes in dedicated branches when they are actually true.
+    match (selected, disabled) {
+        (false, false) => rsx! {
+            option { value: "{value}", {children} }
+        },
+        (true, false) => rsx! {
+            option { value: "{value}", selected: true, {children} }
+        },
+        (false, true) => rsx! {
+            option { value: "{value}", disabled: true, {children} }
+        },
+        (true, true) => rsx! {
+            option { value: "{value}", selected: true, disabled: true, {children} }
+        },
     }
 }

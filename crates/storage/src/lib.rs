@@ -1674,10 +1674,16 @@ pub async fn verify_user_password(db: &Db, identity: &str, password: &str) -> Re
 
 /// Returns true when another user already owns this email.
 pub async fn email_taken_by_other(db: &Db, email: &str, exclude_user_id: &str) -> Result<bool> {
-    let filter = doc! {
-        "email": email,
-        "id": { "$ne": exclude_user_id },
+    let email = email.trim();
+    let lowered = email.to_lowercase();
+    let mut filter = doc! {
+        "$or": [ { "email": email }, { "email": &lowered } ],
     };
+    if !exclude_user_id.is_empty() {
+        // Exclude the user being edited by any id form (`id`, `_id` string or ObjectId);
+        // a plain `id: {$ne}` wrongly matched the user itself when it only has `_id`.
+        filter.insert("$nor", vec![user_id_filter(exclude_user_id)]);
+    }
     Ok(users_coll(db).find_one(filter).await?.is_some())
 }
 
