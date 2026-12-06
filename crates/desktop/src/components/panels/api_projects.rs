@@ -132,7 +132,13 @@ pub fn ApiProjectsPanel(
         let _ = refresh_sig();
         list_loading.set(true);
         spawn(async move {
-            match crate::api::get_json("/api/api-projects").await {
+            match crate::platform_sleep::with_timeout_result(
+                std::time::Duration::from_secs(20),
+                "Timed out loading API projects — is the engine running on :8788?".into(),
+                crate::api::get_json("/api/api-projects"),
+            )
+            .await
+            {
                 Ok(v) => {
                     projects.set(
                         v.get("projects")

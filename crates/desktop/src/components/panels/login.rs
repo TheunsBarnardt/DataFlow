@@ -60,7 +60,13 @@ pub fn LoginPage(
                                 "password": pw,
                                 "studio": true,
                             });
-                            match crate::api::post_json("/api/v1/auth/login", body).await {
+                            match crate::platform_sleep::with_timeout_result(
+                                std::time::Duration::from_secs(20),
+                                "Timed out signing in — is the engine running on :8788?".into(),
+                                crate::api::post_json("/api/v1/auth/login", body),
+                            )
+                            .await
+                            {
                                 Ok(res) => {
                                     if let Some(token) = res
                                         .get("accessToken")

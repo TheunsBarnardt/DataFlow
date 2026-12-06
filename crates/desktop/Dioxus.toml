@@ -5,9 +5,11 @@ default_platform = "desktop"
 [web.app]
 title = "Otto1890 Flow"
 
+# Watcher + rebuild toast regularly sticks on Windows and blocks the whole
+# studio ("Your app is being rebuilt"). Prefer explicit `dx serve` rebuilds.
 [web.watcher]
-reload_html = true
-watch_path = ["src", "assets"]
+reload_html = false
+watch_path = []
 
 [web.resource]
 style = []
@@ -15,7 +17,8 @@ script = []
 
 [web.resource.dev]
 style = []
-script = []
+# Clear any stuck dioxus rebuild overlay left in the page / localStorage.
+script = ["/strip-dx-rebuild-toast.js"]
 
 [bundle]
 identifier = "com.botflow.app"

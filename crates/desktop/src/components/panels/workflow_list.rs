@@ -328,12 +328,16 @@ pub fn WorkflowList(
     // Recursive folder renderer via iterative stack to avoid dioxus recursion limits in rsx.
     let mut tree_blocks: Vec<Element> = Vec::new();
     {
+        let mut visited_folders: HashSet<String> = HashSet::new();
         let mut stack: Vec<(Option<String>, usize)> = vec![(None, 0)];
         while let Some((parent, depth)) = stack.pop() {
             let kids = children_of(parent.as_deref());
             // push in reverse so left-to-right order is preserved when popping
             for folder in kids.into_iter().rev() {
                 let fid = folder.id.clone();
+                if !visited_folders.insert(fid.clone()) {
+                    continue;
+                }
                 let fname = folder.name.clone();
                 let is_open = expanded().contains(&fid);
                 let pad = 12 + depth * 16;
@@ -456,15 +460,59 @@ pub fn WorkflowList(
                 }
             }
         }
+        // Folders with a missing/cyclic parentId are never reached from root —
+        // promote them (and their workflows) so Projects isn't empty.
+        let mut orphan_folders: Vec<FolderRow> = folder_rows
+            .iter()
+            .filter(|f| !visited_folders.contains(&f.id))
+            .cloned()
+            .collect();
+        orphan_folders.sort_by(|a, b| {
+            a.sort_order
+                .cmp(&b.sort_order)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        for folder in orphan_folders {
+            let fid = folder.id.clone();
+            visited_folders.insert(fid.clone());
+            let fname = folder.name.clone();
+            let is_open = expanded().contains(&fid);
+            let fid_toggle = fid.clone();
+            tree_blocks.push(rsx! {
+                div {
+                    key: "orphan-folder-{fid}",
+                    class: "flex w-full items-center gap-2 border-b bg-muted/30 px-4 py-2 text-sm",
+                    button {
+                        class: "w-5 shrink-0 text-xs text-muted-foreground",
+                        onclick: move |_| {
+                            expanded.with_mut(|set| {
+                                if !set.remove(&fid_toggle) {
+                                    set.insert(fid_toggle.clone());
+                                }
+                            });
+                        },
+                        if is_open { "▾" } else { "▸" }
+                    }
+                    Folder { class: Some("h-3.5 w-3.5 shrink-0 text-muted-foreground".into()) }
+                    span { class: "min-w-0 flex-1 truncate font-medium", "{fname}" }
+                }
+            });
+            if is_open {
+                let wfs = by_folder.get(&Some(fid.clone())).cloned().unwrap_or_default();
+                for w in wfs {
+                    tree_blocks.push(render_workflow_row(w, 1));
+                }
+            }
+        }
+
         // Root workflows (no folder) + orphans (folderId set but folder missing from API)
-        let known: HashSet<String> = folder_rows.iter().map(|f| f.id.clone()).collect();
         let root_wfs = by_folder.get(&None).cloned().unwrap_or_default();
         for w in root_wfs {
             tree_blocks.push(render_workflow_row(w, 0));
         }
         for (fid, wfs) in by_folder.iter() {
             let Some(fid) = fid else { continue };
-            if known.contains(fid) {
+            if visited_folders.contains(fid) {
                 continue;
             }
             for w in wfs {
@@ -606,14 +654,20 @@ pub fn WorkflowList(
                             for block in tree_blocks.into_iter() {
                                 {block}
                             }
-                            if filtered.is_empty() && folder_rows.is_empty() {
+                            if filtered.is_empty() {
                                 Empty { class: Some("border-0 py-12".into()),
                                     EmptyHeader {
                                         EmptyMedia { variant: EmptyMediaVariant::Icon,
                                             Folder { class: Some("size-5".into()) }
                                         }
                                         EmptyTitle { class: Some("text-sm".into()), "No workflows yet" }
-                                        EmptyDescription { "Create one to open the editor." }
+                                        EmptyDescription {
+                                            if folder_rows.is_empty() {
+                                                "Create one to open the editor."
+                                            } else {
+                                                "No non-API workflows in these folders."
+                                            }
+                                        }
                                     }
                                 }
                             }

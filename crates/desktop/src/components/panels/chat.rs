@@ -336,9 +336,20 @@ fn open_target_from_tool_content(content: &str) -> Option<(OpenTargetKind, Strin
         .and_then(|o| o.get("kind"))
         .map(json_string)
         .or_else(|| {
-            if v.get("workflowId").is_some() && open.is_some() {
+            if v
+                .get("workflowId")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .is_some()
+                && open.is_some()
+            {
                 Some("workflow".into())
-            } else if v.get("apiProjectId").is_some() {
+            } else if v
+                .get("apiProjectId")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .is_some()
+            {
                 Some("apiProject".into())
             } else {
                 None

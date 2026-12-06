@@ -3403,7 +3403,10 @@ async fn list_api_projects(State(state): State<HttpState>, user: AuthUser) -> Re
         return r;
     }
     match botflow_storage::list_api_projects(&state.app.db).await {
-        Ok(projects) => Json(json!({ "projects": projects })).into_response(),
+        Ok(projects) => Json(json!({
+            "projects": projects.into_iter().map(lean_api_project).collect::<Vec<_>>(),
+        }))
+        .into_response(),
         Err(e) => error_response(e),
     }
 }
@@ -3424,6 +3427,15 @@ fn lean_api_endpoint(mut ep: serde_json::Value) -> serde_json::Value {
         }
     }
     ep
+}
+
+fn lean_api_project(mut project: serde_json::Value) -> serde_json::Value {
+    // Shared component schemas are only needed for swagger/codegen — not the
+    // studio project list/detail UI.
+    if let Some(obj) = project.as_object_mut() {
+        obj.remove("schemas");
+    }
+    project
 }
 
 fn workflow_list_summary(w: &botflow_workflow_model::WorkflowDoc) -> serde_json::Value {
@@ -3473,16 +3485,12 @@ async fn get_api_project(
                     Ok(v) => v.into_iter().map(lean_api_endpoint).collect::<Vec<_>>(),
                     Err(e) => return error_response(e),
                 };
-            // Summaries only — full workflow docs belong on GET /api/workflows/{id}.
-            let workflows =
-                match botflow_storage::list_api_endpoint_workflows(&state.app.db, &id).await {
-                    Ok(v) => v.iter().map(workflow_list_summary).collect::<Vec<_>>(),
-                    Err(e) => return error_response(e),
-                };
+            // Studio detail only needs project + endpoint routing rows. Full
+            // endpoint workflows are opened via GET /api/workflows/{id}.
             Json(json!({
-                "project": project,
+                "project": lean_api_project(project),
                 "endpoints": endpoints,
-                "workflows": workflows,
+                "workflows": [],
             }))
             .into_response()
         }

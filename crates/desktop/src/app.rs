@@ -189,6 +189,8 @@ pub fn App() -> Element {
     let mut workflow_name = use_signal(|| "Workflow".to_string());
     let mut workflow_doc = use_signal(|| None::<serde_json::Value>);
     let mut workflow_load_error = use_signal(|| None::<String>);
+    // Ignore stale GET /api/workflows/{id} responses when the user opens another flow.
+    let mut workflow_load_gen = use_signal(|| 0u64);
     let mut doc_nodes = use_signal(Vec::<serde_json::Value>::new);
     let mut doc_edges = use_signal(Vec::<serde_json::Value>::new);
     let mut flow_nodes = use_signal(Vec::<Node<StudioNodeData>>::new);
@@ -220,27 +222,37 @@ pub fn App() -> Element {
                     name: "local".into(),
                     role: "admin".into(),
                 }));
-            } else if let Ok(me) = crate::api::get_json("/api/me").await {
-                // /api/me returns { user: { username, role, ... } }
-                let u = me.get("user").unwrap_or(&me);
-                let name = u
-                    .get("username")
-                    .or_else(|| u.get("name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("user")
-                    .to_string();
-                let role = u
-                    .get("role")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| {
-                        u.get("instanceRoleIds")
-                            .and_then(|v| v.as_array())
-                            .and_then(|a| a.first())
-                            .and_then(|v| v.as_str())
-                    })
-                    .unwrap_or("user")
-                    .to_string();
-                session.set(Some(SessionUser { name, role }));
+            } else {
+                // WASM fetch has no client timeout — a hung /api/me left the
+                // whole studio on PageLoader "Loading…" forever.
+                let me = crate::platform_sleep::with_timeout_result(
+                    std::time::Duration::from_secs(20),
+                    "Timed out checking session — is the engine running on :8788?".into(),
+                    crate::api::get_json("/api/me"),
+                )
+                .await;
+                if let Ok(me) = me {
+                    // /api/me returns { user: { username, role, ... } }
+                    let u = me.get("user").unwrap_or(&me);
+                    let name = u
+                        .get("username")
+                        .or_else(|| u.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("user")
+                        .to_string();
+                    let role = u
+                        .get("role")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| {
+                            u.get("instanceRoleIds")
+                                .and_then(|v| v.as_array())
+                                .and_then(|a| a.first())
+                                .and_then(|v| v.as_str())
+                        })
+                        .unwrap_or("user")
+                        .to_string();
+                    session.set(Some(SessionUser { name, role }));
+                }
             }
             auth_loading.set(false);
         });
@@ -258,6 +270,11 @@ pub fn App() -> Element {
         // leave editor_open false until after reload_workflow, otherwise a
         // closed→reopen of the same id looks soft and keeps stale run overlays.
         let soft = editor_open() && loaded_id.as_deref() == Some(id.as_str());
+        let gen = {
+            let next = workflow_load_gen() + 1;
+            workflow_load_gen.set(next);
+            next
+        };
         workflow_load_error.set(None);
         if !soft {
             // Show the canvas when opening a workflow (e.g. API method row) —
@@ -281,6 +298,9 @@ pub fn App() -> Element {
                 crate::api::get_json(&format!("/api/workflows/{id}")),
             )
             .await;
+            if workflow_load_gen() != gen {
+                return;
+            }
             match result {
                 Ok(v) => {
                     let wf = v.get("workflow").cloned().unwrap_or(v);
@@ -310,8 +330,9 @@ pub fn App() -> Element {
                 }
                 Err(e) => {
                     // Hard open cleared workflow_doc — surface the error instead of
-                    // spinning forever on "Loading workflow…".
-                    if !soft {
+                    // spinning forever on "Loading workflow…". Also surface when a
+                    // soft reload fails after the canvas was cleared by a newer open.
+                    if !soft || workflow_doc().is_none() {
                         workflow_load_error.set(Some(e.clone()));
                         workflow_name.set("Workflow".into());
                     }
@@ -424,7 +445,12 @@ pub fn App() -> Element {
                             api_project_id.set(None);
                             editor_open.set(false);
                             agent_open.set(false);
-                        } else if s != NavSection::Workflows {
+                        } else if s == NavSection::Workflows {
+                            // Leaving an API endpoint canvas must not keep Projects
+                            // stuck on "Loading workflow…".
+                            editor_open.set(false);
+                            agent_open.set(false);
+                        } else {
                             editor_open.set(false);
                             agent_open.set(false);
                         }
@@ -797,16 +823,18 @@ pub fn App() -> Element {
                             on_toast: move |msg: String| toast.set(Some(msg)),
                             on_open_workflow: move |new_id: String| {
                             // Keep Agent open when the chat opens/creates another canvas.
+                            // Hard-open order: reload before editor_open so soft-reload
+                            // detection doesn't keep a stale canvas.
                             selected_id.set(Some(new_id.clone()));
-                            editor_open.set(true);
                             reload_workflow(new_id);
+                            editor_open.set(true);
                             refresh_key.with_mut(|k| *k += 1);
                         },
                             on_open_child_run: move |(wf_id, run_id): (String, String)| {
                                 selected_id.set(Some(wf_id.clone()));
-                                editor_open.set(true);
                                 active_run_id.set(Some(run_id.clone()));
                                 reload_workflow(wf_id);
+                                editor_open.set(true);
                                 refresh_key.with_mut(|k| *k += 1);
                                 spawn(async move {
                                     if let Ok(detail) =

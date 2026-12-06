@@ -301,6 +301,16 @@ mod web_main {
         api::set_base_url(&url);
         tracing::info!(%url, "Otto1890 Flow web studio → engine");
 
+        // Dioxus CLI's "Your app is being rebuilt" toast often sticks on Windows
+        // and blocks every click (flows look "stuck loading"). Strip it on boot.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = js_sys::Function::new_no_args(include_str!(
+                "../assets/strip-dx-rebuild-toast.js"
+            ))
+            .call0(&wasm_bindgen::JsValue::NULL);
+        }
+
         dioxus::LaunchBuilder::web().launch(app::App);
         Ok(())
     }

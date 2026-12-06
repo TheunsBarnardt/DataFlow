@@ -320,7 +320,7 @@ fn normalize_workflow_document(mut doc: Document) -> Document {
         };
         doc.insert("_id", s);
     }
-    for key in ["apiProjectId", "ownerId", "createdBy", "updatedBy"] {
+    for key in ["apiProjectId", "folderId", "ownerId", "createdBy", "updatedBy"] {
         if let Some(Bson::ObjectId(oid)) = doc.get(key).cloned() {
             doc.insert(key, oid.to_hex());
         }
@@ -339,10 +339,24 @@ fn parse_workflow_doc(doc: Document) -> Result<WorkflowDoc> {
 }
 
 pub async fn list_workflows(db: &Db) -> Result<Vec<WorkflowDoc>> {
-    let mut cursor = db.workflows.find(doc! {}).await?;
+    // List UIs only need metadata — exclude graph payloads so one huge workflow
+    // can't OOM the studio or make GET /api/workflows hang.
+    let mut cursor = db
+        .workflows
+        .find(doc! {})
+        .projection(doc! {
+            "nodes": 0,
+            "edges": 0,
+        })
+        .await?;
     let mut out = Vec::new();
     while let Some(doc) = cursor.try_next().await? {
-        out.push(parse_workflow_doc(doc)?);
+        match parse_workflow_doc(doc) {
+            Ok(wf) => out.push(wf),
+            Err(e) => {
+                tracing::warn!(error = %e, "skipping unreadable workflow in list");
+            }
+        }
     }
     Ok(out)
 }
