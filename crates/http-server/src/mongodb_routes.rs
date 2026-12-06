@@ -105,6 +105,26 @@ async fn get_mongodb_settings(State(state): State<HttpState>, user: AuthUser) ->
 #[serde(rename_all = "camelCase")]
 struct PatchMongoBody {
     uri: String,
+    #[serde(default)]
+    allow_invalid_certs: bool,
+}
+
+/// Persist the opt-in as a URI option so it survives restarts.
+fn with_allow_invalid_certs(uri: &str) -> String {
+    if uri
+        .to_ascii_lowercase()
+        .contains("tlsallowinvalidcertificates=")
+    {
+        return uri.to_string();
+    }
+    let after_scheme = uri.split("://").nth(1).unwrap_or(uri);
+    if uri.contains('?') {
+        format!("{uri}&tls=true&tlsAllowInvalidCertificates=true")
+    } else if after_scheme.contains('/') {
+        format!("{uri}?tls=true&tlsAllowInvalidCertificates=true")
+    } else {
+        format!("{uri}/?tls=true&tlsAllowInvalidCertificates=true")
+    }
 }
 
 async fn patch_mongodb_settings(
@@ -124,13 +144,24 @@ async fn patch_mongodb_settings(
             .into_response();
     }
     // Validate before persisting.
-    if let Err(e) = botflow_storage::test_mongo_uri(uri).await {
+    if let Err(e) = botflow_storage::test_mongo_uri(uri, body.allow_invalid_certs).await {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("connection failed: {e}") })),
+            Json(json!({
+                "error": format!(
+                    "connection failed: {}",
+                    botflow_storage::friendly_mongo_error(&e)
+                )
+            })),
         )
             .into_response();
     }
+    let persisted = if body.allow_invalid_certs {
+        with_allow_invalid_certs(uri)
+    } else {
+        uri.to_string()
+    };
+    let uri = persisted.as_str();
     let path = match upsert_server_env_var("MONGODB_URI", uri) {
         Ok(p) => p,
         Err(e) => {
@@ -158,6 +189,8 @@ async fn patch_mongodb_settings(
 #[serde(rename_all = "camelCase")]
 struct TestMongoBody {
     uri: String,
+    #[serde(default)]
+    allow_invalid_certs: bool,
 }
 
 async fn test_mongodb_uri(
@@ -168,11 +201,11 @@ async fn test_mongodb_uri(
     if let Err(r) = require_permission(&state, &user, "settings.manage").await {
         return r;
     }
-    match botflow_storage::test_mongo_uri(&body.uri).await {
+    match botflow_storage::test_mongo_uri(&body.uri, body.allow_invalid_certs).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": e.to_string(), "ok": false })),
+            Json(json!({ "error": botflow_storage::friendly_mongo_error(&e), "ok": false })),
         )
             .into_response(),
     }
@@ -222,6 +255,8 @@ struct RestoreBody {
     /// Optional target MongoDB URI (e.g. production). When omitted, restores into the live DB.
     #[serde(default)]
     target_uri: Option<String>,
+    #[serde(default)]
+    allow_invalid_certs: bool,
 }
 
 fn default_merge() -> String {
@@ -271,10 +306,11 @@ async fn restore_mongodb(
     let opts = RestoreOptions {
         mode,
         target_uri: body.target_uri,
+        allow_invalid_certs: body.allow_invalid_certs,
     };
 
     match botflow_storage::restore_backup(&state.app.db, &archive, opts).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => error_response(e),
+        Err(e) => error_response(botflow_storage::friendly_mongo_error(&e)),
     }
 }

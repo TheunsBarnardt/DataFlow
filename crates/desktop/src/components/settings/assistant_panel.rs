@@ -2,7 +2,7 @@ use dioxus::prelude::*;
 
 use crate::components::ui::{
     Alert, AlertDescription, AlertVariant, Button, ButtonVariant, Card, CardContent, Input, Label,
-    Select, SelectOption,
+    Select, SelectOption, Toast,
 };
 
 #[derive(Clone, PartialEq)]
@@ -288,6 +288,7 @@ pub fn AssistantPanel() -> Element {
     let mut cli_busy = use_signal(|| false);
     let cli_req_id = use_signal(|| 0u64);
     let mut show_cli_token = use_signal(|| false);
+    let mut toast = use_signal(|| None::<(String, AlertVariant)>);
 
     use_effect(move || {
         spawn(async move {
@@ -894,8 +895,12 @@ pub fn AssistantPanel() -> Element {
                                                         .and_then(|m| m.as_str())
                                                         .unwrap_or("Connection OK");
                                                     ok_msg.set(Some(msg.to_string()));
+                                                    toast.set(Some((msg.to_string(), AlertVariant::Success)));
                                                 }
-                                                Err(e) => err.set(Some(e)),
+                                                Err(e) => {
+                                                    toast.set(Some((e.clone(), AlertVariant::Destructive)));
+                                                    err.set(Some(e));
+                                                }
                                             }
                                             testing.set(false);
                                         });
@@ -905,6 +910,14 @@ pub fn AssistantPanel() -> Element {
                             }
                         }
                     }
+                }
+            }
+
+            if let Some((msg, variant)) = toast() {
+                Toast {
+                    message: msg,
+                    variant: Some(variant),
+                    on_dismiss: move |_| toast.set(None),
                 }
             }
         }

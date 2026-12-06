@@ -12,7 +12,7 @@ fn server_url() -> String {
     )
 }
 
-fn cursor_snippet(url: &str) -> String {
+fn cursor_snippet(url: &str, api_key: &str, client_id: &str, client_password: &str) -> String {
     format!(
         r#"{{
   "mcpServers": {{
@@ -20,14 +20,44 @@ fn cursor_snippet(url: &str) -> String {
       "type": "streamable-http",
       "url": "{url}",
       "headers": {{
-        "Authorization": "Bearer bf_YOUR_API_KEY",
-        "X-Client-Id": "bfc_YOUR_CLIENT_ID",
-        "X-Client-Password": "bfp_YOUR_CLIENT_PASSWORD"
+        "Authorization": "Bearer {api_key}",
+        "X-Client-Id": "{client_id}",
+        "X-Client-Password": "{client_password}"
       }}
     }}
   }}
 }}"#
     )
+}
+
+#[derive(Clone, PartialEq)]
+struct McpClient {
+    name: String,
+    client_id: String,
+    api_key: Option<String>,
+    client_password: Option<String>,
+}
+
+fn parse_clients(v: &serde_json::Value) -> Vec<McpClient> {
+    let opt = |c: &serde_json::Value, k: &str| {
+        c.get(k)
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    v.get("clients")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|c| McpClient {
+                    name: opt(c, "name").unwrap_or_default(),
+                    client_id: opt(c, "clientId").unwrap_or_default(),
+                    api_key: opt(c, "apiKey"),
+                    client_password: opt(c, "clientPassword"),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[component]
@@ -37,10 +67,14 @@ pub fn McpPanel() -> Element {
     let mut busy = use_signal(|| false);
     let mut err = use_signal(|| None::<String>);
     let mut ok_msg = use_signal(|| None::<String>);
+    let mut clients = use_signal(Vec::<McpClient>::new);
 
     let reload = move || {
         spawn(async move {
             loading.set(true);
+            if let Ok(v) = crate::api::get_json("/api/settings/mcp/clients").await {
+                clients.set(parse_clients(&v));
+            }
             match crate::api::get_json("/api/settings/mcp").await {
                 Ok(v) => {
                     let root = v.get("settings").cloned().unwrap_or(v);
@@ -62,7 +96,26 @@ pub fn McpPanel() -> Element {
     });
 
     let url = server_url();
-    let snippet = cursor_snippet(&url);
+    let snippet = cursor_snippet(
+        &url,
+        "bf_YOUR_API_KEY",
+        "bfc_YOUR_CLIENT_ID",
+        "bfp_YOUR_CLIENT_PASSWORD",
+    );
+    let client_snippets: Vec<(McpClient, String)> = clients()
+        .into_iter()
+        .map(|c| {
+            let s = cursor_snippet(
+                &url,
+                c.api_key.as_deref().unwrap_or("bf_YOUR_API_KEY"),
+                &c.client_id,
+                c.client_password
+                    .as_deref()
+                    .unwrap_or("bfp_YOUR_CLIENT_PASSWORD"),
+            );
+            (c, s)
+        })
+        .collect();
 
     rsx! {
         div { class: "flex h-full min-h-0 flex-1 flex-col overflow-auto",
@@ -204,33 +257,73 @@ pub fn McpPanel() -> Element {
                                     }
                                 }
 
-                                div { class: "space-y-2",
-                                    Label { class: Some("text-xs".into()), "Cursor mcp.json snippet" }
-                                    div { class: "rounded-md border bg-muted/30 p-3",
-                                        pre { class: "overflow-x-auto whitespace-pre-wrap break-all text-[11px] leading-relaxed text-foreground",
-                                            "{snippet}"
+                                for (client , client_snippet) in client_snippets.iter().cloned() {
+                                    div { class: "space-y-2", key: "{client.client_id}",
+                                        Label { class: Some("text-xs".into()),
+                                            "Cursor mcp.json snippet — {client.name}"
                                         }
-                                        div { class: "mt-2",
-                                            Button {
-                                                variant: ButtonVariant::Secondary,
-                                                size: ButtonSize::Sm,
-                                                onclick: {
-                                                    let snippet = snippet.clone();
-                                                    move |_| {
-                                                        if crate::clipboard::copy_text(&snippet) {
-                                                            ok_msg.set(Some("Cursor mcp.json snippet copied.".into()));
-                                                        } else {
-                                                            err.set(Some("Could not copy to clipboard.".into()));
+                                        div { class: "rounded-md border bg-muted/30 p-3",
+                                            pre { class: "overflow-x-auto whitespace-pre-wrap break-all text-[11px] leading-relaxed text-foreground",
+                                                "{client_snippet}"
+                                            }
+                                            div { class: "mt-2",
+                                                Button {
+                                                    variant: ButtonVariant::Secondary,
+                                                    size: ButtonSize::Sm,
+                                                    onclick: {
+                                                        let client_snippet = client_snippet.clone();
+                                                        move |_| {
+                                                            if crate::clipboard::copy_text(&client_snippet) {
+                                                                ok_msg.set(Some("Cursor mcp.json snippet copied.".into()));
+                                                            } else {
+                                                                err.set(Some("Could not copy to clipboard.".into()));
+                                                            }
                                                         }
-                                                    }
-                                                },
-                                                "Copy Cursor snippet"
+                                                    },
+                                                    "Copy Cursor snippet"
+                                                }
+                                            }
+                                        }
+                                        if client.api_key.is_none() || client.client_password.is_none() {
+                                            p { class: "text-xs text-muted-foreground",
+                                                "This client was created before credentials could be shown here. Client ID is filled in; replace the placeholders with the apiKey / password saved at creation, or create a new API client."
                                             }
                                         }
                                     }
-                                    p { class: "text-xs text-muted-foreground",
-                                        { "Prefer env vars for secrets (e.g. ${env:BOTFLOW_API_KEY}) instead of hardcoding keys in mcp.json." }
+                                }
+
+                                if client_snippets.is_empty() {
+                                    div { class: "space-y-2",
+                                        Label { class: Some("text-xs".into()), "Cursor mcp.json snippet" }
+                                        div { class: "rounded-md border bg-muted/30 p-3",
+                                            pre { class: "overflow-x-auto whitespace-pre-wrap break-all text-[11px] leading-relaxed text-foreground",
+                                                "{snippet}"
+                                            }
+                                            div { class: "mt-2",
+                                                Button {
+                                                    variant: ButtonVariant::Secondary,
+                                                    size: ButtonSize::Sm,
+                                                    onclick: {
+                                                        let snippet = snippet.clone();
+                                                        move |_| {
+                                                            if crate::clipboard::copy_text(&snippet) {
+                                                                ok_msg.set(Some("Cursor mcp.json snippet copied.".into()));
+                                                            } else {
+                                                                err.set(Some("Could not copy to clipboard.".into()));
+                                                            }
+                                                        }
+                                                    },
+                                                    "Copy Cursor snippet"
+                                                }
+                                            }
+                                        }
+                                        p { class: "text-xs text-muted-foreground",
+                                            "No API client has MCP access yet. Create one in Settings → API Integration and enable access type mcp on its Mapping page — it will appear here with its credentials filled in."
+                                        }
                                     }
+                                }
+                                p { class: "text-xs text-muted-foreground",
+                                    { "Prefer env vars for secrets (e.g. ${env:BOTFLOW_API_KEY}) instead of hardcoding keys in mcp.json." }
                                 }
                             }
                         }

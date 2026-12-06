@@ -29,7 +29,7 @@ struct ListThreadsQuery {
 
 async fn list_threads(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Query(q): Query<ListThreadsQuery>,
 ) -> Response {
     let workflow_id = q
@@ -37,7 +37,7 @@ async fn list_threads(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    match state.app.list_threads(workflow_id).await {
+    match state.app.list_threads(workflow_id, &user.sub).await {
         Ok(threads) => {
             let list: Vec<Value> = threads
                 .into_iter()
@@ -88,10 +88,10 @@ async fn create_thread(
 
 async fn get_thread(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
-    match state.app.get_thread(&id).await {
+    match state.app.get_thread_for_owner(&id, &user.sub).await {
         Ok(Some(thread)) => Json(json!({ "thread": thread_json(&thread) })).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
@@ -104,9 +104,20 @@ async fn get_thread(
 
 async fn delete_thread(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
+    match state.app.get_thread_for_owner(&id, &user.sub).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "not found" })),
+            )
+                .into_response()
+        }
+        Err(e) => return error_response(e),
+    }
     match state.app.delete_thread(&id).await {
         Ok(true) => Json(json!({ "ok": true })).into_response(),
         Ok(false) => (
@@ -138,6 +149,17 @@ async fn post_message(
     let content = body.content.trim().to_string();
     if content.is_empty() {
         return error_response("content is required");
+    }
+    match state.app.get_thread_for_owner(&id, &user.sub).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "thread not found" })),
+            )
+                .into_response()
+        }
+        Err(e) => return error_response(e),
     }
     let mode = botflow_application_services::AgentChatMode::parse(body.mode.as_deref());
     let (aid, alabel) = audit_actor(&user);

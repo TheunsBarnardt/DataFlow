@@ -289,7 +289,24 @@ async fn resolve_me_user(state: &HttpState, user: &AuthUser) -> Value {
 }
 
 async fn me(State(state): State<HttpState>, user: AuthUser) -> Response {
-    let u = resolve_me_user(&state, &user).await;
+    let mut u = resolve_me_user(&state, &user).await;
+    // Effective permissions let the Studio hide nav entries the caller can't use.
+    let permissions: Vec<String> = if state.auth_disabled {
+        vec!["*".to_string()]
+    } else {
+        botflow_storage::build_auth_context(&state.app.db, &user.sub, &user.role)
+            .await
+            .ok()
+            .and_then(|auth| {
+                auth.get("permissions").and_then(|v| v.as_array()).map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
+    };
+    u["permissions"] = json!(permissions);
     Json(json!({ "user": u })).into_response()
 }
 
@@ -1077,9 +1094,6 @@ async fn create_api_key_handler(
     {
         Ok(created) => {
             let mut key = created.public.clone();
-            if let Some(obj) = key.as_object_mut() {
-                obj.insert("key".into(), Value::String(created.secret));
-            }
             let kid = created
                 .public
                 .get("id")
@@ -1087,6 +1101,25 @@ async fn create_api_key_handler(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            // Keep an encrypted copy so Settings → MCP can show ready-to-paste credentials.
+            let client_password = created
+                .public
+                .get("clientPassword")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !kid.is_empty() {
+                if let Ok(enc) = state.app.secrets.encrypt_json(&json!({
+                    "apiKey": created.secret,
+                    "clientPassword": client_password,
+                })) {
+                    let _ =
+                        botflow_storage::set_instance_api_key_secret_enc(&state.app.db, &kid, &enc)
+                            .await;
+                }
+            }
+            if let Some(obj) = key.as_object_mut() {
+                obj.insert("key".into(), Value::String(created.secret));
+            }
             let _ = botflow_storage::record_change(
                 &state.app.db,
                 aid,
@@ -3413,12 +3446,76 @@ async fn list_api_projects(State(state): State<HttpState>, user: AuthUser) -> Re
     if let Err(r) = require_permission(&state, &user, "workflows.read").await {
         return r;
     }
+    let scope = match project_visibility_scope(&state, &user).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
     match botflow_storage::list_api_projects(&state.app.db).await {
         Ok(projects) => Json(json!({
-            "projects": projects.into_iter().map(lean_api_project).collect::<Vec<_>>(),
+            "projects": projects
+                .into_iter()
+                .filter(|p| !project_hidden_from(&scope, p))
+                .map(lean_api_project)
+                .collect::<Vec<_>>(),
         }))
         .into_response(),
         Err(e) => error_response(e),
+    }
+}
+
+/// `None` = sees every API project (admin / auth disabled). `Some(ctx)` = non-admin
+/// auth context; only projects mapped on the principal are visible.
+async fn project_visibility_scope(
+    state: &HttpState,
+    user: &AuthUser,
+) -> Result<Option<Value>, Response> {
+    if state.auth_disabled || user.role == "admin" {
+        return Ok(None);
+    }
+    let ctx = botflow_storage::build_auth_context(&state.app.db, &user.sub, &user.role)
+        .await
+        .map_err(error_response)?;
+    let is_admin = ctx
+        .get("instanceRoleIds")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| a.iter().any(|r| r.as_str() == Some("admin")))
+        || ctx
+            .get("permissions")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| a.iter().any(|p| p.as_str() == Some("*")));
+    if is_admin {
+        return Ok(None);
+    }
+    Ok(Some(ctx))
+}
+
+fn project_hidden_from(scope: &Option<Value>, project: &Value) -> bool {
+    let Some(ctx) = scope else {
+        return false;
+    };
+    let id = project
+        .get("_id")
+        .or_else(|| project.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let slug = project.get("slug").and_then(|v| v.as_str()).unwrap_or("");
+    !botflow_storage::principal_can_see_project(ctx, id, slug)
+}
+
+/// 404 when the project does not exist or the caller may not see it.
+async fn ensure_project_visible(
+    state: &HttpState,
+    user: &AuthUser,
+    id: &str,
+) -> Result<(), Response> {
+    let scope = project_visibility_scope(state, user).await?;
+    if scope.is_none() {
+        return Ok(());
+    }
+    match botflow_storage::get_api_project(&state.app.db, id).await {
+        Ok(Some(p)) if !project_hidden_from(&scope, &p) => Ok(()),
+        Ok(_) => Err((StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response()),
+        Err(e) => Err(error_response(e)),
     }
 }
 
@@ -3489,7 +3586,14 @@ async fn get_api_project(
     if let Err(r) = require_permission(&state, &user, "workflows.read").await {
         return r;
     }
+    let scope = match project_visibility_scope(&state, &user).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
     match botflow_storage::get_api_project(&state.app.db, &id).await {
+        Ok(Some(project)) if project_hidden_from(&scope, &project) => {
+            (StatusCode::NOT_FOUND, Json(json!({ "error": "Not found" }))).into_response()
+        }
         Ok(Some(project)) => {
             let endpoints =
                 match botflow_storage::list_api_endpoints_for_project(&state.app.db, &id).await {
@@ -3516,6 +3620,9 @@ async fn export_api_project_csharp(
     Path(id): Path<String>,
 ) -> Response {
     if let Err(r) = require_permission(&state, &user, "workflows.read").await {
+        return r;
+    }
+    if let Err(r) = ensure_project_visible(&state, &user, &id).await {
         return r;
     }
     let project = match botflow_storage::get_api_project(&state.app.db, &id).await {
@@ -3647,6 +3754,11 @@ async fn create_api_project(
                 Some(project.clone()),
             )
             .await;
+            if !rid.is_empty() && matches!(project_visibility_scope(&state, &user).await, Ok(Some(_))) {
+                let _ =
+                    botflow_storage::grant_principal_project_owner(&state.app.db, &user.sub, &rid)
+                        .await;
+            }
             Json(json!({ "project": project })).into_response()
         }
         Err(e) => error_response(e),
@@ -3660,6 +3772,9 @@ async fn update_api_project(
     Json(body): Json<ApiProjectBody>,
 ) -> Response {
     if let Err(r) = require_permission(&state, &user, "workflows.write").await {
+        return r;
+    }
+    if let Err(r) = ensure_project_visible(&state, &user, &id).await {
         return r;
     }
     let existing = match botflow_storage::get_api_project(&state.app.db, &id).await {
@@ -3784,6 +3899,9 @@ async fn delete_api_project(
     if let Err(r) = require_permission(&state, &user, "workflows.write").await {
         return r;
     }
+    if let Err(r) = ensure_project_visible(&state, &user, &id).await {
+        return r;
+    }
     let existing = match botflow_storage::get_api_project(&state.app.db, &id).await {
         Ok(Some(p)) => p,
         Ok(None) => {
@@ -3865,6 +3983,9 @@ async fn create_api_endpoint(
     Json(body): Json<EndpointBody>,
 ) -> Response {
     if let Err(r) = require_permission(&state, &user, "workflows.write").await {
+        return r;
+    }
+    if let Err(r) = ensure_project_visible(&state, &user, &id).await {
         return r;
     }
     // Prefer full create_api_endpoint_as when steps are provided (Wealth / Data Api seed).

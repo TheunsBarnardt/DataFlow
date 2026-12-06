@@ -226,6 +226,58 @@ pub fn project_mapping_allows_mcp(
     level3_allows(m, endpoint_id, flow_id)
 }
 
+/// Whether a non-admin principal auth context may see an API project in Studio
+/// (mapped in `projectMappings`, or legacy `apiAccess.projectIds`). Deny-by-default.
+pub fn principal_can_see_project(ctx: &Value, project_id: &str, project_slug: &str) -> bool {
+    let mappings = principal_project_mappings(ctx);
+    if !mappings.is_empty() {
+        return find_mapped_project(&mappings, project_id, project_slug).is_some();
+    }
+    let ids = ctx
+        .get("apiAccess")
+        .map(|a| str_vec(a, "projectIds"))
+        .unwrap_or_default();
+    ids.iter()
+        .any(|id| id == project_id || id == project_slug || id == "*")
+}
+
+/// Map a project onto a user principal as `owner` so creators keep seeing what they create.
+pub async fn grant_principal_project_owner(
+    db: &Db,
+    principal_id: &str,
+    project_id: &str,
+) -> Result<()> {
+    let user = match find_user_by_id(db, principal_id).await? {
+        Some(u) => Some(u),
+        None => find_user_by_identity(db, principal_id).await?,
+    };
+    let Some(user) = user else {
+        return Ok(());
+    };
+    let Some(uid) = user.get("id").and_then(|v| v.as_str()) else {
+        return Ok(());
+    };
+    let mut mappings = principal_project_mappings(&user);
+    if mappings.iter().any(|m| {
+        m.get("projectId").and_then(|v| v.as_str()) == Some(project_id)
+            && m.get("mapped").and_then(|v| v.as_bool()).unwrap_or(true)
+    }) {
+        return Ok(());
+    }
+    mappings.retain(|m| m.get("projectId").and_then(|v| v.as_str()) != Some(project_id));
+    mappings.push(json!({
+        "projectId": project_id,
+        "mapped": true,
+        "accessTypes": ["public", "reader", "writer", "owner"],
+        "allowedEndpointIds": [],
+        "allowedFlowIds": [],
+    }));
+    let mut set = Document::new();
+    set.insert("projectMappings", mongodb::bson::to_bson(&mappings)?);
+    update_user_by_id(db, uid, set).await?;
+    Ok(())
+}
+
 /// Project ids/slugs from mappings that include the `mcp` access type.
 pub fn mcp_project_scope_from_mappings(mappings: &[Value]) -> Vec<String> {
     mappings

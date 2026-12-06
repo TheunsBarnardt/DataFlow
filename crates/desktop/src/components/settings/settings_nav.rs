@@ -55,12 +55,42 @@ impl SettingsPageId {
     }
 }
 
+
 #[derive(Clone, PartialEq)]
 pub struct SettingsNavItem {
     pub id: SettingsPageId,
     pub label: &'static str,
     pub badge: Option<&'static str>,
     pub admin_only: bool,
+    /// Hidden unless the caller has this permission (or `*`).
+    pub permission: Option<&'static str>,
+}
+
+impl SettingsNavItem {
+    const fn new(id: SettingsPageId, label: &'static str) -> Self {
+        Self {
+            id,
+            label,
+            badge: None,
+            admin_only: false,
+            permission: None,
+        }
+    }
+
+    const fn admin(mut self) -> Self {
+        self.admin_only = true;
+        self
+    }
+
+    const fn badge(mut self, badge: &'static str) -> Self {
+        self.badge = Some(badge);
+        self
+    }
+
+    const fn requires(mut self, permission: &'static str) -> Self {
+        self.permission = Some(permission);
+        self
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -69,102 +99,55 @@ pub struct SettingsNavGroup {
     pub items: Vec<SettingsNavItem>,
 }
 
-pub fn visible_settings_nav(is_admin: bool) -> Vec<SettingsNavGroup> {
-    let mut groups: Vec<SettingsNavGroup> = vec![
+fn has_permission(permissions: &[String], permission: &str) -> bool {
+    permissions.iter().any(|p| p == permission || p == "*")
+}
+
+pub fn visible_settings_nav(is_admin: bool, permissions: &[String]) -> Vec<SettingsNavGroup> {
+    let groups: Vec<SettingsNavGroup> = vec![
         SettingsNavGroup {
             label: Some("Personal"),
-            items: vec![SettingsNavItem {
-                id: SettingsPageId::Profile,
-                label: "Profile & preferences",
-                badge: None,
-                admin_only: false,
-            }],
+            items: vec![SettingsNavItem::new(SettingsPageId::Profile, "Profile & preferences")],
         },
         SettingsNavGroup {
             label: Some("People & access"),
             items: vec![
-                SettingsNavItem {
-                    id: SettingsPageId::Users,
-                    label: "Users",
-                    badge: None,
-                    admin_only: true,
-                },
-                SettingsNavItem {
-                    id: SettingsPageId::Roles,
-                    label: "Instance Roles",
-                    badge: None,
-                    admin_only: true,
-                },
-                SettingsNavItem {
-                    id: SettingsPageId::Companies,
-                    label: "Companies",
-                    badge: None,
-                    admin_only: true,
-                },
+                SettingsNavItem::new(SettingsPageId::Users, "Users").admin(),
+                SettingsNavItem::new(SettingsPageId::Roles, "Instance Roles").admin(),
+                SettingsNavItem::new(SettingsPageId::Companies, "Companies").admin(),
             ],
         },
         SettingsNavGroup {
             label: None,
-            items: vec![SettingsNavItem {
-                id: SettingsPageId::Authentication,
-                label: "Authentication",
-                badge: None,
-                admin_only: true,
-            }],
+            items: vec![SettingsNavItem::new(SettingsPageId::Authentication, "Authentication").admin()],
         },
         SettingsNavGroup {
             label: Some("AI"),
             items: vec![
-                SettingsNavItem {
-                    id: SettingsPageId::Mcp,
-                    label: "Instance-level MCP",
-                    badge: None,
-                    admin_only: false,
-                },
-                SettingsNavItem {
-                    id: SettingsPageId::Assistant,
-                    label: "Assistant",
-                    badge: None,
-                    admin_only: false,
-                },
-                SettingsNavItem {
-                    id: SettingsPageId::Context,
-                    label: "Context",
-                    badge: Some("Preview"),
-                    admin_only: false,
-                },
+                SettingsNavItem::new(SettingsPageId::Mcp, "Instance-level MCP").requires("settings.manage"),
+                SettingsNavItem::new(SettingsPageId::Assistant, "Assistant"),
+                SettingsNavItem::new(SettingsPageId::Context, "Context").badge("Preview"),
             ],
         },
         SettingsNavGroup {
             label: Some("Integrations"),
-            items: vec![
-                SettingsNavItem {
-                    id: SettingsPageId::Api,
-                    label: "API Integration",
-                    badge: None,
-                    admin_only: false,
-                },
-            ],
+            items: vec![SettingsNavItem::new(SettingsPageId::Api, "API Integration").requires("keys.manage")],
         },
         SettingsNavGroup {
             label: Some("Database"),
-            items: vec![SettingsNavItem {
-                id: SettingsPageId::MongoDb,
-                label: "MongoDB Management",
-                badge: None,
-                admin_only: true,
-            }],
+            items: vec![SettingsNavItem::new(SettingsPageId::MongoDb, "MongoDB Management").admin()],
         },
     ];
 
-    groups = groups
+    groups
         .into_iter()
         .map(|mut g| {
-            g.items.retain(|i| !i.admin_only || is_admin);
+            g.items.retain(|i| {
+                (!i.admin_only || is_admin)
+                    && i.permission.map_or(true, |p| has_permission(permissions, p))
+            });
             g
         })
         .filter(|g| !g.items.is_empty())
-        .collect();
-
-    groups
+        .collect()
 }

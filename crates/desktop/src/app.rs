@@ -147,6 +147,7 @@ pub fn App() -> Element {
     let mut theme = use_signal(|| Theme::Dark);
     let mut auth_loading = use_signal(|| true);
     let mut session = use_signal(|| None::<SessionUser>);
+    let mut permissions = use_signal(Vec::<String>::new);
     let mut section = use_signal(|| NavSection::Dashboard);
     let mut settings_page = use_signal(|| SettingsPageId::Profile);
     let mut collapsed = use_signal(|| false);
@@ -226,6 +227,28 @@ pub fn App() -> Element {
         });
     });
 
+    // Effective permissions drive which Settings entries are shown.
+    use_effect(move || {
+        if session().is_none() {
+            permissions.set(Vec::new());
+            return;
+        }
+        if auth_disabled {
+            permissions.set(vec!["*".to_string()]);
+            return;
+        }
+        spawn(async move {
+            if let Ok(me) = crate::api::get_json("/api/me").await {
+                let u = me.get("user").unwrap_or(&me);
+                let perms = u
+                    .get("permissions")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                    .unwrap_or_default();
+                permissions.set(perms);
+            }
+        });
+    });
     let mut reload_workflow = move |id: String| {
         let loaded_id = workflow_doc().as_ref().and_then(|w| {
             w.get("_id")
@@ -392,6 +415,8 @@ pub fn App() -> Element {
                 SettingsSidebar {
                     page: settings_page(),
                     is_admin: role == "admin",
+
+                    permissions: permissions(),
                     on_select: move |p| settings_page.set(p),
                     on_back: move |_| {
                         section.set(NavSection::Dashboard);
@@ -406,6 +431,8 @@ pub fn App() -> Element {
                     theme: theme(),
                     actor_name: actor_name.clone(),
                     role: role.clone(),
+
+                    permissions: permissions(),
                     on_navigate: move |s| {
                         section.set(s);
                         if s == NavSection::Apis {

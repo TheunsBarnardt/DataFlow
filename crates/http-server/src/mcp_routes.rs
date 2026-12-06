@@ -34,6 +34,7 @@ pub fn router() -> Router<HttpState> {
             "/api/settings/mcp",
             get(get_mcp_settings).patch(patch_mcp_settings),
         )
+        .route("/api/settings/mcp/clients", get(list_mcp_clients))
         .route(
             "/api/workflows/{id}/mcp",
             patch(patch_workflow_mcp),
@@ -97,6 +98,43 @@ async fn get_mcp_settings(State(state): State<HttpState>, user: AuthUser) -> Res
     }
     match state.app.get_mcp_settings().await {
         Ok(settings) => Json(json!({ "settings": settings })).into_response(),
+        Err(e) => error_response(e),
+    }
+}
+
+/// API Integration clients with MCP access, plus decrypted credentials when stored.
+async fn list_mcp_clients(State(state): State<HttpState>, user: AuthUser) -> Response {
+    if let Err(resp) = require_permission(&state, &user, "settings.manage").await {
+        return resp;
+    }
+    match storage::list_mcp_api_clients(&state.app.db).await {
+        Ok(rows) => {
+            let clients: Vec<Value> = rows
+                .into_iter()
+                .map(|mut row| {
+                    let secrets = row
+                        .get("secretEnc")
+                        .and_then(|v| v.as_str())
+                        .and_then(|enc| state.app.secrets.decrypt_json(enc).ok());
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.remove("secretEnc");
+                        let get = |k: &str| {
+                            secrets
+                                .as_ref()
+                                .and_then(|s| s.get(k))
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| Value::String(s.to_string()))
+                                .unwrap_or(Value::Null)
+                        };
+                        obj.insert("apiKey".into(), get("apiKey"));
+                        obj.insert("clientPassword".into(), get("clientPassword"));
+                    }
+                    row
+                })
+                .collect();
+            Json(json!({ "clients": clients })).into_response()
+        }
         Err(e) => error_response(e),
     }
 }

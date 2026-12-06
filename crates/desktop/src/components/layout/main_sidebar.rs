@@ -42,6 +42,7 @@ pub fn MainSidebar(
     theme: Theme,
     actor_name: String,
     #[props(default = "admin".to_string())] role: String,
+    #[props(default)] permissions: Vec<String>,
     on_navigate: EventHandler<NavSection>,
     on_new_workflow: EventHandler<()>,
     on_toggle_collapse: EventHandler<()>,
@@ -52,7 +53,7 @@ pub fn MainSidebar(
 ) -> Element {
     let mut settings_open = use_signal(|| false);
     let is_admin = role == "admin";
-    let settings_nav = visible_settings_nav(is_admin);
+    let settings_nav = visible_settings_nav(is_admin, &permissions);
     let display_role = if role.is_empty() {
         "user".to_string()
     } else {

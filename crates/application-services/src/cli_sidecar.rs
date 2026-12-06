@@ -289,10 +289,34 @@ fn apply_auth_env(cmd: &mut Command, kind: CliKind, optional_token: Option<&str>
             }
         }
     }
+    apply_system_ca_env(&mut env);
     cmd.env_clear();
     for (k, v) in env {
         cmd.env(k, v);
     }
+}
+
+/// Node-based CLIs ignore the Windows trust store, so TLS inspection proxies fail with
+/// "self-signed certificate in certificate chain" unless we hand them the OS roots.
+fn apply_system_ca_env(env: &mut HashMap<String, String>) {
+    env.entry("NODE_USE_SYSTEM_CA".into())
+        .or_insert_with(|| "1".into());
+    if !env.contains_key("NODE_EXTRA_CA_CERTS") {
+        if let Some(path) = botflow_storage::native_ca_bundle() {
+            env.insert(
+                "NODE_EXTRA_CA_CERTS".into(),
+                path.display().to_string(),
+            );
+        }
+    }
+}
+
+fn apply_system_ca_cmd(cmd: &mut Command) {
+    let mut env: HashMap<String, String> = std::env::vars()
+        .filter(|(k, _)| k == "NODE_EXTRA_CA_CERTS" || k == "NODE_USE_SYSTEM_CA")
+        .collect();
+    apply_system_ca_env(&mut env);
+    cmd.envs(env);
 }
 
 async fn run_capture(
@@ -476,6 +500,7 @@ pub async fn start_cli_login(kind: CliKind) -> Result<Value> {
             if !launch.prefix_args.is_empty() {
                 cmd.args(&launch.prefix_args);
             }
+            apply_system_ca_cmd(&mut cmd);
             cmd.arg("login")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -741,6 +766,12 @@ pub async fn complete_round(
                 "{} is not authenticated. {}",
                 kind.display_name(),
                 kind.install_hint()
+            ));
+        }
+        if lower.contains("certificate") || lower.contains("self-signed") {
+            return Err(anyhow!(
+                "{} could not verify the TLS certificate ({err}). Your network is likely using TLS inspection: make sure its root CA is in the Windows certificate store, or set NODE_EXTRA_CA_CERTS to the CA .pem file and restart Otto1890 Flow.",
+                kind.display_name()
             ));
         }
         return Err(anyhow!("{err}"));

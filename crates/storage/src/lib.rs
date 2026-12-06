@@ -11,7 +11,9 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tracing::info;
 
 mod audit;
+mod mongo_tls;
 mod mongodb_admin;
+pub use mongo_tls::{friendly_mongo_error, native_ca_bundle};
 mod platform_auth;
 mod preferences;
 mod principals;
@@ -38,9 +40,7 @@ pub struct Db {
 
 impl Db {
     pub async fn connect(uri: &str) -> Result<Self> {
-        let client = Client::with_uri_str(uri)
-            .await
-            .context("mongodb connect")?;
+        let client = mongo_tls::connect_client(uri, false).await?;
         let db = client.default_database().unwrap_or_else(|| client.database("botflow"));
         let this = Self {
             client: client.clone(),
@@ -2123,6 +2123,7 @@ fn public_api_key_json(mut value: serde_json::Value) -> serde_json::Value {
         obj.remove("key");
         obj.remove("clientPasswordHash");
         obj.remove("clientPassword");
+        obj.remove("secretEnc");
         if let Some(id) = obj.remove("id").or_else(|| obj.get("_id").cloned()) {
             obj.insert("id".into(), id);
         }
@@ -2271,6 +2272,61 @@ pub async fn create_instance_api_key(
         public,
         secret,
     })
+}
+
+/// Persist an encrypted blob (`{ apiKey, clientPassword }`) so the MCP settings page can
+/// show ready-to-paste credentials. Only called for clients created after this feature.
+pub async fn set_instance_api_key_secret_enc(db: &Db, id: &str, enc: &str) -> Result<bool> {
+    let res = instance_api_keys_coll(db)
+        .update_one(api_key_id_filter(id), doc! { "$set": { "secretEnc": enc } })
+        .await?;
+    Ok(res.matched_count > 0)
+}
+
+/// Active API clients (connect granted) that have at least one Mapping with access type `mcp`.
+/// Each row: `id`, `name`, `clientId`, `secretEnc` (optional), `mcpProjects`.
+pub async fn list_mcp_api_clients(db: &Db) -> Result<Vec<serde_json::Value>> {
+    let mut cursor = instance_api_keys_coll(db)
+        .find(doc! {})
+        .sort(doc! { "createdAt": -1 })
+        .await?;
+    let mut out = Vec::new();
+    while let Some(doc) = cursor.try_next().await? {
+        let json = document_to_json(doc)?;
+        let enabled = json.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+        if !enabled || !principal_can_connect(&json) {
+            continue;
+        }
+        if let Some(exp) = json.get("expiresAt").and_then(|v| v.as_str()) {
+            if let Ok(dt) = DateTime::parse_from_rfc3339(exp) {
+                if dt < Utc::now() {
+                    continue;
+                }
+            }
+        }
+        let mappings = json
+            .get("projectMappings")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let scope = mcp_project_scope_from_mappings(&mappings);
+        if scope.is_empty() {
+            continue;
+        }
+        let id = json
+            .get("id")
+            .or_else(|| json.get("_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        out.push(serde_json::json!({
+            "id": id,
+            "name": json.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+            "clientId": json.get("clientId").and_then(|v| v.as_str()).unwrap_or(""),
+            "secretEnc": json.get("secretEnc").cloned().unwrap_or(serde_json::Value::Null),
+            "mcpProjects": scope,
+        }));
+    }
+    Ok(out)
 }
 
 pub async fn update_instance_api_key(

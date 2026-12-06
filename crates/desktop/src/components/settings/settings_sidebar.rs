@@ -8,10 +8,11 @@ use crate::components::ui::{Badge, BadgeVariant};
 pub fn SettingsSidebar(
     page: SettingsPageId,
     is_admin: bool,
+    #[props(default)] permissions: Vec<String>,
     on_select: EventHandler<SettingsPageId>,
     on_back: EventHandler<()>,
 ) -> Element {
-    let nav = visible_settings_nav(is_admin);
+    let nav = visible_settings_nav(is_admin, &permissions);
 
     rsx! {
         aside { class: "flex h-full w-[200px] shrink-0 flex-col border-r bg-[var(--sidebar)]",

@@ -2,7 +2,7 @@ use dioxus::prelude::*;
 
 use crate::components::ui::{
     Alert, AlertDescription, AlertVariant, Button, ButtonVariant, Card, CardContent, Input, Label,
-    Switch,
+    Switch, Toast,
 };
 
 #[derive(Clone, Default)]
@@ -85,6 +85,10 @@ pub fn MongodbPanel() -> Element {
     let mut busy = use_signal(|| false);
     let mut err = use_signal(|| None::<String>);
     let mut ok_msg = use_signal(|| None::<String>);
+
+    let mut toast = use_signal(|| None::<(String, AlertVariant)>);
+    let mut allow_invalid = use_signal(|| false);
+    let mut allow_invalid_target = use_signal(|| false);
 
     let mut uri_draft = use_signal(String::new);
     let mut include_runs = use_signal(|| false);
@@ -198,18 +202,34 @@ pub fn MongodbPanel() -> Element {
                                 placeholder: "mongodb://user:pass@prod-host:27017/botflow",
                                 oninput: move |e: FormEvent| uri_draft.set(e.value()),
                             }
+                            div { class: "flex items-center justify-between gap-4",
+                                div {
+                                    div { class: "text-sm", "Allow self-signed certificate" }
+                                    p { class: "text-xs text-muted-foreground",
+                                        "Skip TLS certificate validation (for private / self-signed servers). Only use on trusted networks."
+                                    }
+                                }
+                                Switch {
+                                    checked: allow_invalid(),
+                                    on_checked_change: move |v: bool| allow_invalid.set(v),
+                                }
+                            }
                             div { class: "flex flex-wrap gap-2",
                                 Button {
                                     variant: ButtonVariant::Outline,
                                     disabled: busy() || uri_draft().trim().is_empty(),
                                     onclick: move |_| {
                                         let uri = uri_draft();
+                                        let allow = allow_invalid();
                                         spawn(async move {
                                             busy.set(true);
                                             ok_msg.set(None);
                                             match crate::api::post_json(
                                                 "/api/settings/mongodb/test",
-                                                serde_json::json!({ "uri": uri }),
+                                                serde_json::json!({
+                                                    "uri": uri,
+                                                    "allowInvalidCerts": allow,
+                                                }),
                                             )
                                             .await
                                             {
@@ -218,10 +238,13 @@ pub fn MongodbPanel() -> Element {
                                                         .get("database")
                                                         .and_then(|x| x.as_str())
                                                         .unwrap_or("?");
-                                                    ok_msg.set(Some(format!("Connection OK — database `{db}`")));
+                                                    let msg = format!("Connection OK — database `{db}`");
+                                                    ok_msg.set(Some(msg.clone()));
+                                                    toast.set(Some((msg, AlertVariant::Success)));
                                                     err.set(None);
                                                 }
                                                 Err(e) => {
+                                                    toast.set(Some((e.clone(), AlertVariant::Destructive)));
                                                     err.set(Some(e));
                                                     ok_msg.set(None);
                                                 }
@@ -229,18 +252,22 @@ pub fn MongodbPanel() -> Element {
                                             busy.set(false);
                                         });
                                     },
-                                    "Test connection"
+                                    if busy() { "Testing…" } else { "Test connection" }
                                 }
                                 Button {
                                     disabled: busy() || uri_draft().trim().is_empty(),
                                     onclick: move |_| {
                                         let uri = uri_draft();
+                                        let allow = allow_invalid();
                                         spawn(async move {
                                             busy.set(true);
                                             ok_msg.set(None);
                                             match crate::api::patch_json(
                                                 "/api/settings/mongodb",
-                                                serde_json::json!({ "uri": uri }),
+                                                serde_json::json!({
+                                                    "uri": uri,
+                                                    "allowInvalidCerts": allow,
+                                                }),
                                             )
                                             .await
                                             {
@@ -250,11 +277,13 @@ pub fn MongodbPanel() -> Element {
                                                         .and_then(|x| x.as_str())
                                                         .unwrap_or("Saved. Restart required.");
                                                     ok_msg.set(Some(msg.to_string()));
+                                                    toast.set(Some((msg.to_string(), AlertVariant::Success)));
                                                     err.set(None);
                                                     uri_draft.set(String::new());
                                                     reload();
                                                 }
                                                 Err(e) => {
+                                                    toast.set(Some((e.clone(), AlertVariant::Destructive)));
                                                     err.set(Some(e));
                                                     ok_msg.set(None);
                                                 }
@@ -364,15 +393,16 @@ pub fn MongodbPanel() -> Element {
                                                     .get("documentCount")
                                                     .and_then(|x| x.as_u64())
                                                     .unwrap_or(0);
-                                                ok_msg.set(Some(format!(
-                                                    "Backup downloaded ({docs} documents)."
-                                                )));
+                                                let msg = format!("Backup downloaded ({docs} documents).");
+                                                ok_msg.set(Some(msg.clone()));
+                                                toast.set(Some((msg, AlertVariant::Success)));
                                                 err.set(None);
                                             } else {
                                                 err.set(Some("Backup response missing archive".into()));
                                             }
                                         }
                                         Err(e) => {
+                                            toast.set(Some((e.clone(), AlertVariant::Destructive)));
                                             err.set(Some(e));
                                             ok_msg.set(None);
                                         }
@@ -447,6 +477,18 @@ pub fn MongodbPanel() -> Element {
                                 }
                             }
                         }
+                        div { class: "flex items-center justify-between gap-4",
+                            div {
+                                div { class: "text-sm", "Allow self-signed certificate (target)" }
+                                p { class: "text-xs text-muted-foreground",
+                                    "Only applies when a target URI is set."
+                                }
+                            }
+                            Switch {
+                                checked: allow_invalid_target(),
+                                on_checked_change: move |v: bool| allow_invalid_target.set(v),
+                            }
+                        }
                         if !s.credentials_key_set {
                             p { class: "text-xs text-amber-600 dark:text-amber-400",
                                 "CREDENTIALS_KEY is not set on this engine. Set the same key in prod before relying on restored credentials."
@@ -459,12 +501,14 @@ pub fn MongodbPanel() -> Element {
                                 let text = restore_text();
                                 let mode = restore_mode();
                                 let target = target_uri();
+                                let allow = allow_invalid_target();
                                 spawn(async move {
                                     busy.set(true);
                                     ok_msg.set(None);
                                     let mut body = serde_json::json!({
                                         "archiveText": text,
                                         "mode": mode,
+                                        "allowInvalidCerts": allow,
                                     });
                                     if !target.trim().is_empty() {
                                         body.as_object_mut().unwrap().insert(
@@ -484,15 +528,16 @@ pub fn MongodbPanel() -> Element {
                                                 .pointer("/result/targetDatabase")
                                                 .and_then(|x| x.as_str())
                                                 .unwrap_or("?");
-                                            ok_msg.set(Some(format!(
-                                                "Restored into `{target_db}`. {note}"
-                                            )));
+                                            let msg = format!("Restored into `{target_db}`. {note}");
+                                            ok_msg.set(Some(msg.clone()));
+                                            toast.set(Some((msg, AlertVariant::Success)));
                                             err.set(None);
                                             if target.trim().is_empty() {
                                                 reload();
                                             }
                                         }
                                         Err(e) => {
+                                            toast.set(Some((e.clone(), AlertVariant::Destructive)));
                                             err.set(Some(e));
                                             ok_msg.set(None);
                                         }
@@ -503,6 +548,14 @@ pub fn MongodbPanel() -> Element {
                             if busy() { "Restoring…" } else { "Restore backup" }
                         }
                     }
+                }
+            }
+
+            if let Some((msg, variant)) = toast() {
+                Toast {
+                    message: msg,
+                    variant: Some(variant),
+                    on_dismiss: move |_| toast.set(None),
                 }
             }
         }

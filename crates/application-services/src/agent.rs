@@ -1123,8 +1123,19 @@ impl AppState {
         Ok((model, v, false))
     }
 
-    pub async fn list_threads(&self, workflow_id: Option<&str>) -> Result<Vec<ThreadDoc>> {
-        storage::list_threads(&self.db, workflow_id).await
+    pub async fn list_threads(
+        &self,
+        workflow_id: Option<&str>,
+        created_by: &str,
+    ) -> Result<Vec<ThreadDoc>> {
+        storage::list_threads(&self.db, workflow_id, created_by).await
+    }
+
+    /// Thread only if it exists and belongs to `owner` (chats are per user).
+    pub async fn get_thread_for_owner(&self, id: &str, owner: &str) -> Result<Option<ThreadDoc>> {
+        Ok(storage::get_thread(&self.db, id)
+            .await?
+            .filter(|t| t.created_by.as_deref() == Some(owner)))
     }
 
     pub async fn get_thread(&self, id: &str) -> Result<Option<ThreadDoc>> {

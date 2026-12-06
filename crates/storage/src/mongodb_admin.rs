@@ -47,10 +47,8 @@ fn database_name_from_uri(uri: &str) -> String {
     "botflow".into()
 }
 
-async fn open_database(uri: &str) -> Result<(Client, Database, String)> {
-    let client = Client::with_uri_str(uri)
-        .await
-        .context("mongodb connect")?;
+async fn open_database(uri: &str, allow_invalid_certs: bool) -> Result<(Client, Database, String)> {
+    let client = crate::mongo_tls::connect_client(uri, allow_invalid_certs).await?;
     let name = client
         .default_database()
         .map(|d| d.name().to_string())
@@ -105,12 +103,12 @@ pub async fn mongodb_status(db: &Db) -> Result<Value> {
     }))
 }
 
-pub async fn test_mongo_uri(uri: &str) -> Result<Value> {
+pub async fn test_mongo_uri(uri: &str, allow_invalid_certs: bool) -> Result<Value> {
     let uri = uri.trim();
     if uri.is_empty() {
         return Err(anyhow!("uri is required"));
     }
-    let (_client, db, name) = open_database(uri).await?;
+    let (_client, db, name) = open_database(uri, allow_invalid_certs).await?;
     let names = db.list_collection_names().await.unwrap_or_default();
     let mut collections = Vec::new();
     for n in names.into_iter().filter(|n| !n.starts_with("system.")) {
@@ -236,6 +234,8 @@ pub struct RestoreOptions {
     pub mode: RestoreMode,
     /// When set, restore into this URI instead of the live Db.
     pub target_uri: Option<String>,
+    /// Skip TLS certificate validation for `target_uri` (self-signed servers).
+    pub allow_invalid_certs: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,7 +332,7 @@ pub async fn restore_backup(db: &Db, archive: &Value, opts: RestoreOptions) -> R
     let collections = parse_archive(archive)?;
     let result = if let Some(uri) = opts.target_uri.as_deref().map(str::trim).filter(|s| !s.is_empty())
     {
-        let (_client, database, name) = open_database(uri).await?;
+        let (_client, database, name) = open_database(uri, opts.allow_invalid_certs).await?;
         let mut out = restore_into_database(&database, collections, opts.mode).await?;
         if let Some(obj) = out.as_object_mut() {
             obj.insert("targetDatabase".into(), json!(name));

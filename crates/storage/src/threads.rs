@@ -73,12 +73,18 @@ fn parse_thread_doc(doc: Document) -> Result<ThreadDoc> {
     })
 }
 
-pub async fn list_threads(db: &Db, workflow_id: Option<&str>) -> Result<Vec<ThreadDoc>> {
-    // With a workflow id: that method's chats only. Without: all conversations (Home).
-    let filter = match workflow_id {
+pub async fn list_threads(
+    db: &Db,
+    workflow_id: Option<&str>,
+    created_by: &str,
+) -> Result<Vec<ThreadDoc>> {
+    // With a workflow id: that method's chats only. Without: all of this user's
+    // conversations (Home). Chats are always private to their creator.
+    let mut filter = match workflow_id {
         Some(wid) if !wid.is_empty() => doc! { "workflowId": wid },
         _ => doc! {},
     };
+    filter.insert("createdBy", created_by);
     let mut cursor = db
         .threads
         .find(filter)
