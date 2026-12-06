@@ -1595,8 +1595,13 @@ mod password_hash_tests {
     }
 }
 
+/// Match `id`, or `_id` (string or ObjectId) for user docs created without an `id` field.
 fn user_id_filter(id: &str) -> Document {
-    doc! { "id": id }
+    if let Ok(oid) = ObjectId::parse_str(id) {
+        doc! { "$or": [ { "id": id }, { "_id": oid }, { "_id": id } ] }
+    } else {
+        doc! { "$or": [ { "id": id }, { "_id": id } ] }
+    }
 }
 
 fn strip_user_secrets(mut doc: Document) -> Document {

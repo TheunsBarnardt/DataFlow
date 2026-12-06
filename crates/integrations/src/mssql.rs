@@ -1325,83 +1325,318 @@ fn row_json_payload(row: &serde_json::Value, key: &str) -> Option<serde_json::Va
     }
 }
 
-/// Parse `@Name type [= default]` clauses from a CREATE PROCEDURE definition.
-fn parse_proc_param_defaults(definition: &str) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    let upper = definition.to_ascii_uppercase();
-    let start = upper
-        .find("PROCEDURE")
-        .or_else(|| upper.find("PROC "))
-        .unwrap_or(0);
-    let after_proc = &definition[start..];
-    let after_upper = after_proc.to_ascii_uppercase();
-    // Use the last `\nAS` so `WITH EXECUTE AS OWNER` / `AS BEGIN` body marker wins over
-    // earlier `AS` tokens inside WITH clauses.
-    let body_at = after_upper
-        .rfind("\nAS")
-        .or_else(|| after_upper.rfind("\rAS"))
-        .unwrap_or(after_proc.len());
-    let mut header = after_proc[..body_at].to_string();
-    // Drop trailing WITH … options that sit between params and AS.
-    if let Some(idx) = header.to_ascii_uppercase().rfind("\nWITH ") {
-        header = header[..idx].to_string();
-    } else if let Some(idx) = header.to_ascii_uppercase().rfind("\rWITH ") {
-        header = header[..idx].to_string();
-    }
-    let header = header.as_str();
-    // Find each @Param … [= default] before AS
-    let bytes = header.as_bytes();
+/// One `@Name type [= default] [OUTPUT] [READONLY]` clause from a CREATE PROCEDURE header.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ProcHeaderParam {
+    name: String,
+    type_raw: String,
+    default: Option<String>,
+    is_output: bool,
+    readonly: bool,
+}
+
+/// Replace `-- …` and `/* … */` comments with a space (string / [bracket] aware).
+fn strip_sql_comments(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'@' {
-            let name_start = i + 1;
-            let mut j = name_start;
-            while j < bytes.len()
-                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
-            {
-                j += 1;
+    while i < b.len() {
+        match b[i] {
+            b'\'' => {
+                out.push(b'\'');
+                i += 1;
+                while i < b.len() {
+                    out.push(b[i]);
+                    if b[i] == b'\'' {
+                        if i + 1 < b.len() && b[i + 1] == b'\'' {
+                            out.push(b'\'');
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
             }
-            if j == name_start {
+            b'[' => {
+                out.push(b'[');
+                i += 1;
+                while i < b.len() {
+                    out.push(b[i]);
+                    if b[i] == b']' {
+                        if i + 1 < b.len() && b[i + 1] == b']' {
+                            out.push(b']');
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' if i + 1 < b.len() && b[i + 1] == b'-' => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                out.push(b' ');
+            }
+            b'/' if i + 1 < b.len() && b[i + 1] == b'*' => {
+                let mut depth = 1;
+                i += 2;
+                while i < b.len() && depth > 0 {
+                    if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push(b' ');
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Same-length copy of `src` (already comment-free) where every `'string'` and `[ident]`
+/// byte is replaced with `_`, so structural scans never see commas / `@` / parens inside them.
+fn mask_sql_literals(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = b.to_vec();
+    let mut i = 0;
+    while i < b.len() {
+        let close = match b[i] {
+            b'\'' => b'\'',
+            b'[' => b']',
+            _ => {
                 i += 1;
                 continue;
             }
-            let name = header[name_start..j].to_string();
-            // Scan until comma at depth 0 or end — look for '=' for default
-            let mut k = j;
-            let mut depth = 0i32;
-            let mut default_start: Option<usize> = None;
-            while k < bytes.len() {
-                let c = bytes[k] as char;
-                match c {
-                    '(' | '[' => depth += 1,
-                    ')' | ']' => depth -= 1,
-                    '=' if depth == 0 && default_start.is_none() => {
-                        default_start = Some(k + 1);
-                    }
-                    ',' if depth == 0 => break,
-                    _ => {}
+        };
+        out[i] = b'_';
+        i += 1;
+        while i < b.len() {
+            let c = b[i];
+            out[i] = b'_';
+            i += 1;
+            if c == close {
+                if i < b.len() && b[i] == close {
+                    out[i] = b'_';
+                    i += 1;
+                    continue;
                 }
-                k += 1;
+                break;
             }
-            if let Some(ds) = default_start {
-                let mut raw = header[ds..k].trim().to_string();
-                let upper_raw = raw.to_ascii_uppercase();
-                for suffix in [" OUTPUT", " READONLY"] {
-                    if upper_raw.ends_with(suffix) {
-                        raw = raw[..raw.len() - suffix.len()].trim().to_string();
-                        break;
-                    }
-                }
-                if !raw.is_empty() {
-                    out.insert(name, raw);
-                }
-            }
-            i = k.saturating_add(1);
-            continue;
+        }
+    }
+    // Only ASCII bytes were written over; multi-byte chars inside literals become `_` per byte.
+    out.iter().map(|&c| if c.is_ascii() { c as char } else { '_' }).collect()
+}
+
+fn is_word_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'_' | b'@' | b'#' | b'$')
+}
+
+/// Find `word` (upper-case) in `upper` at/after `from` on word boundaries.
+fn find_word(upper: &str, word: &str, from: usize) -> Option<usize> {
+    let b = upper.as_bytes();
+    let w = word.as_bytes();
+    let mut i = from;
+    while i + w.len() <= b.len() {
+        if &b[i..i + w.len()] == w
+            && (i == 0 || !is_word_byte(b[i - 1]))
+            && (i + w.len() == b.len() || !is_word_byte(b[i + w.len()]))
+        {
+            return Some(i);
         }
         i += 1;
     }
+    None
+}
+
+/// Strip trailing `OUT` / `OUTPUT` / `READONLY` keywords; returns (rest, is_output, readonly).
+fn strip_param_modifiers(raw: &str) -> (String, bool, bool) {
+    let mut s = raw.trim().to_string();
+    let mut is_output = false;
+    let mut readonly = false;
+    loop {
+        let upper = s.to_ascii_uppercase();
+        let mut changed = false;
+        for (kw, out_flag) in [("READONLY", false), ("OUTPUT", true), ("OUT", true)] {
+            if upper.ends_with(kw) {
+                let cut = upper.len() - kw.len();
+                let boundary_ok = cut == 0
+                    || upper.as_bytes()[cut - 1].is_ascii_whitespace()
+                    || upper.as_bytes()[cut - 1] == b')';
+                if boundary_ok {
+                    s = s[..cut].trim_end().to_string();
+                    if out_flag {
+                        is_output = true;
+                    } else {
+                        readonly = true;
+                    }
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (s, is_output, readonly)
+}
+
+/// Parse the parameter list of a CREATE [OR ALTER] PROCEDURE definition.
+///
+/// Works on the *header only* (name … first top-level `AS`) so `@vars` used in the procedure
+/// body can never be mistaken for parameters or defaults. Newlines are not required, so it
+/// also handles definitions that were flattened to a single line.
+fn parse_proc_header_params(definition: &str) -> Vec<ProcHeaderParam> {
+    let clean = strip_sql_comments(definition);
+    let masked = mask_sql_literals(&clean);
+    let upper = masked.to_ascii_uppercase();
+
+    let Some((kw_at, kw_len)) = find_word(&upper, "PROCEDURE", 0)
+        .map(|p| (p, "PROCEDURE".len()))
+        .or_else(|| find_word(&upper, "PROC", 0).map(|p| (p, "PROC".len())))
+    else {
+        return Vec::new();
+    };
+    let kw_end = kw_at + kw_len;
+
+    // Header ends at the first `AS` that is not part of `WITH EXECUTE AS …`.
+    let mut header_end = clean.len();
+    let mut from = kw_end;
+    while let Some(p) = find_word(&upper, "AS", from) {
+        let prev = upper[..p].split_whitespace().next_back().unwrap_or("");
+        if prev == "EXECUTE" || prev == "EXEC" {
+            from = p + 2;
+            continue;
+        }
+        header_end = p;
+        break;
+    }
+
+    let Some(first_at) = masked[kw_end..header_end].find('@').map(|i| kw_end + i) else {
+        return Vec::new();
+    };
+    // `CREATE PROC x (@a int, @b int) AS` wraps the list in parentheses.
+    let base_depth: i32 = masked[kw_end..first_at]
+        .bytes()
+        .map(|c| match c {
+            b'(' => 1,
+            b')' => -1,
+            _ => 0,
+        })
+        .sum();
+
+    let mb = masked.as_bytes();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut depth = base_depth;
+    let mut piece_start = first_at;
+    let mut i = first_at;
+    let mut closed = false;
+    while i < header_end {
+        match mb[i] {
+            b'(' => depth += 1,
+            b')' => {
+                if depth == base_depth {
+                    ranges.push((piece_start, i));
+                    closed = true;
+                    break;
+                }
+                depth -= 1;
+            }
+            b',' if depth == base_depth => {
+                ranges.push((piece_start, i));
+                piece_start = i + 1;
+            }
+            b'W' | b'F' if depth == base_depth && (i == 0 || !is_word_byte(mb[i - 1])) => {
+                let is_with = upper[i..].starts_with("WITH")
+                    && (i + 4 >= mb.len() || !is_word_byte(mb[i + 4]));
+                let is_for = upper[i..].starts_with("FOR")
+                    && (i + 3 >= mb.len() || !is_word_byte(mb[i + 3]));
+                if is_with || is_for {
+                    ranges.push((piece_start, i));
+                    closed = true;
+                    break;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if !closed {
+        ranges.push((piece_start, header_end));
+    }
+
+    let mut out = Vec::new();
+    for (s, e) in ranges {
+        let piece = clean[s..e].trim();
+        let pm = masked[s..e].trim();
+        if !piece.starts_with('@') {
+            continue;
+        }
+        let pb = piece.as_bytes();
+        let mut name_end = 1;
+        while name_end < pb.len() && is_word_byte(pb[name_end]) && pb[name_end] != b'@' {
+            name_end += 1;
+        }
+        let name = piece[1..name_end].to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let rest = &piece[name_end..];
+        let rest_m = &pm[name_end..];
+        let (type_part, default_part) = match rest_m.find('=') {
+            Some(eq) => (&rest[..eq], Some(&rest[eq + 1..])),
+            None => (rest, None),
+        };
+        let (mut type_raw, mut is_output, mut readonly) = strip_param_modifiers(type_part);
+        let without_as = type_raw
+            .strip_prefix("AS ")
+            .or_else(|| type_raw.strip_prefix("as "))
+            .map(|s| s.trim().to_string());
+        if let Some(t) = without_as {
+            type_raw = t;
+        }
+        let default = default_part.and_then(|d| {
+            let (d, o, r) = strip_param_modifiers(d);
+            is_output |= o;
+            readonly |= r;
+            if d.is_empty() {
+                None
+            } else {
+                Some(d)
+            }
+        });
+        out.push(ProcHeaderParam {
+            name,
+            type_raw,
+            default,
+            is_output,
+            readonly,
+        });
+    }
     out
+}
+
+/// `@Name -> default expression` for parameters that declare `= default` in the header.
+fn parse_proc_param_defaults(definition: &str) -> HashMap<String, String> {
+    parse_proc_header_params(definition)
+        .into_iter()
+        .filter_map(|p| p.default.map(|d| (p.name, d)))
+        .collect()
 }
 
 /// List schema-qualified stored procedures visible with the given MSSQL credential data.
@@ -1511,136 +1746,42 @@ fn parse_columns_json_field(row: &serde_json::Value) -> Vec<serde_json::Value> {
 
 /// Fallback when catalog rows are empty: synthesize params from CREATE PROCEDURE text.
 fn parameters_from_definition(definition: &str) -> Vec<serde_json::Value> {
-    let defaults = parse_proc_param_defaults(definition);
-    let upper = definition.to_ascii_uppercase();
-    let start = upper
-        .find("PROCEDURE")
-        .or_else(|| upper.find("PROC "))
-        .unwrap_or(0);
-    let after_proc = &definition[start..];
-    let after_upper = after_proc.to_ascii_uppercase();
-    let body_at = after_upper
-        .rfind("\nAS")
-        .or_else(|| after_upper.rfind("\rAS"))
-        .unwrap_or(after_proc.len());
-    let mut header = after_proc[..body_at].to_string();
-    if let Some(idx) = header.to_ascii_uppercase().rfind("\nWITH ") {
-        header = header[..idx].to_string();
-    }
-    let bytes = header.as_bytes();
-    let mut i = 0;
-    let mut out = Vec::new();
-    while i < bytes.len() {
-        if bytes[i] != b'@' {
-            i += 1;
-            continue;
-        }
-        let name_start = i + 1;
-        let mut j = name_start;
-        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-            j += 1;
-        }
-        if j == name_start {
-            i += 1;
-            continue;
-        }
-        let name = header[name_start..j].to_string();
-        let mut k = j;
-        let mut depth = 0i32;
-        let mut type_end = j;
-        while k < bytes.len() {
-            let c = bytes[k] as char;
-            match c {
-                '(' | '[' => depth += 1,
-                ')' | ']' => depth -= 1,
-                '=' | ',' if depth == 0 => {
-                    type_end = k;
-                    break;
-                }
-                _ => {}
-            }
-            k += 1;
-            type_end = k;
-        }
-        let mut type_raw = header[j..type_end].trim().to_string();
-        let type_upper = type_raw.to_ascii_uppercase();
-        let had_readonly = type_upper.contains("READONLY");
-        for suffix in [" READONLY", " OUTPUT"] {
-            if type_raw.to_ascii_uppercase().ends_with(suffix) {
-                type_raw = type_raw[..type_raw.len() - suffix.len()].trim().to_string();
-            }
-        }
-        // Heuristic: schema.Type without length often means TVP/UDT.
-        let looks_like_udt = {
-            let t = type_raw.trim();
-            t.contains('.')
-                && !t.contains('(')
-                && !matches!(
-                    t.split('.').next_back().unwrap_or("").to_ascii_lowercase().as_str(),
-                    "int"
-                        | "bigint"
-                        | "smallint"
-                        | "tinyint"
-                        | "bit"
-                        | "money"
-                        | "smallmoney"
-                        | "float"
-                        | "real"
-                        | "date"
-                        | "datetime"
-                        | "datetime2"
-                        | "datetimeoffset"
-                        | "smalldatetime"
-                        | "time"
-                        | "uniqueidentifier"
-                        | "xml"
-                        | "sql_variant"
-                        | "image"
-                        | "text"
-                        | "ntext"
-                        | "sysname"
-                )
-        };
-        if had_readonly || looks_like_udt {
-            out.push(json!({
-                "name": name,
-                "kind": "tvp",
-                "sqlType": type_raw,
-                "baseType": "table",
-                "typeName": type_raw,
-                "columns": [],
-                "hasDefault": false,
-                "isOutput": false,
-            }));
-        } else {
-            let has_default = defaults.contains_key(&name);
-            let mut param = json!({
-                "name": name,
-                "kind": "scalar",
-                "sqlType": type_raw,
-                "baseType": type_raw
-                    .split('(')
-                    .next()
-                    .unwrap_or("nvarchar")
-                    .trim()
-                    .to_ascii_lowercase(),
-                "hasDefault": has_default,
-                "isOutput": false,
-            });
-            if let Some(dv) = defaults.get(&name) {
-                if let Some(obj) = param.as_object_mut() {
+    parse_proc_header_params(definition)
+        .into_iter()
+        .map(|p| {
+            if p.readonly {
+                json!({
+                    "name": p.name,
+                    "kind": "tvp",
+                    "sqlType": p.type_raw,
+                    "baseType": "table",
+                    "typeName": p.type_raw,
+                    "columns": [],
+                    "hasDefault": false,
+                    "isOutput": false,
+                })
+            } else {
+                let mut param = json!({
+                    "name": p.name,
+                    "kind": "scalar",
+                    "sqlType": p.type_raw,
+                    "baseType": p
+                        .type_raw
+                        .split('(')
+                        .next()
+                        .unwrap_or("nvarchar")
+                        .trim()
+                        .to_ascii_lowercase(),
+                    "hasDefault": p.default.is_some(),
+                    "isOutput": p.is_output,
+                });
+                if let (Some(dv), Some(obj)) = (p.default, param.as_object_mut()) {
                     obj.insert("defaultValue".into(), json!(dv));
                 }
+                param
             }
-            out.push(param);
-        }
-        // advance past this param
-        while k < bytes.len() && bytes[k] != b',' {
-            k += 1;
-        }
-        i = k.saturating_add(1);
-    }
-    out
+        })
+        .collect()
 }
 
 /// Introspect procedure parameters (scalars + TVPs) including SQL types and defaults.
@@ -1655,16 +1796,19 @@ pub async fn get_mssql_procedure_signature(
     let cfg = resolve_from_maps(&json!({}), data, None)?;
     let escaped = procedure.replace('\'', "''");
 
-    // Flatten newlines so sqlcmd TSV does not split the definition across rows.
+    // Encode newlines with a sentinel so sqlcmd TSV does not split the definition across rows,
+    // yet `--` comments still end at the right place once we restore real newlines.
+    const NL_SENTINEL: &str = "<<BF_NL>>";
     let def_sql = format!(
         r#"SET NOCOUNT ON;
-SELECT REPLACE(REPLACE(ISNULL(OBJECT_DEFINITION(OBJECT_ID(N'{escaped}')), N''), CHAR(13), N' '), CHAR(10), N' ') AS def;"#
+SELECT REPLACE(REPLACE(ISNULL(OBJECT_DEFINITION(OBJECT_ID(N'{escaped}')), N''), CHAR(13), N''), CHAR(10), N'{NL_SENTINEL}') AS def;"#
     );
     let def_rows = run_query(&cfg, &def_sql).await.unwrap_or_default();
     let definition = def_rows
         .first()
         .map(|r| row_str(r, "def"))
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .replace(NL_SENTINEL, "\n");
     let parsed_defaults = parse_proc_param_defaults(&definition);
 
     // Confirm the object exists even when it has zero parameters.
@@ -1774,8 +1918,11 @@ ORDER BY p.parameter_id;"#
                 s
             }
         };
+        // sys.parameters.has_default_value is only populated for CLR procs; T-SQL defaults
+        // come from the parsed header (`parsed_default`).
         let has_default_flag =
             row_bool(row, "HasDefault") || row_bool(row, "has_default_value");
+        let is_output = row_bool(row, "IsOutput") || row_bool(row, "is_output");
         let parsed_default = parsed_defaults.get(&name).cloned();
         let has_default = has_default_flag || parsed_default.is_some();
         let default_value = parsed_default.filter(|s| !s.is_empty());
@@ -1854,7 +2001,7 @@ WHERE tt.user_type_id = TYPE_ID(N'{type_name_full}');"#
                 "precision": precision,
                 "scale": scale,
                 "hasDefault": has_default,
-                "isOutput": false,
+                "isOutput": is_output,
             });
             if let Some(dv) = default_value {
                 if let Some(obj) = param.as_object_mut() {
@@ -2853,6 +3000,52 @@ END
         assert_eq!(params[2]["defaultValue"], json!("1"));
         assert_eq!(params[3]["name"], json!("PageSize"));
         assert_eq!(params[3]["defaultValue"], json!("50"));
+    }
+
+    #[test]
+    fn body_variables_never_leak_into_defaults() {
+        let def = "CREATE PROCEDURE ai.SearchClients\n\
+            @Branches ai.BranchList READONLY, -- branch filter, e.g. 'A,B'\n\
+            @Query NVARCHAR(200),\n\
+            @Page INT = 1, /* 1-based, = default */\n\
+            @PageSize INT = 50\n\
+            WITH EXECUTE AS OWNER\n\
+            AS\n\
+            BEGIN\n\
+              DECLARE @Offset INT = (@Page - 1) * @PageSize;\n\
+              SELECT * FROM ai.Client c WHERE c.Name LIKE '%' + @Query + '%' AND c.Active = 1\n\
+              ORDER BY c.Id OFFSET @Offset ROWS FETCH NEXT @PageSize ROWS ONLY;\n\
+            END";
+        let params = parse_proc_header_params(def);
+        assert_eq!(params.len(), 4, "{params:?}");
+        assert!(params[0].readonly);
+        assert_eq!(params[0].type_raw, "ai.BranchList");
+        assert_eq!(params[1].type_raw, "NVARCHAR(200)");
+        assert_eq!(params[1].default, None);
+        assert_eq!(params[2].default.as_deref(), Some("1"));
+        assert_eq!(params[3].default.as_deref(), Some("50"));
+
+        // Same text with newlines collapsed (old sqlcmd flattening) minus line comments.
+        let flat = "CREATE PROCEDURE ai.SearchClients @Branches ai.BranchList READONLY, \
+            @Query NVARCHAR(200), @Page INT = 1, @PageSize INT = 50 \
+            AS BEGIN SELECT * FROM x WHERE a = @Query AND b = @Page; END";
+        let defaults = parse_proc_param_defaults(flat);
+        assert_eq!(defaults.len(), 2);
+        assert_eq!(defaults.get("Page").map(String::as_str), Some("1"));
+        assert!(!defaults.contains_key("Query"));
+    }
+
+    #[test]
+    fn parses_parenthesized_list_output_and_complex_defaults() {
+        let def = "CREATE PROC dbo.P (@a VARCHAR(10) = 'x,y', @b DECIMAL(18,2) = NULL OUTPUT, \
+            @c DATETIME = DATEADD(day, -1, GETDATE())) AS SELECT 1";
+        let p = parse_proc_header_params(def);
+        assert_eq!(p.len(), 3, "{p:?}");
+        assert_eq!(p[0].default.as_deref(), Some("'x,y'"));
+        assert_eq!(p[1].type_raw, "DECIMAL(18,2)");
+        assert_eq!(p[1].default.as_deref(), Some("NULL"));
+        assert!(p[1].is_output);
+        assert_eq!(p[2].default.as_deref(), Some("DATEADD(day, -1, GETDATE())"));
     }
 
     #[test]

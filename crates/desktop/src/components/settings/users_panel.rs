@@ -20,7 +20,12 @@ fn json_str(v: &serde_json::Value, key: &str) -> String {
 }
 
 fn user_id(v: &serde_json::Value) -> String {
-    json_str(v, "id")
+    let id = json_str(v, "id");
+    if id.is_empty() {
+        json_str(v, "_id")
+    } else {
+        id
+    }
 }
 
 fn user_active(v: &serde_json::Value) -> bool {

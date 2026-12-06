@@ -969,10 +969,27 @@ pub fn MssqlProcParamsEditor(
                                     }
                                     opts
                                 };
+                                // Each parameter is two table rows (meta + value). Zebra tint +
+                                // a heavy divider above every group after the first make it
+                                // obvious where one parameter ends and the next begins.
+                                let zebra = if i % 2 == 0 {
+                                    "bg-muted/30 hover:bg-muted/30"
+                                } else {
+                                    "bg-transparent hover:bg-transparent"
+                                };
+                                let meta_row_class = if i == 0 {
+                                    format!("border-b-0 {zebra}")
+                                } else {
+                                    format!(
+                                        "border-b-0 border-t-4 border-t-border/80 {zebra}"
+                                    )
+                                };
+                                let value_row_class = format!("border-b-0 {zebra}");
                                 rsx! {
                                     // Row 1: identity / type metadata
                                     TableRow {
                                         key: "{i}-{name}-meta",
+                                        class: Some(meta_row_class),
                                         TableCell {
                                             class: Some("align-middle p-1".into()),
                                             Input {
@@ -1166,9 +1183,10 @@ pub fn MssqlProcParamsEditor(
                                     }
                                     // Row 2: value fills the full width (no label)
                                     TableRow {
+                                        class: Some(value_row_class),
                                         TableCell {
                                             colspan: Some(6),
-                                            class: Some("border-t-0 p-1 pt-0".into()),
+                                            class: Some("border-t-0 p-1 pb-2 pt-0".into()),
                                             ExpressionField {
                                                 id: Some(field_id),
                                                 value: current,

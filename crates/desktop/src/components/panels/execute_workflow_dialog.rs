@@ -797,6 +797,7 @@ fn FieldSection(
                                         r#type: Some(input_ty.into()),
                                         value: current,
                                         required,
+                                        class: Some("focus-visible:border-input focus-visible:ring-0".into()),
                                         placeholder: Some(name.clone()),
                                         oninput: move |e: FormEvent| {
                                             let v = e.value();
