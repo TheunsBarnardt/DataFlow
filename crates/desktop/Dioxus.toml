@@ -17,8 +17,7 @@ script = []
 
 [web.resource.dev]
 style = []
-# Clear any stuck dioxus rebuild overlay left in the page / localStorage.
-script = ["/strip-dx-rebuild-toast.js"]
+script = []
 
 [bundle]
 identifier = "com.botflow.app"

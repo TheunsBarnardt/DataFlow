@@ -528,34 +528,49 @@ pub fn FlowCanvas(
     // ("edge"|"node", id, display name)
     let mut confirm_delete = use_signal(|| None::<(String, String, String)>);
 
+    // These three effects read each other's outputs (nodes <-> doc_nodes), and a
+    // signal write notifies subscribers even when nothing changed — so each one
+    // must only write on a real change, or they re-trigger each other forever
+    // (on WASM that freezes the page on "Loading workflow…").
+
     // Sync doc_nodes when flow deletes nodes (Backspace/Delete).
     use_effect(move || {
         let live: std::collections::HashSet<String> =
             nodes().iter().map(|n| n.id.clone()).collect();
-        doc_nodes.with_mut(|dn| {
-            dn.retain(|n| {
-                n.get("id")
-                    .and_then(|v| v.as_str())
-                    .map(|id| live.contains(id))
-                    .unwrap_or(false)
-            });
-        });
+        let is_live = |n: &serde_json::Value| {
+            n.get("id")
+                .and_then(|v| v.as_str())
+                .map(|id| live.contains(id))
+                .unwrap_or(false)
+        };
+        if doc_nodes.peek().iter().all(is_live) {
+            return;
+        }
+        doc_nodes.with_mut(|dn| dn.retain(is_live));
     });
 
     // Refresh studio data (issues/http labels) when doc_nodes change.
     use_effect(move || {
         let docs = doc_nodes();
-        nodes.with_mut(|ns| studio_data_refresh(ns, &docs));
+        let mut next = nodes.peek().clone();
+        studio_data_refresh(&mut next, &docs);
+        if *nodes.peek() != next {
+            nodes.set(next);
+        }
     });
 
     use_effect(move || {
         let logs = run_logs();
         let docs = doc_nodes();
-        nodes.with_mut(|ns| {
-            edges.with_mut(|es| {
-                apply_run_overlay(ns, es, &logs, &docs);
-            });
-        });
+        let mut next_nodes = nodes.peek().clone();
+        let mut next_edges = edges.peek().clone();
+        apply_run_overlay(&mut next_nodes, &mut next_edges, &logs, &docs);
+        if *nodes.peek() != next_nodes {
+            nodes.set(next_nodes);
+        }
+        if *edges.peek() != next_edges {
+            edges.set(next_edges);
+        }
     });
 
     let mut close_menus = move || {
