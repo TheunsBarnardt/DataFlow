@@ -13,6 +13,34 @@
     "availableInMcp": true
   },
   {
+    "name": "List clients",
+    "method": "GET",
+    "path": "v1/clients",
+    "tag": "Clients",
+    "auth": "jwt",
+    "summary": "List all clients in allowed branches (paginated)",
+    "procedure": "ai.ListClients",
+    "parameters": {
+      "Page": "={{ $json.query.page || 1 }}",
+      "PageSize": "={{ $json.query.pageSize || 50 }}"
+    },
+    "tableParameters": {
+      "Branches": {
+        "typeName": "ai.BranchList",
+        "columns": ["BranchCode"],
+        "rows": "={{ $json.branches }}"
+      }
+    },
+    "availableInMcp": true,
+    "requestQuerySchema": {
+      "type": "object",
+      "properties": {
+        "page": { "type": "integer", "minimum": 1, "default": 1 },
+        "pageSize": { "type": "integer", "minimum": 1, "maximum": 50, "default": 50 }
+      }
+    }
+  },
+  {
     "name": "Search clients",
     "method": "POST",
     "path": "v1/clients/search",

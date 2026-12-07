@@ -78,6 +78,7 @@ pub fn WorkflowEditor(
 ) -> Element {
     let mut tab = use_signal(|| EditorTab::Editor);
     let mut saving = use_signal(|| false);
+    let mut cloning = use_signal(|| false);
     let mut running = use_signal(|| false);
     let mut nodes_open = use_signal(|| false);
     let mut triggers_only = use_signal(|| false);
@@ -312,6 +313,110 @@ pub fn WorkflowEditor(
                             saving.set(false);
                         },
                         if saving() { "Saving…" } else { "Save" }
+                    }
+                    Button {
+                        size: ButtonSize::Sm,
+                        variant: ButtonVariant::Ghost,
+                        class: Some("h-8 gap-1.5".into()),
+                        disabled: cloning(),
+                        title: Some("Clone this flow as \"<name> - Copy\" and open it".to_string()),
+                        onclick: move |_| {
+                            if cloning() {
+                                return;
+                            }
+                            cloning.set(true);
+                            let toast_cb = on_toast;
+                            let open_cb = on_open_workflow;
+                            let reload_cb = on_reload;
+                            // Clone the on-screen state (including unsaved edits) without
+                            // touching the original workflow.
+                            let (mut nodes, edges) = merge_flow_into_workflow_json(
+                                doc_nodes(),
+                                doc_edges(),
+                                &flow_nodes(),
+                                &flow_edges(),
+                            );
+                            let doc = workflow_doc().unwrap_or_else(|| serde_json::json!({}));
+                            // API endpoints are registered per (project, method, path). Creating a
+                            // flow with the same path would repoint the live endpoint at the clone
+                            // and override the original, so give the clone a distinct path/operationId.
+                            for n in nodes.iter_mut() {
+                                let ty = n
+                                    .get("type")
+                                    .or_else(|| n.get("nodeType"))
+                                    .or_else(|| n.get("node_type"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                if ty != "apiEndpoint" {
+                                    continue;
+                                }
+                                if let Some(p) = n.get_mut("parameters").and_then(|p| p.as_object_mut()) {
+                                    if let Some(path) = p.get("path").and_then(|v| v.as_str()) {
+                                        let path = path.trim_end_matches('/');
+                                        if !path.is_empty() {
+                                            p.insert(
+                                                "path".into(),
+                                                serde_json::Value::String(format!("{path}-copy")),
+                                            );
+                                        }
+                                    }
+                                    if let Some(op) = p.get("operationId").and_then(|v| v.as_str()) {
+                                        if !op.is_empty() {
+                                            p.insert(
+                                                "operationId".into(),
+                                                serde_json::Value::String(format!("{op}_copy")),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            let mut body = serde_json::json!({
+                                "name": format!("{} - Copy", workflow_name()),
+                                "description": doc.get("description").cloned(),
+                                "enabled": false,
+                                "nodes": nodes,
+                                "edges": edges,
+                                "tags": doc.get("tags").cloned().unwrap_or_else(|| serde_json::json!([])),
+                                "timeSavedMinutes": doc.get("timeSavedMinutes").cloned(),
+                            });
+                            // Keep the clone in the same API project / folder / kind.
+                            if let Some(obj) = body.as_object_mut() {
+                                for key in ["apiProjectId", "kind", "folderId"] {
+                                    if let Some(v) = doc.get(key).filter(|v| !v.is_null()) {
+                                        obj.insert(key.into(), v.clone());
+                                    }
+                                }
+                            }
+                            spawn(async move {
+                                match crate::api::post_json("/api/workflows", body).await {
+                                    Ok(v) => {
+                                        let new_id = v
+                                            .get("workflow")
+                                            .map(json_id)
+                                            .unwrap_or_else(|| json_id(&v));
+                                        if let Some(cb) = toast_cb {
+                                            cb.call("Flow cloned (endpoint path suffixed -copy) — edit and Save".into());
+                                        }
+                                        if let Some(cb) = reload_cb {
+                                            cb.call(());
+                                        }
+                                        if !new_id.is_empty() {
+                                            if let Some(cb) = open_cb {
+                                                cb.call(new_id);
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if let Some(cb) = toast_cb {
+                                            cb.call(format!("Clone failed: {e}"));
+                                        }
+                                    }
+                                }
+                                cloning.set(false);
+                            });
+                        },
+                        Copy { class: Some("h-4 w-4".into()) }
+                        "Clone"
                     }
                     Button {
                         size: ButtonSize::Sm,

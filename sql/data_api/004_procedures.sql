@@ -80,6 +80,52 @@ BEGIN
 END
 GO
 
+CREATE OR ALTER PROCEDURE ai.ListClients
+    @Branches ai.BranchList READONLY,
+    @Page INT = 1,
+    @PageSize INT = 50
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET @Page = CASE WHEN @Page < 1 THEN 1 ELSE @Page END;
+    SET @PageSize = CASE WHEN @PageSize < 1 THEN 50 WHEN @PageSize > 50 THEN 50 ELSE @PageSize END;
+    IF NOT EXISTS (SELECT 1 FROM @Branches) RETURN;
+
+    -- Page first (stable order), then mint opaque client_refs only for the rows on this page.
+    DECLARE @PageRows TABLE
+    (
+        UniqueNumber VARCHAR(50) NOT NULL PRIMARY KEY,
+        Fullname NVARCHAR(MAX) NULL,
+        ClientType NVARCHAR(200) NULL,
+        BranchCode VARCHAR(50) NULL
+    );
+
+    INSERT INTO @PageRows (UniqueNumber, Fullname, ClientType, BranchCode)
+    SELECT c.UniqueNumber, MAX(c.Fullname), MAX(c.ClientType), MAX(c.BranchCode)
+    FROM ai.vw_Client c
+    INNER JOIN @Branches b ON b.BranchCode = c.BranchCode
+    WHERE c.IsCurrent = 1
+    GROUP BY c.UniqueNumber
+    ORDER BY MAX(c.Fullname), c.UniqueNumber
+    OFFSET (@Page - 1) * @PageSize ROWS FETCH NEXT @PageSize ROWS ONLY;
+
+    INSERT INTO ai.ClientRef (UniqueNumber)
+    SELECT p.UniqueNumber
+    FROM @PageRows p
+    WHERE NOT EXISTS (SELECT 1 FROM ai.ClientRef r WHERE r.UniqueNumber = p.UniqueNumber);
+
+    SELECT
+        r.ClientRef AS client_ref,
+        p.Fullname AS fullname,
+        p.ClientType AS client_type,
+        p.BranchCode AS branch_code
+    FROM @PageRows p
+    INNER JOIN ai.ClientRef r ON r.UniqueNumber = p.UniqueNumber
+    ORDER BY p.Fullname, p.UniqueNumber;
+END
+GO
+
 CREATE OR ALTER PROCEDURE ai.GetClient
     @Branches ai.BranchList READONLY,
     @ClientRef UNIQUEIDENTIFIER

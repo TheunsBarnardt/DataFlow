@@ -32,6 +32,7 @@ botflow-events = { workspace = true }
 botflow-storage = { workspace = true }
 botflow-security = { workspace = true }
 botflow-integrations = { workspace = true }
+botflow-mcp-ui = { workspace = true }
 feed-rs = { workspace = true }
 redis = { workspace = true }
 zip = { workspace = true }

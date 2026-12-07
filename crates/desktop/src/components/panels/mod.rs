@@ -28,6 +28,7 @@ mod workflow_insights;
 mod audit;
 mod login;
 mod chat;
+mod mcp_app_frame;
 
 pub use binary_viewer::{has_binary_data, BinaryViewer};
 pub use ndv_data_pane::{normalize_drag_expr, DF_DRAG_MIME};

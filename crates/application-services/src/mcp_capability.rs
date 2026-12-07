@@ -45,7 +45,7 @@ pub struct ToolSpec {
 
 impl ToolSpec {
     pub fn to_mcp_tool(&self) -> Value {
-        json!({
+        let mut tool = json!({
             "name": self.name,
             "description": self.description,
             "inputSchema": self.input_schema,
@@ -53,7 +53,12 @@ impl ToolSpec {
                 "risk": self.risk,
                 "egress": self.egress,
             }
-        })
+        });
+        // MCP Apps: link the tool to its `ui://` view (plus legacy MCP-UI key).
+        if let Some(meta) = crate::mcp_ui::tool_meta(self.name) {
+            tool["_meta"] = meta;
+        }
+        tool
     }
 }
 
@@ -145,6 +150,25 @@ pub fn builtin_tool_specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" }
+                }
+            }),
+            default_enabled: true,
+            timeout_ms: 10_000,
+            max_results: Some(200),
+            requires_context_prefs: false,
+            alt_permission: None,
+        },
+        ToolSpec {
+            name: "list_api_clients",
+            description: "List all API Integration clients (id/name/clientId/enabled/expiry/roles/MCP projects — no keys or passwords). Optional name/clientId/id filter (requires settings.manage).",
+            permission: "settings.manage",
+            risk: ToolRisk::Sensitive,
+            egress: EgressClass::Restricted,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 100 }
                 }
             }),
             default_enabled: true,

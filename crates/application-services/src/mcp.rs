@@ -1,10 +1,62 @@
 use anyhow::{anyhow, Result};
 use botflow_storage::{self as storage};
 use botflow_workflow_model::WorkflowDoc;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::time::Duration;
 
 use crate::AppState;
+
+/// Find a Respond-to-API item (`{ respond: true, … }` or `{ statusCode, body }`) inside a
+/// run output and return its `body`. Returns `None` when the output has no Respond item.
+fn respond_body_value(v: &Value) -> Option<Value> {
+    fn find(v: &Value, depth: usize) -> Option<&Map<String, Value>> {
+        if depth > 4 {
+            return None;
+        }
+        match v {
+            Value::Array(items) => items.iter().rev().find_map(|x| find(x, depth + 1)),
+            Value::Object(map) => {
+                if (map.contains_key("statusCode") && map.contains_key("body"))
+                    || map.get("respond").and_then(|r| r.as_bool()) == Some(true)
+                {
+                    return Some(map);
+                }
+                ["outputs", "main", "items", "output", "json"]
+                    .iter()
+                    .find_map(|k| map.get(*k).and_then(|c| find(c, depth + 1)))
+            }
+            _ => None,
+        }
+    }
+    find(v, 0).map(|m| m.get("body").cloned().unwrap_or(Value::Null))
+}
+
+#[cfg(test)]
+mod respond_body_tests {
+    use super::*;
+
+    #[test]
+    fn returns_body_of_respond_item() {
+        let v = json!([{
+            "respond": true,
+            "status": 200,
+            "statusCode": 200,
+            "body": [{ "client_ref": "a" }]
+        }]);
+        assert_eq!(respond_body_value(&v), Some(json!([{ "client_ref": "a" }])));
+    }
+
+    #[test]
+    fn finds_respond_under_outputs() {
+        let v = json!({ "outputs": [{ "items": [{ "respond": true, "body": { "x": 1 } }] }] });
+        assert_eq!(respond_body_value(&v), Some(json!({ "x": 1 })));
+    }
+
+    #[test]
+    fn non_respond_output_is_none() {
+        assert_eq!(respond_body_value(&json!({ "rows": [{ "a": 1 }] })), None);
+    }
+}
 
 const NODE_SCHEMAS_JSON: &str = include_str!("../../desktop/assets/node-schemas.json");
 
@@ -31,7 +83,7 @@ impl AppState {
                 "execute → execute_workflow (Mapping access type mcp + allowlist on the user/API client; unscoped principals need execute only)",
                 "execute.sql / execute.sql.write → MCP workflows containing pure SQL / mutating SQL",
                 "api.invoke → call published API projects including Data Api (same as /apis/{slug}; branch ACL per call)",
-                "settings.manage → Context preferences; list_variables values; upsert/delete variables",
+                "settings.manage → Context preferences; list_variables values; list_api_clients; upsert/delete variables",
                 "allowThirdPartyEgress defaults false — opt in before sending tool results to external model hosts"
             ],
             "toolRegistry": crate::mcp_capability::builtin_tool_specs()
@@ -228,7 +280,19 @@ impl AppState {
             .run_workflow_and_wait(id, input, Duration::from_secs(120))
             .await?;
 
-        let mut output = run.output.clone();
+        // Respond to API output is wrapped as `{ respond, status, statusCode, body }`.
+        // MCP callers (and the table viewer) want the data itself, so return `body` only.
+        let mut output = run
+            .output
+            .as_ref()
+            .and_then(respond_body_value)
+            .or_else(|| {
+                run.node_states
+                    .iter()
+                    .rev()
+                    .find_map(|n| n.output.as_ref().and_then(respond_body_value))
+            })
+            .or_else(|| run.output.clone());
         if let Some(max) = max_output_bytes {
             if let Some(ref out) = output {
                 let bytes = serde_json::to_vec(out).map(|b| b.len()).unwrap_or(0);
@@ -707,6 +771,51 @@ impl AppState {
             .collect();
         let count = credentials.len();
         Ok(json!({ "credentials": credentials, "count": count }))
+    }
+
+    /// All API Integration clients (never returns keys, passwords, or hashes).
+    pub async fn mcp_list_api_clients(&self, query: Option<&str>, limit: usize) -> Result<Value> {
+        let q = query.unwrap_or("").trim().to_lowercase();
+        let limit = limit.clamp(1, 200);
+        let rows = storage::list_instance_api_keys(&self.db).await?;
+        let total = rows.len();
+        let str_field = |row: &Value, k: &str| -> String {
+            row.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()
+        };
+        let clients: Vec<Value> = rows
+            .into_iter()
+            .filter(|row| {
+                if q.is_empty() {
+                    return true;
+                }
+                ["id", "name", "clientId", "start"]
+                    .iter()
+                    .any(|k| str_field(row, k).to_lowercase().contains(&q))
+            })
+            .take(limit)
+            .map(|row| {
+                let mappings = row
+                    .get("projectMappings")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let mcp_projects = storage::mcp_project_scope_from_mappings(&mappings);
+                json!({
+                    "id": str_field(&row, "id"),
+                    "name": str_field(&row, "name"),
+                    "clientId": str_field(&row, "clientId"),
+                    "enabled": row.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+                    "canConnect": storage::principal_can_connect(&row),
+                    "expiresAt": row.get("expiresAt").cloned().unwrap_or(Value::Null),
+                    "createdAt": row.get("createdAt").cloned().unwrap_or(Value::Null),
+                    "roleIds": row.get("roleIds").cloned().unwrap_or(json!([])),
+                    "companyId": row.get("companyId").cloned().unwrap_or(Value::Null),
+                    "mcpProjects": mcp_projects,
+                })
+            })
+            .collect();
+        let count = clients.len();
+        Ok(json!({ "clients": clients, "count": count, "total": total }))
     }
 
     pub async fn mcp_bind_credential(

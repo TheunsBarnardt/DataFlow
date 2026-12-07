@@ -4,6 +4,7 @@ mod context;
 mod event_poller;
 mod mcp;
 pub mod mcp_capability;
+pub use botflow_mcp_ui as mcp_ui;
 pub mod data_api;
 pub mod export_csharp_data_api;
 mod rabbitmq;
@@ -59,6 +60,38 @@ pub struct AppState {
     pub subworkflow_slots: Arc<Semaphore>,
     pub cache: RuntimeCache,
     pub mq: Option<Arc<RabbitMq>>,
+}
+
+tokio::task_local! {
+    /// Principal (user id) on whose behalf runs started inside the scope are executed.
+    static RUN_ACTOR: String;
+}
+
+/// Run `fut` so that any workflow run it starts is owned by `actor`.
+/// Runs are private to their owner: list / get / cancel / clear are all scoped by it.
+pub async fn with_run_actor<F: std::future::Future>(actor: &str, fut: F) -> F::Output {
+    RUN_ACTOR.scope(actor.to_string(), fut).await
+}
+
+/// Owner of a new run. Precedence: parent run (sub-workflow) → explicit scope →
+/// authenticated `jwt.sub` in the input → the workflow's creator (webhook / schedule / error triggers).
+fn resolve_run_actor(wf: &WorkflowDoc, input: &Value, parent_actor: Option<String>) -> Option<String> {
+    let non_empty = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
+    parent_actor
+        .filter(|s| !s.is_empty())
+        .or_else(|| RUN_ACTOR.try_with(|a| a.clone()).ok().filter(|s| !s.is_empty()))
+        .or_else(|| {
+            let obj = match input {
+                Value::Object(_) => Some(input),
+                Value::Array(a) => a.first(),
+                _ => None,
+            }?;
+            obj.get("jwt")
+                .and_then(|j| j.get("sub"))
+                .and_then(|v| v.as_str())
+                .and_then(non_empty)
+        })
+        .or_else(|| wf.created_by.as_deref().and_then(non_empty))
 }
 
 fn lean_node_state(ns: &botflow_workflow_model::NodeRunState) -> botflow_workflow_model::NodeRunState {
@@ -816,7 +849,7 @@ impl AppState {
         let ok = storage::delete_workflow(&self.db, id).await?;
         if ok {
             // Clear run history for this workflow; keep audit trail via record_change below.
-            let _ = storage::delete_runs(&self.db, Some(id)).await;
+            let _ = storage::delete_runs(&self.db, Some(id), None).await;
             let _ = storage::record_change(
                 &self.db,
                 actor_id,
@@ -940,6 +973,11 @@ impl AppState {
             .ok_or_else(|| anyhow!("workflow not found"))?;
         let credentials = self.resolve_credentials_for_nodes(&wf.nodes).await;
         let services = self.runtime_services_owned();
+        let parent_actor = match parent_run_id.filter(|s| !s.is_empty()) {
+            Some(pid) => self.run_actor_of(pid).await,
+            None => None,
+        };
+        let actor = resolve_run_actor(&wf, &input, parent_actor);
         let handle = self
             .scheduler
             .execute_with_credentials_and_services(
@@ -953,6 +991,7 @@ impl AppState {
             .map_err(|e| anyhow!(e))?;
         {
             let mut guard = handle.run.lock().await;
+            guard.actor = actor;
             if let Some(pid) = parent_run_id.filter(|s| !s.is_empty()) {
                 guard.parent_run_id = Some(pid.to_string());
             }
@@ -1059,6 +1098,7 @@ impl AppState {
             .ok_or_else(|| anyhow!("workflow not found"))?;
         let credentials = self.resolve_credentials_for_nodes(&wf.nodes).await;
         let services = self.runtime_services_owned();
+        let actor = resolve_run_actor(&wf, &input, None);
         let handle = self
             .scheduler
             .execute_with_credentials_and_services(
@@ -1070,6 +1110,7 @@ impl AppState {
             )
             .await
             .map_err(|e| anyhow!(e))?;
+        handle.run.lock().await.actor = actor;
         let mut run = handle.run.lock().await.clone();
         run = storage::insert_run(&self.db, run).await?;
         {
@@ -1311,14 +1352,58 @@ impl AppState {
         storage::get_run_step(&self.db, id, index).await
     }
 
-    pub async fn list_runs(&self, workflow_id: Option<&str>) -> Result<Vec<RunDoc>> {
-        storage::list_runs_lean(&self.db, workflow_id, 100).await
+    /// Runs started by `actor` only — run history is private to each principal.
+    pub async fn list_runs(&self, workflow_id: Option<&str>, actor: &str) -> Result<Vec<RunDoc>> {
+        if actor.is_empty() {
+            return Ok(Vec::new());
+        }
+        storage::list_runs_lean(&self.db, workflow_id, 100, Some(actor)).await
     }
 
-    /// Broader run fetch for Insights (current + previous period).
+    /// Broader run fetch for Insights (current + previous period), scoped to `actor`.
     /// Lean projection — insights only need status / timestamps / workflowId.
-    pub async fn list_runs_for_insights(&self) -> Result<Vec<RunDoc>> {
-        storage::list_runs_lean(&self.db, None, 5_000).await
+    pub async fn list_runs_for_insights(&self, actor: &str) -> Result<Vec<RunDoc>> {
+        if actor.is_empty() {
+            return Ok(Vec::new());
+        }
+        storage::list_runs_lean(&self.db, None, 5_000, Some(actor)).await
+    }
+
+    /// Delete `actor`'s own runs (optionally for one workflow). Other principals' runs are untouched.
+    pub async fn clear_runs(&self, workflow_id: Option<&str>, actor: &str) -> Result<u64> {
+        if actor.is_empty() {
+            return Ok(0);
+        }
+        storage::delete_runs(&self.db, workflow_id, Some(actor)).await
+    }
+
+    /// Owner (`actor`) of a run — in-memory first, then the persisted document.
+    async fn run_actor_of(&self, run_id: &str) -> Option<String> {
+        let handle = {
+            let guard = self.active_runs.read().await;
+            guard.get(run_id).cloned()
+        };
+        if let Some(h) = handle {
+            if let Ok(guard) = tokio::time::timeout(Duration::from_millis(250), h.run.lock()).await {
+                return guard.actor.clone();
+            }
+        }
+        storage::get_run_summary(&self.db, run_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| r.actor)
+    }
+
+    /// Whether run `run_id` was started by `actor`. Unknown runs and runs without an owner are not owned by anyone.
+    pub async fn run_owned_by(&self, run_id: &str, actor: &str) -> bool {
+        if actor.is_empty() || run_id.is_empty() {
+            return false;
+        }
+        match self.run_actor_of(run_id).await {
+            Some(owner) => owner == actor,
+            None => false,
+        }
     }
 }
 

@@ -111,9 +111,9 @@ fn status_badge(status: &str) -> Markup {
     html! { span class=(class) { (status) } }
 }
 
-async fn dashboard(State(state): State<HttpState>, _user: AuthUser) -> Html<String> {
+async fn dashboard(State(state): State<HttpState>, user: AuthUser) -> Html<String> {
     let wf_count = state.app.list_workflows().await.map(|w| w.len()).unwrap_or(0);
-    let run_count = state.app.list_runs(None).await.map(|r| r.len()).unwrap_or(0);
+    let run_count = state.app.list_runs(None, &user.sub).await.map(|r| r.len()).unwrap_or(0);
     let node_count = state.app.registry.list_metadata().len();
     html_page(
         "Dashboard",
@@ -239,7 +239,7 @@ fn form_error(title: &str, err: &str, json: &str, action: &str) -> Response {
 
 async fn workflow_page(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
     match state.app.get_workflow(&id).await {
@@ -247,7 +247,7 @@ async fn workflow_page(
             let json = serde_json::to_string_pretty(&wf).unwrap_or_else(|_| "{}".into());
             let runs = state
                 .app
-                .list_runs(Some(&id))
+                .list_runs(Some(&id), &user.sub)
                 .await
                 .unwrap_or_default();
             html_page(
@@ -319,13 +319,14 @@ async fn save_workflow_form(
 
 async fn run_workflow_form(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
-    match state
-        .app
-        .run_workflow(&id, json!({ "from": "ui" }))
-        .await
+    match botflow_application_services::with_run_actor(
+        &user.sub,
+        state.app.run_workflow(&id, json!({ "from": "ui" })),
+    )
+    .await
     {
         Ok(run) => {
             let rid = run.id.unwrap_or_default();
@@ -344,8 +345,8 @@ async fn delete_workflow_form(
     Redirect::to("/ui/workflows").into_response()
 }
 
-async fn runs_page(State(state): State<HttpState>, _user: AuthUser) -> Html<String> {
-    let runs = state.app.list_runs(None).await.unwrap_or_default();
+async fn runs_page(State(state): State<HttpState>, user: AuthUser) -> Html<String> {
+    let runs = state.app.list_runs(None, &user.sub).await.unwrap_or_default();
     html_page(
         "Runs",
         html! {
@@ -388,9 +389,12 @@ async fn runs_page(State(state): State<HttpState>, _user: AuthUser) -> Html<Stri
 
 async fn run_page(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
+    if !state.app.run_owned_by(&id, &user.sub).await {
+        return (StatusCode::NOT_FOUND, "run not found").into_response();
+    }
     match state.app.get_run(&id).await {
         Ok(Some(run)) => {
             let ui = run.to_ui_json();

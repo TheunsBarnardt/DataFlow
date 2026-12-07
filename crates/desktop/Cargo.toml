@@ -23,6 +23,7 @@ dioxus-flow = "0.1.3"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
+botflow-mcp-ui = { workspace = true }
 tw_merge = "0.1.22"
 uuid = { workspace = true }
 

@@ -1,0 +1,8 @@
+[package]
+name = "botflow-mcp-ui"
+version.workspace = true
+edition.workspace = true
+description = "MCP Apps / MCP-UI resources shared by the MCP server and the studio chat (wasm-safe)"
+
+[dependencies]
+serde_json = { workspace = true }

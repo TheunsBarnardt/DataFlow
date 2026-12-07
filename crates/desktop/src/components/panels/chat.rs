@@ -2,8 +2,9 @@ use dioxus::prelude::*;
 
 use crate::components::icons::{
     ArrowUp, Bot, ChevronDown, ChevronLeft, FileText, Folder, Globe, History, PanelRight,
-    Paperclip, Pencil, Trash2, Wrench, X,
+    Paperclip, Pencil, Search, Trash2, Wrench, X,
 };
+use crate::components::panels::mcp_app_frame::{table_from_tool_content, McpAppFrame};
 use crate::components::panels::{json_id, json_string};
 use crate::components::ui::{
     Alert, AlertDescription, AlertVariant, Attachment, AttachmentAction, AttachmentActions,
@@ -412,14 +413,8 @@ pub fn ChatPanel(
     let mut err = use_signal(|| None::<String>);
     let mut pending_attachment = use_signal(|| None::<String>);
     let mut confirm_clear_history = use_signal(|| false);
-    // Home defaults to Plan so users can design before creating; editor defaults to Agent.
-    let mut chat_mode = use_signal(|| {
-        if home_mode {
-            ChatMode::Plan
-        } else {
-            ChatMode::Agent
-        }
-    });
+    // Agent is the default everywhere (home and editor); users can switch to Plan.
+    let mut chat_mode = use_signal(|| ChatMode::Agent);
 
     let wf_id = workflow_id.clone().unwrap_or_default();
 
@@ -1025,6 +1020,18 @@ pub fn ChatPanel(
                                                     "Create an API project"
                                                 }
                                                 Button {
+                                                    variant: ButtonVariant::Secondary,
+                                                    size: ButtonSize::Sm,
+                                                    class: Some("justify-start sm:justify-center".into()),
+                                                    onclick: move |_| {
+                                                        send_starter.call(Some(
+                                                            "Query data: list my Otto1890 clients".into(),
+                                                        ));
+                                                    },
+                                                    Search { class: Some("mr-1.5 h-4 w-4".into()) }
+                                                    "Query data"
+                                                }
+                                                Button {
                                                     variant: ButtonVariant::Outline,
                                                     size: ButtonSize::Sm,
                                                     class: Some("justify-start sm:justify-center".into()),
@@ -1177,7 +1184,12 @@ pub fn ChatPanel(
                                                                         );
                                                                     let open_wf_btn = on_open_workflow;
                                                                     let open_api_btn = on_open_api_project;
+                                                                    // MCP-UI: styled table for run results (raw JSON stays in the details below).
+                                                                    let ui_table = table_from_tool_content(&tool.content);
                                                                     rsx! {
+                                                                        if let Some(table) = ui_table {
+                                                                            McpAppFrame { key: "{tool.id}-ui", table }
+                                                                        }
                                                                         details { key: "{tool.id}", class: "w-full min-w-0",
                                                                             summary { class: "list-none marker:content-none",
                                                                                 Marker {
@@ -1324,7 +1336,7 @@ pub fn ChatPanel(
                                             button {
                                                 r#type: "button",
                                                 class: if is_plan {
-                                                    "rounded px-2 py-0.5 text-[11px] font-medium bg-background text-foreground shadow-sm"
+                                                    "rounded px-2 py-0.5 text-[11px] font-medium bg-primary text-primary-foreground shadow-sm"
                                                 } else {
                                                     "rounded px-2 py-0.5 text-[11px] font-medium text-muted-foreground hover:text-foreground"
                                                 },
@@ -1334,7 +1346,7 @@ pub fn ChatPanel(
                                             button {
                                                 r#type: "button",
                                                 class: if !is_plan {
-                                                    "rounded px-2 py-0.5 text-[11px] font-medium bg-background text-foreground shadow-sm"
+                                                    "rounded px-2 py-0.5 text-[11px] font-medium bg-primary text-primary-foreground shadow-sm"
                                                 } else {
                                                     "rounded px-2 py-0.5 text-[11px] font-medium text-muted-foreground hover:text-foreground"
                                                 },

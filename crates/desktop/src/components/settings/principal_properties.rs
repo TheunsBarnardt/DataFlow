@@ -570,7 +570,7 @@ pub fn MappingPage(
                             "API endpoint workflows. None checked = all in project (HTTP + mcp)."
                         }
                     }
-                    div { class: "min-h-0 flex-1 space-y-0.5 overflow-y-auto p-2",
+                    div { class: "min-h-0 flex-1 space-y-0.5 overflow-y-auto px-2 pb-2 pt-0",
                         if eps_for_sel.is_empty() {
                             p { class: "px-1 py-2 text-xs text-muted-foreground", "No endpoints for this project." }
                         } else {
@@ -580,7 +580,7 @@ pub fn MappingPage(
                                 let all_ids: Vec<String> =
                                     eps_for_sel.iter().map(|e| e.id.clone()).collect();
                                 rsx! {
-                                    label { class: "sticky top-0 z-10 mb-0.5 flex items-center gap-2 border-b bg-background px-1 py-1.5 text-sm",
+                                    label { class: "sticky top-0 z-10 -mx-2 mb-0.5 flex items-center gap-2 border-b bg-background px-3 py-2 text-sm",
                                         Checkbox {
                                             checked: all_eps_checked,
                                             disabled: disabled,
@@ -655,7 +655,7 @@ pub fn MappingPage(
                             "Non-endpoint workflows linked to this project. Shared with mcp."
                         }
                     }
-                    div { class: "min-h-0 flex-1 space-y-0.5 overflow-y-auto p-2",
+                    div { class: "min-h-0 flex-1 space-y-0.5 overflow-y-auto px-2 pb-2 pt-0",
                         if flows_for_sel.is_empty() {
                             p { class: "px-1 py-2 text-xs text-muted-foreground", "No linked flows." }
                         } else {
@@ -665,7 +665,7 @@ pub fn MappingPage(
                                 let all_ids: Vec<String> =
                                     flows_for_sel.iter().map(|f| f.id.clone()).collect();
                                 rsx! {
-                                    label { class: "sticky top-0 z-10 mb-0.5 flex items-center gap-2 border-b bg-background px-1 py-1.5 text-sm",
+                                    label { class: "sticky top-0 z-10 -mx-2 mb-0.5 flex items-center gap-2 border-b bg-background px-3 py-2 text-sm",
                                         Checkbox {
                                             checked: all_flows_checked,
                                             disabled: disabled,

@@ -683,26 +683,84 @@ After tool results are returned in a follow-up message, continue until you can s
     , tools = tools_json)
 }
 
+/// The prompt is passed as a single command-line argument. Windows rejects command lines over
+/// 32,767 UTF-16 units ("The filename or extension is too long", os error 206), so keep a margin
+/// for the program path, flags and quote escaping.
+const MAX_CMDLINE_PROMPT: usize = 29_000;
+/// A single transcript entry (e.g. a big node schema or query result) never gets more than this.
+const MAX_ENTRY_CHARS: usize = 6_000;
+
+/// Length the prompt will occupy on a Windows command line: every `"` is escaped as `\"`
+/// and a backslash may need doubling, so count those twice.
+fn cmdline_len(s: &str) -> usize {
+    s.chars()
+        .map(|c| if c == '"' || c == '\\' { 2 } else { 1 })
+        .sum()
+}
+
+fn truncate_entry(content: &str, max_chars: usize) -> String {
+    if content.chars().count() <= max_chars {
+        return content.to_string();
+    }
+    let kept: String = content.chars().take(max_chars).collect();
+    format!(
+        "{kept}\n…[truncated {} characters to fit the CLI prompt limit]",
+        content.chars().count() - max_chars
+    )
+}
+
 /// Build the prompt for one CLI round (system + transcript + protocol).
+///
+/// The transcript is trimmed to fit [`MAX_CMDLINE_PROMPT`]: oversized entries are truncated and
+/// the oldest turns are dropped first, always keeping the most recent one.
 pub fn build_round_prompt(
     system: &str,
     history: &[(String, String)],
     tools_json: &Value,
 ) -> String {
-    let mut prompt = String::new();
-    prompt.push_str(system);
-    prompt.push_str(&protocol_system_suffix(tools_json));
-    prompt.push_str("\n\n## Conversation\n");
-    for (role, content) in history {
-        prompt.push_str("### ");
-        prompt.push_str(role);
-        prompt.push('\n');
-        prompt.push_str(content);
-        prompt.push_str("\n\n");
+    let head = format!("{system}{}\n\n## Conversation\n", protocol_system_suffix(tools_json));
+    let tail =
+        "Respond now with a single JSON object as specified in the Otto1890 Flow response protocol.\n";
+    let omitted_note = "[earlier conversation omitted to fit the CLI prompt limit]\n\n";
+
+    let blocks: Vec<String> = history
+        .iter()
+        .map(|(role, content)| {
+            format!("### {role}\n{}\n\n", truncate_entry(content, MAX_ENTRY_CHARS))
+        })
+        .collect();
+
+    let fixed = cmdline_len(&head) + cmdline_len(tail) + cmdline_len(omitted_note);
+    let mut budget = MAX_CMDLINE_PROMPT.saturating_sub(fixed);
+
+    // Newest first; the latest block is always kept (shrunk if it alone is too big).
+    let mut kept: Vec<String> = Vec::new();
+    let mut dropped = false;
+    for (i, block) in blocks.iter().enumerate().rev() {
+        let len = cmdline_len(block);
+        if len <= budget {
+            budget -= len;
+            kept.push(block.clone());
+        } else if kept.is_empty() {
+            let shrunk = truncate_entry(block, (budget / 2).max(500));
+            kept.push(shrunk);
+            dropped = i > 0;
+            break;
+        } else {
+            dropped = true;
+            break;
+        }
     }
-    prompt.push_str(
-        "Respond now with a single JSON object as specified in the Otto1890 Flow response protocol.\n",
-    );
+    kept.reverse();
+
+    let mut prompt = head;
+    if dropped {
+        prompt.push_str(omitted_note);
+    }
+    for b in &kept {
+        prompt.push_str(b);
+    }
+    prompt.push_str(tail);
     prompt
 }
 
@@ -877,6 +935,37 @@ fn extract_json_object(text: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn round_prompt_stays_under_windows_cmdline_limit() {
+        let tools = json!([{ "type": "function", "function": { "name": "t", "description": "\"quoted\" \\ text" } }]);
+        let big = "{\"k\":\"v\"}".repeat(20_000);
+        let history: Vec<(String, String)> = (0..12)
+            .map(|i| ("tool".to_string(), format!("[tool {i}] {big}")))
+            .chain(std::iter::once(("user".to_string(), "latest question".to_string())))
+            .collect();
+        let p = build_round_prompt("system", &history, &tools);
+        assert!(cmdline_len(&p) <= MAX_CMDLINE_PROMPT + 200, "len {}", cmdline_len(&p));
+        assert!(p.contains("latest question"));
+        assert!(p.contains("earlier conversation omitted"));
+        assert!(p.contains("truncated"));
+    }
+
+    #[test]
+    fn small_round_prompt_is_untouched() {
+        let history = vec![("user".to_string(), "hi".to_string())];
+        let p = build_round_prompt("sys", &history, &json!([]));
+        assert!(p.contains("### user\nhi"));
+        assert!(!p.contains("omitted"));
+    }
+
+    #[test]
+    fn real_agent_prompts_leave_room_for_conversation() {
+        // Fixed part (system + protocol + tool defs) must be well under the limit.
+        let tools = json!([]);
+        let base = cmdline_len(&build_round_prompt("", &[], &tools));
+        assert!(base < 5_000, "{base}");
+    }
 
     #[test]
     fn parses_message_envelope() {

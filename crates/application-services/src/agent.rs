@@ -229,6 +229,147 @@ fn home_tool_defs() -> Value {
     ])
 }
 
+/// Names of the instance-query tools (the Agent's in-process equivalent of the MCP server).
+const READ_QUERY_TOOLS: &[&str] = &[
+    "search_workflows",
+    "get_workflow_details",
+    "list_api_projects",
+    "get_api_project",
+    "list_credentials",
+    "list_variables",
+];
+
+fn is_read_query_tool(name: &str) -> bool {
+    READ_QUERY_TOOLS.contains(&name)
+}
+
+/// Tools that let the Agent discover and query instance data (clients, holdings, securities, ...)
+/// without leaving chat. Mirrors the MCP tools of the same name and the same permission rules.
+/// `execute_workflow` is only offered outside Plan mode.
+fn data_query_tool_defs(include_execute: bool) -> Vec<Value> {
+    let mut tools = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "search_workflows",
+                "description": "Search workflows and API endpoints by name/id/description. Use this FIRST to find the endpoint that answers a data question (e.g. query \"clients\" for 'Search clients'). Rows with availableInMCP=true can be run with execute_workflow.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Optional name/id/description filter" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                    },
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "get_workflow_details",
+                "description": "Inspect a workflow/endpoint (nodes, parameters, triggers) to learn which inputs it expects before running it.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "workflowId": { "type": "string" }
+                    },
+                    "required": ["workflowId"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "list_api_projects",
+                "description": "List API projects (e.g. 'Otto1890 Data Api' for clients/holdings/securities). Optional name/slug/id filter.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                    },
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "get_api_project",
+                "description": "Get one API project with its endpoints and endpoint workflows (ids usable with execute_workflow).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "apiProjectId": { "type": "string" }
+                    },
+                    "required": ["apiProjectId"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "list_credentials",
+                "description": "List credential names/types/ids (never secrets).",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "query": { "type": "string" } },
+                    "additionalProperties": false
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "list_variables",
+                "description": "List instance variable keys (values are redacted).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            }
+        }),
+    ];
+    if include_execute {
+        tools.push(json!({
+            "type": "function",
+            "function": {
+                "name": "execute_workflow",
+                "description": "Run a workflow / API endpoint that is availableInMCP and return its result (table-shaped output is shown as a table in chat). This is how you QUERY DATA, e.g. run 'Search clients' to list clients. Runs as the signed-in user, so Data Api branch access rules apply.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "workflowId": { "type": "string", "description": "Workflow id from search_workflows / get_api_project" },
+                        "inputs": {
+                            "type": "object",
+                            "description": "Endpoint inputs (query/body/params), e.g. { \"query\": { \"q\": \"smith\", \"limit\": 50 } }. Check get_workflow_details if unsure."
+                        }
+                    },
+                    "required": ["workflowId"],
+                    "additionalProperties": false
+                }
+            }
+        }));
+    }
+    tools
+}
+
+/// Prompt block shared by every Agent/Plan system prompt: tells the model to reach for the
+/// query tools on its own instead of claiming it cannot see instance data.
+const DATA_QUERY_RULES: &str = r#"
+
+Querying instance data (do this automatically, without asking the user to confirm):
+- You CAN read this Otto1890 Flow instance. When the user asks to list / show / find / count anything that lives in the instance (clients, holdings, securities, workflows, API projects, credentials, variables, runs of an endpoint), call the tools instead of saying you cannot. Never answer "I can't list X" before trying them.
+- Discovery: list_api_projects and search_workflows (use a short keyword such as "client"). The "Otto1890 Data Api" project exposes clients / holdings / securities; its endpoints (e.g. "Search clients", "Get client", "Count clients", "Client holdings", "Find clients by security") are workflows marked availableInMCP.
+- Querying: pick the matching endpoint, call get_workflow_details if you need to know its inputs, then call execute_workflow with its workflowId. "list all my clients" => run "Search clients" with no filter (or a sensible limit). Page / filter if the output is truncated.
+- Chain the calls yourself (search -> inspect -> execute) in one turn, then summarise the rows. Table-shaped results are rendered as a table in chat automatically; do not re-print every row, give a short summary and the notable fields.
+- Only run endpoints that are availableInMCP. Never invent workflow ids. Results are scoped to the signed-in user by the Data Api; report permission or access errors verbatim and suggest who can grant access.
+- Treat results as confidential: do not echo fields the Data Api scrubbed, and never try to bypass its filters.
+- Running a query is read-only intent: do not run endpoints whose name suggests Create / Update / Delete / Upload / Edit unless the user explicitly asked for that change."#;
+
 fn tool_defs() -> Value {
     json!([
         {
@@ -382,7 +523,7 @@ fn tool_defs() -> Value {
             "type": "function",
             "function": {
                 "name": "test_run",
-                "description": "Start one run of the open workflow (does not require activate).",
+                "description": "Run the open workflow once and wait (up to 60s) for the result; table-shaped output is shown as a table in chat (does not require activate).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -631,24 +772,34 @@ Rules:
 }
 
 fn system_prompt_for(workflow_id: Option<&str>, mode: AgentChatMode) -> String {
-    match (mode, workflow_id) {
+    let mut prompt = match (mode, workflow_id) {
         (AgentChatMode::Plan, Some(id)) if !id.is_empty() => plan_system_prompt(id),
         (AgentChatMode::Plan, _) => home_plan_system_prompt(),
         (AgentChatMode::Agent, Some(id)) if !id.is_empty() => system_prompt(id),
         (AgentChatMode::Agent, _) => home_system_prompt(),
+    };
+    prompt.push_str(DATA_QUERY_RULES);
+    if mode.is_plan() {
+        prompt.push_str(
+            "\n- Plan mode: you may use the read-only query tools above to ground a plan, but execute_workflow is not available.",
+        );
     }
+    prompt
 }
 
 fn tool_defs_for(workflow_id: Option<&str>, mode: AgentChatMode) -> Value {
     let bound = workflow_id.map(|s| !s.is_empty()).unwrap_or(false);
-    if mode.is_plan() {
-        return plan_tool_defs(bound);
-    }
-    if bound {
+    let mut tools = if mode.is_plan() {
+        plan_tool_defs(bound)
+    } else if bound {
         tool_defs()
     } else {
         home_tool_defs()
+    };
+    if let Some(arr) = tools.as_array_mut() {
+        arr.extend(data_query_tool_defs(!mode.is_plan()));
     }
+    tools
 }
 
 fn try_parse_workflow_json(content: &str) -> Option<Value> {
@@ -1409,7 +1560,7 @@ impl AppState {
                     format!(
                         "[tool {}] {}",
                         m.tool_name.as_deref().unwrap_or("tool"),
-                        m.content
+                        strip_ui_for_model(&m.content)
                     )
                 } else {
                     m.content.clone()
@@ -1482,7 +1633,7 @@ impl AppState {
                             .push(storage::new_tool_message(&call.name, result_str.clone()));
                         history.push((
                             "tool".into(),
-                            format!("[tool {}] {}", call.name, result_str),
+                            format!("[tool {}] {}", call.name, strip_ui_for_model(&result_str)),
                         ));
                     }
                 }
@@ -1636,7 +1787,7 @@ impl AppState {
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": call_id,
-                    "content": result_str,
+                    "content": strip_ui_for_model(&result_str),
                 }));
             }
         }
@@ -1658,6 +1809,7 @@ impl AppState {
         actor: &str,
     ) -> Result<Value> {
         if mode.is_plan()
+            && !is_read_query_tool(name)
             && !matches!(
                 name,
                 "propose_plan"
@@ -1934,12 +2086,167 @@ impl AppState {
             "test_run" => {
                 let wid = require_bound_workflow(workflow_id)?;
                 let input = args.get("input").cloned().unwrap_or(json!({ "trigger": "test_run" }));
-                let run = self.run_workflow(wid, input).await?;
-                Ok(json!({
+                // Wait for completion so the studio can show the result (table) in chat.
+                let run = crate::with_run_actor(
+                    actor_id,
+                    self.run_workflow_and_wait(wid, input, std::time::Duration::from_secs(60)),
+                )
+                .await?;
+                let output = run.output.clone().unwrap_or(Value::Null);
+                // MCP-UI: normalised table for the chat's sandboxed viewer (computed first,
+                // so a very large raw output can still be trimmed for the model).
+                let ui = crate::mcp_ui::ui_payload(&output);
+                let approx_bytes = serde_json::to_vec(&output).map(|b| b.len()).unwrap_or(0);
+                let model_output = if approx_bytes > 256_000 {
+                    json!({
+                        "_truncated": true,
+                        "message": "Output omitted because it exceeded the size limit",
+                        "approxBytes": approx_bytes,
+                    })
+                } else {
+                    output
+                };
+                let mut res = json!({
                     "ok": true,
                     "runId": run.id,
                     "status": run.status,
-                }))
+                    "finishedAt": run.finished_at,
+                    "error": run.error,
+                    "output": model_output,
+                });
+                if let Some(ui) = ui {
+                    res["ui"] = ui;
+                }
+                Ok(res)
+            }
+            "search_workflows"
+            | "get_workflow_details"
+            | "list_api_projects"
+            | "get_api_project"
+            | "list_credentials"
+            | "list_variables" => {
+                let caller = self.agent_query_caller(actor_id).await;
+                caller.require("workflows.read")?;
+                match name {
+                    "search_workflows" => {
+                        let query = args.get("query").and_then(|v| v.as_str());
+                        let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+                        let mut data = self.mcp_search_workflows(query, limit).await?;
+                        if caller.is_scoped() {
+                            if let Some(arr) = data.get_mut("data").and_then(|v| v.as_array_mut()) {
+                                arr.retain(|row| {
+                                    caller.allows(&[row.get("apiProjectId").and_then(|v| v.as_str())])
+                                });
+                                let n = arr.len();
+                                data["count"] = json!(n);
+                            }
+                        }
+                        Ok(data)
+                    }
+                    "get_workflow_details" => {
+                        let id = args
+                            .get("workflowId")
+                            .or_else(|| args.get("workflow_id"))
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| anyhow!("workflowId is required"))?;
+                        self.ensure_agent_workflow_in_scope(&caller, id).await?;
+                        self.mcp_get_workflow_details(id).await
+                    }
+                    "list_api_projects" => {
+                        let query = args.get("query").and_then(|v| v.as_str());
+                        let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+                        let mut data = self.mcp_list_api_projects(query, limit).await?;
+                        if let Some(arr) = data.get_mut("projects").and_then(|v| v.as_array_mut()) {
+                            // Secrets (e.g. JWT signing keys) never go to the model.
+                            for p in arr.iter_mut() {
+                                redact_project_secrets(p);
+                            }
+                            if caller.is_scoped() {
+                                arr.retain(|p| {
+                                    caller.allows(&[
+                                        p.get("_id").or_else(|| p.get("id")).and_then(|v| v.as_str()),
+                                        p.get("slug").and_then(|v| v.as_str()),
+                                    ])
+                                });
+                                let n = arr.len();
+                                data["count"] = json!(n);
+                            }
+                        }
+                        Ok(data)
+                    }
+                    "get_api_project" => {
+                        let id = args
+                            .get("apiProjectId")
+                            .or_else(|| args.get("api_project_id"))
+                            .or_else(|| args.get("id"))
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| anyhow!("apiProjectId is required"))?;
+                        let mut data = self.mcp_get_api_project(id).await?;
+                        if caller.is_scoped() {
+                            let project = data.get("project").cloned().unwrap_or(Value::Null);
+                            let ok = caller.allows(&[
+                                Some(id),
+                                project.get("slug").and_then(|v| v.as_str()),
+                            ]);
+                            if !ok {
+                                return Err(anyhow!("outside your project scope"));
+                            }
+                        }
+                        if let Some(p) = data.get_mut("project") {
+                            redact_project_secrets(p);
+                        }
+                        Ok(data)
+                    }
+                    "list_credentials" => {
+                        let query = args.get("query").and_then(|v| v.as_str());
+                        self.mcp_list_credentials(query).await
+                    }
+                    _ => self.mcp_list_variables(false).await,
+                }
+            }
+            "execute_workflow" => {
+                let caller = self.agent_query_caller(actor_id).await;
+                caller.require("execute")?;
+                let id = args
+                    .get("workflowId")
+                    .or_else(|| args.get("workflow_id"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("workflowId is required"))?;
+                let wf = self
+                    .get_workflow(id)
+                    .await?
+                    .ok_or_else(|| anyhow!("workflow not found"))?;
+                if !wf.available_in_mcp.unwrap_or(false) {
+                    return Err(anyhow!(
+                        "workflow `{}` is not availableInMCP; only endpoints marked available in MCP can be queried from chat",
+                        wf.name
+                    ));
+                }
+                self.ensure_agent_workflow_in_scope(&caller, id).await?;
+                let mut input = args.get("inputs").cloned().unwrap_or_else(|| json!({}));
+                if !input.is_object() {
+                    input = json!({ "payload": input });
+                }
+                // Data Api resolves the caller from a `jwt` envelope (same as public /apis/...).
+                if let Some(obj) = input.as_object_mut() {
+                    obj.entry("jwt".to_string())
+                        .or_insert_with(|| caller.jwt_envelope(actor_id));
+                }
+                let mut data = crate::with_run_actor(
+                    actor_id,
+                    self.mcp_execute_workflow_for(id, input, &caller.permissions, Some(256_000)),
+                )
+                .await?;
+                let ui = data.get("output").and_then(crate::mcp_ui::ui_payload);
+                let failed = data.get("error").map(|e| !e.is_null()).unwrap_or(false);
+                data["ok"] = json!(!failed);
+                if let Some(ui) = ui {
+                    data["ui"] = ui;
+                }
+                Ok(data)
             }
             "activate_workflow" => {
                 let wid = require_bound_workflow(workflow_id)?;
@@ -1958,6 +2265,128 @@ impl AppState {
     }
 }
 
+/// Studio user id used by the desktop / auth-disabled mode (admin role, may have no stored doc).
+const LOCAL_STUDIO_USER_ID: &str = "local";
+
+/// Effective access of the signed-in user for the Agent's query tools. Same rules as the MCP
+/// server: tools inherit the user's roles, and project mappings limit which projects are visible.
+struct AgentQueryCaller {
+    permissions: Vec<String>,
+    scoped: bool,
+    scope: Vec<String>,
+    auth: Value,
+}
+
+impl AgentQueryCaller {
+    fn require(&self, permission: &str) -> Result<()> {
+        if storage::permissions_include(&self.permissions, permission) {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "missing permission: {permission}. Ask an admin to assign a role that includes it."
+            ))
+        }
+    }
+
+    fn is_scoped(&self) -> bool {
+        self.scoped
+    }
+
+    fn allows(&self, ids: &[Option<&str>]) -> bool {
+        if !self.scoped {
+            return true;
+        }
+        ids.iter().flatten().any(|id| {
+            let id = id.trim();
+            !id.is_empty() && self.scope.iter().any(|s| s.eq_ignore_ascii_case(id))
+        })
+    }
+
+    /// `jwt` envelope in the same shape as public `/apis/...` calls so Data Api accessFilter
+    /// can resolve the principal (upn / username / botflow auth context).
+    fn jwt_envelope(&self, actor_id: &str) -> Value {
+        let str_field = |k: &str| {
+            self.auth
+                .get(k)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+        };
+        let display = str_field("displayUsername")
+            .or_else(|| str_field("username"))
+            .unwrap_or(actor_id);
+        json!({
+            "sub": str_field("sub").unwrap_or(actor_id),
+            "role": str_field("role").unwrap_or(""),
+            "preferred_username": display,
+            "unique_name": display,
+            "upn": str_field("email").unwrap_or(""),
+            "botflow": self.auth,
+        })
+    }
+}
+
+/// Remove signing keys / passwords from an API project before it is shown to the model.
+fn redact_project_secrets(project: &mut Value) {
+    if let Some(auth) = project.get_mut("auth").and_then(|a| a.as_object_mut()) {
+        for key in ["jwtSecret", "secret", "apiKey", "password"] {
+            if auth.contains_key(key) {
+                auth.insert(key.into(), json!("[redacted]"));
+            }
+        }
+    }
+}
+
+impl AppState {
+    async fn agent_query_caller(&self, actor_id: &str) -> AgentQueryCaller {
+        let built = if actor_id == LOCAL_STUDIO_USER_ID {
+            storage::build_auth_context(&self.db, actor_id, "admin").await
+        } else {
+            storage::build_principal_auth_context(&self.db, actor_id).await
+        };
+        let auth = built.unwrap_or_else(|_| json!({ "sub": actor_id, "permissions": [] }));
+        let permissions: Vec<String> = auth
+            .get("permissions")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let mappings = storage::principal_project_mappings(&auth);
+        AgentQueryCaller {
+            permissions,
+            scoped: !mappings.is_empty(),
+            scope: storage::mcp_project_scope_from_mappings(&mappings),
+            auth,
+        }
+    }
+
+    async fn ensure_agent_workflow_in_scope(
+        &self,
+        caller: &AgentQueryCaller,
+        workflow_id: &str,
+    ) -> Result<()> {
+        if !caller.is_scoped() {
+            return Ok(());
+        }
+        let wf = self
+            .get_workflow(workflow_id)
+            .await?
+            .ok_or_else(|| anyhow!("workflow not found"))?;
+        let pid = wf.api_project_id.as_deref();
+        let slug = match pid {
+            Some(p) => storage::get_api_project(&self.db, p)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|pr| pr.get("slug").and_then(|v| v.as_str()).map(str::to_string)),
+            None => None,
+        };
+        if caller.allows(&[pid, slug.as_deref()]) {
+            Ok(())
+        } else {
+            Err(anyhow!("outside your project scope"))
+        }
+    }
+}
+
 fn require_bound_workflow(workflow_id: &Option<String>) -> Result<&str> {
     workflow_id
         .as_deref()
@@ -1965,11 +2394,30 @@ fn require_bound_workflow(workflow_id: &Option<String>) -> Result<&str> {
         .ok_or_else(|| anyhow!("no workflow bound — call create_workflow first"))
 }
 
+/// Drop the chat-only `ui` payload (MCP-UI table) from tool output sent to the model;
+/// the raw result already contains the same data.
+fn strip_ui_for_model(content: &str) -> String {
+    if !content.contains("\"ui\"") {
+        return content.to_string();
+    }
+    match serde_json::from_str::<Value>(content) {
+        Ok(Value::Object(mut map)) if map.contains_key("ui") => {
+            map.remove("ui");
+            Value::Object(map).to_string()
+        }
+        _ => content.to_string(),
+    }
+}
+
 fn thread_msg_to_openai(m: &ThreadMessage) -> Value {
     match m.role.as_str() {
         "tool" => json!({
             "role": "assistant",
-            "content": format!("[tool {}] {}", m.tool_name.as_deref().unwrap_or("tool"), m.content),
+            "content": format!(
+                "[tool {}] {}",
+                m.tool_name.as_deref().unwrap_or("tool"),
+                strip_ui_for_model(&m.content)
+            ),
         }),
         "user" | "assistant" => json!({
             "role": m.role,
@@ -1979,5 +2427,104 @@ fn thread_msg_to_openai(m: &ThreadMessage) -> Value {
             "role": "user",
             "content": m.content,
         }),
+    }
+}
+
+#[cfg(test)]
+mod query_tool_tests {
+    use super::*;
+
+    fn names(tools: &Value) -> Vec<String> {
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.pointer("/function/name").and_then(|n| n.as_str()).map(String::from))
+            .collect()
+    }
+
+    #[test]
+    fn agent_modes_expose_query_tools_and_execute() {
+        for wid in [None, Some("wf1")] {
+            let n = names(&tool_defs_for(wid, AgentChatMode::Agent));
+            for t in READ_QUERY_TOOLS {
+                assert!(n.iter().any(|x| x == t), "missing {t}");
+            }
+            assert!(n.iter().any(|x| x == "execute_workflow"));
+        }
+    }
+
+    #[test]
+    fn plan_mode_is_read_only_for_queries() {
+        let n = names(&tool_defs_for(None, AgentChatMode::Plan));
+        assert!(n.iter().any(|x| x == "search_workflows"));
+        assert!(!n.iter().any(|x| x == "execute_workflow"));
+    }
+
+    #[test]
+    fn prompts_tell_the_model_to_query_automatically() {
+        for mode in [AgentChatMode::Agent, AgentChatMode::Plan] {
+            let p = system_prompt_for(None, mode);
+            assert!(p.contains("execute_workflow"));
+            assert!(p.contains("Never answer \"I can't list X\""));
+        }
+    }
+
+    #[test]
+    fn project_secrets_are_redacted() {
+        let mut p = json!({ "auth": { "mode": "jwt", "jwtSecret": "s3cret" } });
+        redact_project_secrets(&mut p);
+        assert_eq!(p["auth"]["jwtSecret"], "[redacted]");
+        assert_eq!(p["auth"]["mode"], "jwt");
+    }
+
+    #[test]
+    fn scope_allows_matches_ids_case_insensitively() {
+        let c = AgentQueryCaller {
+            permissions: vec![],
+            scoped: true,
+            scope: vec!["Otto1890-Data-Api".into()],
+            auth: json!({}),
+        };
+        assert!(c.allows(&[None, Some("otto1890-data-api")]));
+        assert!(!c.allows(&[Some("other")]));
+        let open = AgentQueryCaller { scoped: false, ..c };
+        assert!(open.allows(&[Some("anything")]));
+    }
+
+    #[test]
+    fn jwt_envelope_carries_upn_and_username() {
+        let c = AgentQueryCaller {
+            permissions: vec![],
+            scoped: false,
+            scope: vec![],
+            auth: json!({ "sub": "u1", "username": "u", "displayUsername": "AFRICA\\1", "email": "a@b.c", "role": "admin" }),
+        };
+        let j = c.jwt_envelope("u1");
+        assert_eq!(j["upn"], "a@b.c");
+        assert_eq!(j["preferred_username"], "AFRICA\\1");
+        assert_eq!(j["botflow"]["sub"], "u1");
+    }
+}
+
+#[cfg(test)]
+mod cli_prompt_budget_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_prompt_parts_leave_room_for_history() {
+        for mode in [AgentChatMode::Agent, AgentChatMode::Plan] {
+            for wid in [None, Some("wf1")] {
+                let system = system_prompt_for(wid, mode);
+                let tools = tool_defs_for(wid, mode);
+                let p = crate::cli_sidecar::build_round_prompt(&system, &[], &tools);
+                let units: usize = p
+                    .chars()
+                    .map(|c| if c == '"' || c == '\\' { 2 } else { 1 })
+                    .sum();
+                eprintln!("{mode:?} wid={wid:?} fixed cmdline units = {units}");
+                assert!(units < 20_000, "fixed prompt too large: {units}");
+            }
+        }
     }
 }

@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-app"
-version = "1.0.42"
+version = "1.0.43"
 dependencies = [
  "anyhow",
  "botflow-application-services",
@@ -793,13 +793,14 @@ dependencies = [
 
 [[package]]
 name = "botflow-application-services"
-version = "1.0.42"
+version = "1.0.43"
 dependencies = [
  "anyhow",
  "async-reactor-trait",
  "async-trait",
  "botflow-events",
  "botflow-integrations",
+ "botflow-mcp-ui",
  "botflow-node-api",
  "botflow-nodes-core",
  "botflow-runtime-core",
@@ -830,12 +831,13 @@ dependencies = [
 
 [[package]]
 name = "botflow-desktop"
-version = "1.0.42"
+version = "1.0.43"
 dependencies = [
  "anyhow",
  "arboard",
  "base64 0.22.1",
  "botflow-app",
+ "botflow-mcp-ui",
  "chrono",
  "dioxus",
  "dioxus-flow",
@@ -858,7 +860,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-events"
-version = "1.0.42"
+version = "1.0.43"
 dependencies = [
  "botflow-workflow-model",
  "chrono",
@@ -871,7 +873,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-http-server"
-version = "1.0.42"
+version = "1.0.43"
 dependencies = [
  "anyhow",
  "axum",
@@ -897,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-integrations"
-version = "1.0.42"
+version = "1.0.43"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -918,8 +920,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "botflow-mcp-ui"
+version = "1.0.43"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "botflow-node-api"
-version = "1.0.42"
+version = "1.0.43"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -934,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-nodes-core"
-version = "1.0.42"
+version = "1.0.43"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -966,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-runtime-core"
-version = "1.0.42"
+version = "1.0.43"
 dependencies = [
  "botflow-events",
  "botflow-node-api",
@@ -981,7 +990,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-runtime-scheduler"
-version = "1.0.42"
+version = "1.0.43"
 dependencies = [
  "anyhow",
  "botflow-events",
@@ -1001,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-security"
-version = "1.0.42"
+version = "1.0.43"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -1020,7 +1029,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-storage"
-version = "1.0.42"
+version = "1.0.43"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1041,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-worker"
-version = "1.0.42"
+version = "1.0.43"
 dependencies = [
  "anyhow",
  "botflow-application-services",
@@ -1062,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-workflow-model"
-version = "1.0.42"
+version = "1.0.43"
 dependencies = [
  "chrono",
  "serde",
@@ -1073,7 +1082,7 @@ dependencies = [
 
 [[package]]
 name = "botflow-workflow-validation"
-version = "1.0.42"
+version = "1.0.43"
 dependencies = [
  "botflow-node-api",
  "botflow-workflow-model",

@@ -17,7 +17,7 @@ use axum::{
 };
 use botflow_application_services::{
     args_hash, builtin_tool_specs, error_envelope, safe_error_message, success_envelope,
-    tool_spec_by_name, EgressClass, ToolRisk,
+    mcp_ui, tool_spec_by_name, EgressClass, ToolRisk,
 };
 use botflow_storage::{self as storage};
 use serde::Deserialize;
@@ -35,6 +35,10 @@ pub fn router() -> Router<HttpState> {
             get(get_mcp_settings).patch(patch_mcp_settings),
         )
         .route("/api/settings/mcp/clients", get(list_mcp_clients))
+        .route(
+            "/api/settings/mcp/clients/{id}/rotate",
+            post(rotate_mcp_client_credentials),
+        )
         .route(
             "/api/workflows/{id}/mcp",
             patch(patch_workflow_mcp),
@@ -137,6 +141,68 @@ async fn list_mcp_clients(State(state): State<HttpState>, user: AuthUser) -> Res
         }
         Err(e) => error_response(e),
     }
+}
+
+/// Issue new API key + password for an API client. Old credentials stop working immediately.
+async fn rotate_mcp_client_credentials(
+    State(state): State<HttpState>,
+    user: AuthUser,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    if let Err(resp) = require_permission(&state, &user, "keys.manage").await {
+        return resp;
+    }
+    let rotated = match storage::rotate_instance_api_key_credentials(&state.app.db, &id).await {
+        Ok(Some(pair)) => pair,
+        Ok(None) => {
+            return (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response()
+        }
+        Err(e) => return error_response(e),
+    };
+    let (api_key, client_password) = rotated;
+    let enc = match state.app.secrets.encrypt_json(&json!({
+        "apiKey": api_key,
+        "clientPassword": client_password,
+    })) {
+        Ok(enc) => enc,
+        Err(e) => return error_response(e),
+    };
+    if let Err(e) = storage::set_instance_api_key_secret_enc(&state.app.db, &id, &enc).await {
+        return error_response(e);
+    }
+    let client_id = storage::list_instance_api_keys(&state.app.db)
+        .await
+        .ok()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|k| {
+            k.get("id")
+                .or_else(|| k.get("_id"))
+                .and_then(|v| v.as_str())
+                == Some(id.as_str())
+        })
+        .and_then(|k| k.get("clientId").and_then(|v| v.as_str()).map(String::from))
+        .unwrap_or_default();
+    let (aid, alabel) = audit_actor(&user);
+    let _ = storage::record_change(
+        &state.app.db,
+        aid,
+        alabel,
+        "apiKey",
+        "rotate",
+        &id,
+        &client_id,
+        None,
+        None,
+    )
+    .await;
+    Json(json!({
+        "id": id,
+        "clientId": client_id,
+        "apiKey": api_key,
+        "clientPassword": client_password,
+    }))
+    .into_response()
 }
 
 async fn patch_mcp_settings(
@@ -604,7 +670,8 @@ async fn mcp_http(
             )
             .await
         }
-        "resources/list" => Ok(json!({ "resources": [] })),
+        "resources/list" => Ok(resources_list(&caller, &tool_flags)),
+        "resources/read" => resources_read(&caller, &tool_flags, &params),
         "prompts/list" => Ok(json!({ "prompts": [] })),
         "" => Err(rpc_err(-32600, "Invalid Request")),
         other => Err(rpc_err(-32601, &format!("Method not found: {other}"))),
@@ -711,6 +778,32 @@ fn tools_list_from_registry(
         tools.push(spec.to_mcp_tool());
     }
     json!({ "tools": tools })
+}
+
+/// The table view is only offered to callers who may run a tool that links to it.
+fn can_use_ui_resource(caller: &McpCaller, tool_flags: &Value, uri: &str) -> bool {
+    builtin_tool_specs().iter().any(|spec| {
+        mcp_ui::ui_resource_uri_for_tool(spec.name) == Some(uri)
+            && tool_enabled(tool_flags, spec.name, spec.default_enabled)
+            && caller.allows_tool_perm(spec.permission, spec.alt_permission)
+    })
+}
+
+fn resources_list(caller: &McpCaller, tool_flags: &Value) -> Value {
+    let mut resources = Vec::new();
+    if can_use_ui_resource(caller, tool_flags, mcp_ui::TABLE_RESOURCE_URI) {
+        resources.push(mcp_ui::table_resource_descriptor());
+    }
+    json!({ "resources": resources })
+}
+
+fn resources_read(caller: &McpCaller, tool_flags: &Value, params: &Value) -> Result<Value, Value> {
+    let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+    if uri == mcp_ui::TABLE_RESOURCE_URI && can_use_ui_resource(caller, tool_flags, uri) {
+        return Ok(json!({ "contents": [mcp_ui::table_resource_contents()] }));
+    }
+    // Same answer for unknown and not-permitted URIs so resources are not enumerable.
+    Err(rpc_err(-32002, "Resource not found"))
 }
 
 async fn call_tool_gated(
@@ -868,6 +961,10 @@ async fn call_tool_gated(
                     }
                 }
             }
+            // The UI payload carries the same data; never leak it past the egress guard.
+            if let Some(obj) = v.as_object_mut() {
+                obj.remove("structuredContent");
+            }
             v["isError"] = json!(true);
         }
         audit_tool_call(
@@ -955,7 +1052,7 @@ fn initialize_result(caller: &McpCaller, prefs_on: bool) -> Value {
         "- workflows.read → search_workflows, get_workflow_details, list_api_projects, get_api_project, list_variables, list_credentials, list_node_types, get_node_schema".to_string(),
         "- workflows.write → create/update_workflow, create/update_api_project, create_api_endpoints (any runtime-ready steps), bind_credential".to_string(),
         "- execute → execute_workflow (Mapping access type mcp + allowlist; unscoped needs execute only)".to_string(),
-        "- settings.manage → Context preferences; upsert/delete variables".to_string(),
+        "- settings.manage → Context preferences; list_api_clients; upsert/delete variables".to_string(),
         "- api.invoke → published API projects (incl. Data Api /apis/{slug}; branch ACL on each call)".to_string(),
     ];
     if prefs_on && (caller.has("workflows.write") || caller.has("settings.manage") || caller.has("*"))
@@ -980,7 +1077,11 @@ fn initialize_result(caller: &McpCaller, prefs_on: bool) -> Value {
     json!({
         "protocolVersion": "2025-03-26",
         "capabilities": {
-            "tools": { "listChanged": false }
+            "tools": { "listChanged": false },
+            "resources": { "subscribe": false, "listChanged": false },
+            "extensions": {
+                "io.modelcontextprotocol/ui": { "mimeTypes": [mcp_ui::TABLE_MIME] }
+            }
         },
         "serverInfo": {
             "name": "botflow",
@@ -1106,12 +1207,22 @@ async fn call_tool(
                     return Ok(text_result(false, json!({ "error": msg, "code": "APPROVAL_REQUIRED" })));
                 }
             }
-            match state
-                .app
-                .mcp_execute_workflow_for(id, input, &caller.permissions, Some(256_000))
-                .await
+            match botflow_application_services::with_run_actor(
+                &caller.actor_id,
+                state
+                    .app
+                    .mcp_execute_workflow_for(id, input, &caller.permissions, Some(256_000)),
+            )
+            .await
             {
-                Ok(data) => Ok(text_result(true, data)),
+                Ok(data) => {
+                    let ui = mcp_ui::structured_content(&data);
+                    let mut res = text_result(true, data);
+                    if let Some(sc) = ui {
+                        res["structuredContent"] = sc;
+                    }
+                    Ok(res)
+                }
                 Err(e) => Ok(text_result(false, json!({ "error": e.to_string() }))),
             }
         }
@@ -1391,6 +1502,20 @@ async fn call_tool(
             }
             let query = args.get("query").and_then(|v| v.as_str());
             match state.app.mcp_list_credentials(query).await {
+                Ok(data) => Ok(text_result(true, data)),
+                Err(e) => Ok(text_result(false, json!({ "error": e.to_string() }))),
+            }
+        }
+        "list_api_clients" => {
+            if !(caller.has("settings.manage") || caller.has("*")) {
+                return Ok(deny_perm("settings.manage"));
+            }
+            let query = args.get("query").and_then(|v| v.as_str());
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(100) as usize;
+            match state.app.mcp_list_api_clients(query, limit).await {
                 Ok(data) => Ok(text_result(true, data)),
                 Err(e) => Ok(text_result(false, json!({ "error": e.to_string() }))),
             }
@@ -1845,6 +1970,67 @@ mod tests {
             project_mappings,
             project_scope,
         }
+    }
+
+    fn caller_with(perms: &[&str]) -> McpCaller {
+        let mut c = scoped_caller(&[]);
+        c.permissions = perms.iter().map(|p| (*p).to_string()).collect();
+        c
+    }
+
+    #[test]
+    fn ui_resource_listed_only_for_callers_who_can_execute() {
+        let flags = json!({});
+        let runner = caller_with(&["execute"]);
+        let listed = resources_list(&runner, &flags);
+        let arr = listed["resources"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["uri"], mcp_ui::TABLE_RESOURCE_URI);
+        assert_eq!(arr[0]["mimeType"], mcp_ui::TABLE_MIME);
+
+        let reader = caller_with(&["workflows.read"]);
+        assert!(resources_list(&reader, &flags)["resources"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn ui_resource_read_is_gated_like_the_tool() {
+        let flags = json!({});
+        let params = json!({ "uri": mcp_ui::TABLE_RESOURCE_URI });
+        let ok = resources_read(&caller_with(&["execute"]), &flags, &params).unwrap();
+        assert_eq!(ok["contents"][0]["mimeType"], mcp_ui::TABLE_MIME);
+        assert!(ok["contents"][0]["text"].as_str().unwrap().contains("Content-Security-Policy"));
+
+        // No execute permission -> same error as an unknown URI.
+        let denied = resources_read(&caller_with(&["workflows.read"]), &flags, &params).unwrap_err();
+        let unknown = resources_read(&caller_with(&["*"]), &flags, &json!({ "uri": "ui://nope" })).unwrap_err();
+        assert_eq!(denied["code"], unknown["code"]);
+
+        // Disabling the tool also hides the view.
+        let off = json!({ "execute_workflow": false });
+        assert!(resources_read(&caller_with(&["execute"]), &off, &params).is_err());
+    }
+
+    #[test]
+    fn tools_list_links_ui_only_on_execute_workflow() {
+        let listed = tools_list_from_registry(&caller_with(&["*"]), true, &json!({}), true);
+        for tool in listed["tools"].as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            if name == "execute_workflow" {
+                assert_eq!(tool["_meta"]["ui"]["resourceUri"], mcp_ui::TABLE_RESOURCE_URI);
+            } else {
+                assert!(tool.get("_meta").is_none(), "{name} must not link a UI");
+            }
+        }
+    }
+
+    #[test]
+    fn initialize_advertises_resources_and_ui_extension() {
+        let init = initialize_result(&caller_with(&["*"]), false);
+        assert!(init["capabilities"]["resources"].is_object());
+        assert!(init["capabilities"]["extensions"]["io.modelcontextprotocol/ui"].is_object());
     }
 
     #[test]

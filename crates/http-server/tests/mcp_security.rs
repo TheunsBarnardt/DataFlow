@@ -16,6 +16,36 @@ fn unknown_tool_missing_from_registry() {
 }
 
 #[test]
+fn ui_meta_only_on_execute_workflow() {
+    use botflow_application_services::{builtin_tool_specs, mcp_ui};
+    for spec in builtin_tool_specs() {
+        let tool = spec.to_mcp_tool();
+        if spec.name == "execute_workflow" {
+            assert_eq!(tool["_meta"]["ui"]["resourceUri"], mcp_ui::TABLE_RESOURCE_URI);
+            assert_eq!(tool["_meta"]["ui/resourceUri"], mcp_ui::TABLE_RESOURCE_URI);
+        } else {
+            assert!(tool.get("_meta").is_none(), "{} must not link a UI", spec.name);
+        }
+    }
+}
+
+#[test]
+fn ui_table_payload_is_bounded_and_text_only() {
+    use botflow_application_services::mcp_ui;
+    let rows: Vec<_> = (0..(mcp_ui::MAX_ROWS + 25))
+        .map(|i| json!({ "id": i, "note": "x".repeat(mcp_ui::MAX_CELL_CHARS + 50), "obj": { "k": i } }))
+        .collect();
+    let sc = mcp_ui::structured_content(&json!({ "output": { "rows": rows } })).unwrap();
+    let table = &sc["table"];
+    assert_eq!(table["rows"].as_array().unwrap().len(), mcp_ui::MAX_ROWS);
+    assert_eq!(table["truncated"], true);
+    // Long cells are clipped; nested objects become strings (rendered via textContent only).
+    let first = table["rows"][0].as_array().unwrap();
+    assert!(first.iter().filter_map(|c| c.as_str()).all(|s| s.chars().count() <= mcp_ui::MAX_CELL_CHARS + 1));
+    assert!(first.iter().all(|c| !c.is_object() && !c.is_array()));
+}
+
+#[test]
 fn mcp_trigger_injected_server_side() {
     let input = with_mcp_trigger(json!({ "from": "agent" }));
     assert_eq!(input[BOTFLOW_TRIGGER_KEY], TRIGGER_MCP);

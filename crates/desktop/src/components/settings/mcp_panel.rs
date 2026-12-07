@@ -2,7 +2,7 @@ use dioxus::prelude::*;
 
 use crate::components::ui::{
     Alert, AlertDescription, AlertVariant, Button, ButtonSize, ButtonVariant, Card, CardContent,
-    Input, Label, Switch,
+    ConfirmDeleteDialog, Input, Label, Switch,
 };
 
 fn server_url() -> String {
@@ -32,6 +32,7 @@ fn cursor_snippet(url: &str, api_key: &str, client_id: &str, client_password: &s
 
 #[derive(Clone, PartialEq)]
 struct McpClient {
+    id: String,
     name: String,
     client_id: String,
     api_key: Option<String>,
@@ -50,6 +51,7 @@ fn parse_clients(v: &serde_json::Value) -> Vec<McpClient> {
         .map(|arr| {
             arr.iter()
                 .map(|c| McpClient {
+                    id: opt(c, "id").unwrap_or_default(),
                     name: opt(c, "name").unwrap_or_default(),
                     client_id: opt(c, "clientId").unwrap_or_default(),
                     api_key: opt(c, "apiKey"),
@@ -68,6 +70,8 @@ pub fn McpPanel() -> Element {
     let mut err = use_signal(|| None::<String>);
     let mut ok_msg = use_signal(|| None::<String>);
     let mut clients = use_signal(Vec::<McpClient>::new);
+    let mut rotate_target = use_signal(|| None::<McpClient>);
+    let mut rotating = use_signal(|| false);
 
     let reload = move || {
         spawn(async move {
@@ -117,7 +121,44 @@ pub fn McpPanel() -> Element {
         })
         .collect();
 
+    let rotate_pending = rotate_target();
+
     rsx! {
+        if let Some(target) = rotate_pending {
+            ConfirmDeleteDialog {
+                title: "Regenerate credentials?".to_string(),
+                description: format!(
+                    "This issues a new API key and password for {}. The current ones stop working immediately, so update every agent that uses them.",
+                    if target.name.is_empty() { "this client" } else { target.name.as_str() }
+                ),
+                confirm_label: "Regenerate".to_string(),
+                busy: rotating(),
+                on_cancel: move |_| rotate_target.set(None),
+                on_confirm: move |_| {
+                    let id = target.id.clone();
+                    rotating.set(true);
+                    spawn(async move {
+                        match crate::api::post_json(
+                            &format!("/api/settings/mcp/clients/{id}/rotate"),
+                            serde_json::json!({}),
+                        )
+                        .await
+                        {
+                            Ok(_) => {
+                                err.set(None);
+                                ok_msg.set(Some(
+                                    "Credentials regenerated. Update the snippet in your agent.".into(),
+                                ));
+                                reload();
+                            }
+                            Err(e) => err.set(Some(e)),
+                        }
+                        rotating.set(false);
+                        rotate_target.set(None);
+                    });
+                },
+            }
+        }
         div { class: "flex h-full min-h-0 flex-1 flex-col overflow-auto",
             div { class: "border-b px-8 py-5",
                 h1 { class: "text-[1.75rem] font-normal leading-[1.25]", "Instance-level MCP" }
@@ -282,11 +323,24 @@ pub fn McpPanel() -> Element {
                                                     },
                                                     "Copy Cursor snippet"
                                                 }
+                                                if client.api_key.is_none() || client.client_password.is_none() {
+                                                    Button {
+                                                        variant: ButtonVariant::Outline,
+                                                        size: ButtonSize::Sm,
+                                                        class: Some("ml-2".into()),
+                                                        disabled: rotating(),
+                                                        onclick: {
+                                                            let target = client.clone();
+                                                            move |_| rotate_target.set(Some(target.clone()))
+                                                        },
+                                                        "Regenerate credentials"
+                                                    }
+                                                }
                                             }
                                         }
                                         if client.api_key.is_none() || client.client_password.is_none() {
                                             p { class: "text-xs text-muted-foreground",
-                                                "This client was created before credentials could be shown here. Client ID is filled in; replace the placeholders with the apiKey / password saved at creation, or create a new API client."
+                                                "Credentials for this client were created before they could be shown here. Click Regenerate credentials to issue new ones, which will be shown in the snippet above. The old key and password stop working."
                                             }
                                         }
                                     }

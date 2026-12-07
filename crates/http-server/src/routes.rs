@@ -2086,7 +2086,9 @@ async fn run_workflow(
         },
     };
     let input = inject_studio_principal(&state, &user, input).await;
-    match state.app.run_workflow(&id, input).await {
+    match botflow_application_services::with_run_actor(&user.sub, state.app.run_workflow(&id, input))
+        .await
+    {
         Ok(run) => Json(json!({ "run": run.to_ui_json() })).into_response(),
         Err(e) => error_response(e),
     }
@@ -2142,10 +2144,11 @@ struct RunsQuery {
 
 async fn list_runs(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Query(q): Query<RunsQuery>,
 ) -> Response {
-    match state.app.list_runs(q.workflow_id.as_deref()).await {
+    // Run history is private: only runs started by the caller are listed.
+    match state.app.list_runs(q.workflow_id.as_deref(), &user.sub).await {
         // Wrap to match TypeScript UI: { runs: [...] }
         // Summary only — full step I/O is fetched via GET /api/runs/:id.
         Ok(list) => {
@@ -2156,11 +2159,18 @@ async fn list_runs(
     }
 }
 
+fn run_not_found() -> Response {
+    (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response()
+}
+
 async fn get_run(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
+    if !state.app.run_owned_by(&id, &user.sub).await {
+        return run_not_found();
+    }
     match state.app.get_run_summary(&id).await {
         // Summary first — step I/O is loaded on demand via /steps/{index}.
         Ok(Some(run)) => Json(json!({ "run": run.to_ui_json_summary() })).into_response(),
@@ -2171,9 +2181,12 @@ async fn get_run(
 
 async fn get_run_step(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path((id, index)): Path<(String, usize)>,
 ) -> Response {
+    if !state.app.run_owned_by(&id, &user.sub).await {
+        return run_not_found();
+    }
     match state.app.get_run_step(&id, index).await {
         Ok(Some(step)) => Json(json!({
             "step": {
@@ -2196,9 +2209,12 @@ async fn get_run_step(
 
 async fn cancel_run(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Path(id): Path<String>,
 ) -> Response {
+    if !state.app.run_owned_by(&id, &user.sub).await {
+        return run_not_found();
+    }
     match state.app.cancel_run(&id).await {
         Ok(true) => Json(json!({ "cancelled": true })).into_response(),
         Ok(false) => (
@@ -2217,21 +2233,50 @@ struct SseQuery {
 
 async fn sse_events(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Query(q): Query<SseQuery>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let rx = state.app.events.subscribe();
     let run_filter = q.run_id;
-    let stream = BroadcastStream::new(rx).filter_map(move |msg| {
-        let Ok(event) = msg else { return None };
-        if let Some(rid) = &run_filter {
-            if &event.run_id != rid {
-                return None;
+    let app = state.app.clone();
+    let actor = user.sub.clone();
+    // Per-stream ownership cache: run_id -> owned by this caller. Events for runs the
+    // caller does not own are dropped, so one user can never observe another's runs.
+    let owned: std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<String, bool>>> =
+        Default::default();
+    let stream = BroadcastStream::new(rx)
+        .then(move |msg| {
+            let app = app.clone();
+            let actor = actor.clone();
+            let owned = owned.clone();
+            let run_filter = run_filter.clone();
+            async move {
+                let Ok(event) = msg else { return None };
+                if let Some(rid) = &run_filter {
+                    if &event.run_id != rid {
+                        return None;
+                    }
+                }
+                let cached = owned.lock().await.get(&event.run_id).copied();
+                let allowed = match cached {
+                    Some(v) => v,
+                    None => {
+                        let v = app.run_owned_by(&event.run_id, &actor).await;
+                        // Only cache positives: a run may not be persisted yet when its first events fire.
+                        if v {
+                            owned.lock().await.insert(event.run_id.clone(), true);
+                        }
+                        v
+                    }
+                };
+                if !allowed {
+                    return None;
+                }
+                let data = serde_json::to_string(&event).unwrap_or_else(|_| "{}".into());
+                Some(Ok(Event::default().event("run").data(data)))
             }
-        }
-        let data = serde_json::to_string(&event).unwrap_or_else(|_| "{}".into());
-        Some(Ok(Event::default().event("run").data(data)))
-    });
+        })
+        .filter_map(|item| item);
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
@@ -2753,10 +2798,11 @@ pub(crate) fn audit_actor(user: &AuthUser) -> (&str, &str) {
 
 async fn clear_runs(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Query(q): Query<RunsQuery>,
 ) -> Response {
-    match botflow_storage::delete_runs(&state.app.db, q.workflow_id.as_deref()).await {
+    // Only the caller's own runs are cleared; other users' history is never touched.
+    match state.app.clear_runs(q.workflow_id.as_deref(), &user.sub).await {
         Ok(n) => Json(json!({ "ok": true, "deleted": n })).into_response(),
         Err(e) => error_response(e),
     }
@@ -3369,10 +3415,10 @@ fn default_insights_days() -> i64 {
 
 async fn insights(
     State(state): State<HttpState>,
-    _user: AuthUser,
+    user: AuthUser,
     Query(q): Query<InsightsQuery>,
 ) -> Response {
-    match state.app.list_runs_for_insights().await {
+    match state.app.list_runs_for_insights(&user.sub).await {
         Ok(runs) => Json(crate::insights::build_insights_filtered(
             &runs,
             q.days,

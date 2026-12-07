@@ -16,11 +16,12 @@ members = [
     "crates/security",
     "crates/integrations",
     "crates/worker",
+    "crates/mcp-ui",
 ]
 default-members = ["crates/desktop", "crates/app"]
 
 [workspace.package]
-version = "1.0.42"
+version = "1.0.43"
 edition = "2021"
 license = "UNLICENSED"
 authors = ["Otto1890 Flow"]
@@ -94,6 +95,7 @@ botflow-events = { path = "crates/events" }
 botflow-security = { path = "crates/security" }
 botflow-integrations = { path = "crates/integrations" }
 botflow-worker = { path = "crates/worker" }
+botflow-mcp-ui = { path = "crates/mcp-ui" }
 
 # Keep MSVC debug PDBs under the default page-size limit (LNK1318 LIMIT).
 [profile.dev]

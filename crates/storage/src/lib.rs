@@ -641,17 +641,38 @@ pub async fn get_run_step(db: &Db, id: &str, index: usize) -> Result<Option<Node
     Ok(Some(step))
 }
 
-pub async fn list_runs(db: &Db, workflow_id: Option<&str>, limit: i64) -> Result<Vec<RunDoc>> {
-    list_runs_lean(db, workflow_id, limit).await
+/// Mongo filter for runs, optionally narrowed to one workflow and one owning principal.
+/// Runs are private to the principal that started them: with `actor = Some(id)` only runs
+/// whose `actor` equals `id` match (runs with no recorded actor match nobody).
+fn runs_filter(workflow_id: Option<&str>, actor: Option<&str>) -> Document {
+    let mut filter = match workflow_id {
+        Some(wid) => doc! { "workflowId": wid },
+        None => doc! {},
+    };
+    if let Some(a) = actor {
+        filter.insert("actor", a);
+    }
+    filter
+}
+
+pub async fn list_runs(
+    db: &Db,
+    workflow_id: Option<&str>,
+    limit: i64,
+    actor: Option<&str>,
+) -> Result<Vec<RunDoc>> {
+    list_runs_lean(db, workflow_id, limit, actor).await
 }
 
 /// List runs without bulky `input` / `output` / step payloads.
 /// The executions UI only needs metadata for the list; step I/O is loaded via [`get_run`].
-pub async fn list_runs_lean(db: &Db, workflow_id: Option<&str>, limit: i64) -> Result<Vec<RunDoc>> {
-    let filter = match workflow_id {
-        Some(wid) => doc! { "workflowId": wid },
-        None => doc! {},
-    };
+pub async fn list_runs_lean(
+    db: &Db,
+    workflow_id: Option<&str>,
+    limit: i64,
+    actor: Option<&str>,
+) -> Result<Vec<RunDoc>> {
+    let filter = runs_filter(workflow_id, actor);
     // Exclude heavy fields — full list payloads were multi‑MB and made Executions crawl.
     let projection = doc! {
         "input": 0,
@@ -678,11 +699,13 @@ pub async fn list_runs_lean(db: &Db, workflow_id: Option<&str>, limit: i64) -> R
 }
 
 /// Full run documents (including step I/O). Prefer [`list_runs_lean`] for UI lists.
-pub async fn list_runs_full(db: &Db, workflow_id: Option<&str>, limit: i64) -> Result<Vec<RunDoc>> {
-    let filter = match workflow_id {
-        Some(wid) => doc! { "workflowId": wid },
-        None => doc! {},
-    };
+pub async fn list_runs_full(
+    db: &Db,
+    workflow_id: Option<&str>,
+    limit: i64,
+    actor: Option<&str>,
+) -> Result<Vec<RunDoc>> {
+    let filter = runs_filter(workflow_id, actor);
     let mut cursor = db
         .runs
         .find(filter)
@@ -1081,11 +1104,9 @@ pub async fn upsert_schedule(db: &Db, sched: ScheduleDoc) -> Result<ScheduleDoc>
     Ok(sched)
 }
 
-pub async fn delete_runs(db: &Db, workflow_id: Option<&str>) -> Result<u64> {
-    let filter = match workflow_id {
-        Some(wid) => doc! { "workflowId": wid },
-        None => doc! {},
-    };
+/// Delete runs. With `actor = Some(id)` only that principal's runs are removed.
+pub async fn delete_runs(db: &Db, workflow_id: Option<&str>, actor: Option<&str>) -> Result<u64> {
+    let filter = runs_filter(workflow_id, actor);
     Ok(db.runs.delete_many(filter).await?.deleted_count)
 }
 
@@ -2281,6 +2302,43 @@ pub async fn set_instance_api_key_secret_enc(db: &Db, id: &str, enc: &str) -> Re
         .update_one(api_key_id_filter(id), doc! { "$set": { "secretEnc": enc } })
         .await?;
     Ok(res.matched_count > 0)
+}
+
+/// Replace an API client's API key and password with fresh ones (client id is kept).
+/// The old credentials stop working immediately. Returns `(apiKey, clientPassword)` in plaintext,
+/// and `None` if the client does not exist.
+pub async fn rotate_instance_api_key_credentials(
+    db: &Db,
+    id: &str,
+) -> Result<Option<(String, String)>> {
+    let random = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let secret = format!("{INSTANCE_API_KEY_PREFIX}{random}");
+    let start: String = random.chars().take(8).collect();
+    let key_hash = hash_instance_api_key(&secret);
+    let client_password_raw = format!(
+        "bfp_{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let client_password_hash = hash_local_password(&client_password_raw);
+    let set = doc! {
+        "keyHash": &key_hash,
+        "start": &start,
+        "prefix": INSTANCE_API_KEY_PREFIX,
+        "clientPasswordHash": &client_password_hash,
+        "updatedAt": Utc::now().to_rfc3339(),
+    };
+    let res = instance_api_keys_coll(db)
+        .update_one(api_key_id_filter(id), doc! { "$set": set })
+        .await?;
+    if res.matched_count == 0 {
+        return Ok(None);
+    }
+    Ok(Some((secret, client_password_raw)))
 }
 
 /// Active API clients (connect granted) that have at least one Mapping with access type `mcp`.
