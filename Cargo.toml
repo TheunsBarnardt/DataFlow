@@ -21,7 +21,7 @@ members = [
 default-members = ["crates/desktop", "crates/app"]
 
 [workspace.package]
-version = "1.0.43"
+version = "1.0.44"
 edition = "2021"
 license = "UNLICENSED"
 authors = ["Otto1890 Flow"]

@@ -161,6 +161,34 @@ pub fn format_io_json_display(data: &Value) -> String {
     serde_json::to_string_pretty(&display).unwrap_or_else(|_| "[]".into())
 }
 
+/// Respond-to-API message response shown in Schema/Json: `{ status, body }`
+/// (HTTP status plus payload — not the internal `respond` / `statusCode` wrapper).
+fn respond_message(item: &Value) -> Value {
+    serde_json::json!({
+        "status": respond_status(item),
+        "body": item.get("body").cloned().unwrap_or(Value::Null),
+    })
+}
+
+fn format_respond_message_json(items: &[Value]) -> String {
+    let messages: Vec<Value> = items
+        .iter()
+        .filter(|item| {
+            item.as_object().is_some_and(|o| {
+                o.contains_key("body")
+                    || o.get("respond").and_then(|r| r.as_bool()) == Some(true)
+            })
+        })
+        .map(respond_message)
+        .collect();
+    let display = match messages.len() {
+        0 => items.first().map(respond_message).unwrap_or(Value::Null),
+        1 => messages.into_iter().next().unwrap_or(Value::Null),
+        _ => Value::Array(messages),
+    };
+    serde_json::to_string_pretty(&display).unwrap_or_else(|_| "{}".into())
+}
+
 /// Expands `__raw` / `value` / `rows` / `data` / `items` list payloads into table rows.
 fn to_table_rows(items: &[Value]) -> Vec<Value> {
     if items.is_empty() {
@@ -348,8 +376,12 @@ pub fn NdvDataPane(
             } else {
                 to_table_rows(&items)
             };
+            // Schema shows the message response `{ status, body }` for Respond to API.
             let first = if table_from_body {
-                items.first().cloned().unwrap_or(Value::Null)
+                items
+                    .first()
+                    .map(respond_message)
+                    .unwrap_or(Value::Null)
             } else {
                 table_rows
                     .first()
@@ -361,7 +393,11 @@ pub fn NdvDataPane(
             if !first.is_null() {
                 flatten_paths(&first, &root, &mut fields, 0);
             }
-            let json_text = format_io_json_display(data);
+            let json_text = if table_from_body {
+                format_respond_message_json(&items)
+            } else {
+                format_io_json_display(data)
+            };
             let rows = table_rows;
             let mut cols = std::collections::BTreeSet::new();
             for row in &rows {

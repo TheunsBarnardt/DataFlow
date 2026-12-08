@@ -7,8 +7,9 @@ use std::time::Duration;
 use crate::AppState;
 
 /// Find a Respond-to-API item (`{ respond: true, … }` or `{ statusCode, body }`) inside a
-/// run output and return its `body`. Returns `None` when the output has no Respond item.
-fn respond_body_value(v: &Value) -> Option<Value> {
+/// run output and return the message response `{ status, body }`. Returns `None` when the
+/// output has no Respond item.
+fn respond_message_value(v: &Value) -> Option<Value> {
     fn find(v: &Value, depth: usize) -> Option<&Map<String, Value>> {
         if depth > 4 {
             return None;
@@ -28,33 +29,47 @@ fn respond_body_value(v: &Value) -> Option<Value> {
             _ => None,
         }
     }
-    find(v, 0).map(|m| m.get("body").cloned().unwrap_or(Value::Null))
+    find(v, 0).map(|m| {
+        let status = m
+            .get("status")
+            .or_else(|| m.get("statusCode"))
+            .cloned()
+            .unwrap_or_else(|| json!(200));
+        let body = m.get("body").cloned().unwrap_or(Value::Null);
+        json!({ "status": status, "body": body })
+    })
 }
 
 #[cfg(test)]
-mod respond_body_tests {
+mod respond_message_tests {
     use super::*;
 
     #[test]
-    fn returns_body_of_respond_item() {
+    fn returns_status_and_body_of_respond_item() {
         let v = json!([{
             "respond": true,
             "status": 200,
             "statusCode": 200,
             "body": [{ "client_ref": "a" }]
         }]);
-        assert_eq!(respond_body_value(&v), Some(json!([{ "client_ref": "a" }])));
+        assert_eq!(
+            respond_message_value(&v),
+            Some(json!({ "status": 200, "body": [{ "client_ref": "a" }] }))
+        );
     }
 
     #[test]
     fn finds_respond_under_outputs() {
         let v = json!({ "outputs": [{ "items": [{ "respond": true, "body": { "x": 1 } }] }] });
-        assert_eq!(respond_body_value(&v), Some(json!({ "x": 1 })));
+        assert_eq!(
+            respond_message_value(&v),
+            Some(json!({ "status": 200, "body": { "x": 1 } }))
+        );
     }
 
     #[test]
     fn non_respond_output_is_none() {
-        assert_eq!(respond_body_value(&json!({ "rows": [{ "a": 1 }] })), None);
+        assert_eq!(respond_message_value(&json!({ "rows": [{ "a": 1 }] })), None);
     }
 }
 
@@ -281,16 +296,16 @@ impl AppState {
             .await?;
 
         // Respond to API output is wrapped as `{ respond, status, statusCode, body }`.
-        // MCP callers (and the table viewer) want the data itself, so return `body` only.
+        // MCP callers get the message response `{ status, body }` (HTTP status + payload).
         let mut output = run
             .output
             .as_ref()
-            .and_then(respond_body_value)
+            .and_then(respond_message_value)
             .or_else(|| {
                 run.node_states
                     .iter()
                     .rev()
-                    .find_map(|n| n.output.as_ref().and_then(respond_body_value))
+                    .find_map(|n| n.output.as_ref().and_then(respond_message_value))
             })
             .or_else(|| run.output.clone());
         if let Some(max) = max_output_bytes {

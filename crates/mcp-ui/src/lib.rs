@@ -73,7 +73,61 @@ pub fn ui_payload(output: &Value) -> Option<Value> {
 /// Find the first array of objects inside `output` and normalise it to
 /// `{ columns, rows, total, truncated }` (rows are arrays aligned to columns).
 pub fn table_from_output(output: &Value) -> Option<Value> {
+    // Prefer Respond-to-API message `{ status, body }` so status (e.g. 200) leads each row.
+    if let Some(table) = table_from_respond_message(output) {
+        return Some(table);
+    }
     let rows = find_object_rows(output, 0)?;
+    rows_to_table(rows, None)
+}
+
+/// When `output` is a Respond message (`{ status, body }` or full `{ respond, status, body }`),
+/// expand `body` into table rows and prefix each with `status`.
+fn table_from_respond_message(output: &Value) -> Option<Value> {
+    let msg = match output {
+        Value::Array(items) => items.iter().rev().find_map(as_respond_message),
+        other => as_respond_message(other),
+    }?;
+    let status = msg
+        .get("status")
+        .or_else(|| msg.get("statusCode"))
+        .cloned()
+        .unwrap_or_else(|| json!(200));
+    let body = msg.get("body").cloned().unwrap_or(Value::Null);
+    let entries: Vec<Value> = match body {
+        Value::Array(arr) if arr.is_empty() => vec![json!({})],
+        Value::Array(arr) if arr.iter().take(5).all(|x| x.is_object()) => arr,
+        Value::Object(m) => vec![Value::Object(m)],
+        other => vec![json!({ "value": other })],
+    };
+    let rows: Vec<Value> = entries
+        .into_iter()
+        .map(|entry| {
+            let mut row = match entry {
+                Value::Object(m) => m,
+                other => {
+                    let mut m = Map::new();
+                    m.insert("value".into(), other);
+                    m
+                }
+            };
+            row.entry("status".to_string())
+                .or_insert_with(|| status.clone());
+            Value::Object(row)
+        })
+        .collect();
+    rows_to_table(&rows, Some("status"))
+}
+
+fn as_respond_message(v: &Value) -> Option<&Map<String, Value>> {
+    let map = v.as_object()?;
+    let is_respond = map.get("respond").and_then(|r| r.as_bool()) == Some(true)
+        || (map.contains_key("body")
+            && (map.contains_key("status") || map.contains_key("statusCode")));
+    is_respond.then_some(map)
+}
+
+fn rows_to_table(rows: &[Value], lead_column: Option<&str>) -> Option<Value> {
     let total = rows.len();
 
     let mut columns: Vec<String> = Vec::new();
@@ -91,6 +145,12 @@ pub fn table_from_output(output: &Value) -> Option<Value> {
     }
     if columns.is_empty() {
         return None;
+    }
+    if let Some(lead) = lead_column {
+        if let Some(pos) = columns.iter().position(|c| c == lead) {
+            let col = columns.remove(pos);
+            columns.insert(0, col);
+        }
     }
 
     let out_rows: Vec<Value> = rows
@@ -226,6 +286,40 @@ mod tests {
         let v = json!({ "status": "ok", "output": { "meta": 1, "rows": [{ "x": 1 }] } });
         let t = table_from_output(&v).unwrap();
         assert_eq!(t["columns"], json!(["x"]));
+    }
+
+    #[test]
+    fn respond_message_includes_status() {
+        let v = json!({
+            "status": 200,
+            "body": [{ "client_ref": "a" }, { "client_ref": "b", "name": "Bob" }]
+        });
+        let t = table_from_output(&v).unwrap();
+        let cols: Vec<&str> = t["columns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap())
+            .collect();
+        assert_eq!(cols[0], "status");
+        assert!(cols.iter().any(|c| *c == "client_ref"));
+        let status_idx = cols.iter().position(|c| *c == "status").unwrap();
+        assert_eq!(t["rows"][0][status_idx], json!(200));
+        assert_eq!(t["rows"][1][status_idx], json!(200));
+        assert_eq!(t["total"], 2);
+    }
+
+    #[test]
+    fn respond_wrapper_array_includes_status() {
+        let v = json!([{
+            "respond": true,
+            "status": 201,
+            "statusCode": 201,
+            "body": [{ "id": 1 }]
+        }]);
+        let t = table_from_output(&v).unwrap();
+        assert_eq!(t["columns"][0], "status");
+        assert_eq!(t["rows"][0][0], json!(201));
     }
 
     #[test]
